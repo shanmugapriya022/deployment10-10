@@ -12,6 +12,7 @@ steps:
   - name: gcr.io/cloud-builders/docker
     args:
       - build
+      - --build-arg=VITE_APP_ENVIRONMENT=staging
       - -t
       - ${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE}:$COMMIT_SHA
       - .
@@ -38,7 +39,7 @@ steps:
       - --cpu=4
       - --timeout=900
       - --concurrency=10
-      - --update-env-vars=GEMINI_MODEL=gemini-3.8-flash,ENABLE_BACKUP_REPLICATION=false
+      - --update-env-vars=GEMINI_MODEL=gemini-3.8-flash,ENABLE_BACKUP_REPLICATION=false,APP_ENVIRONMENT=staging
       - --update-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
       - --service-account=410621921692-compute@developer.gserviceaccount.com
       - --quiet

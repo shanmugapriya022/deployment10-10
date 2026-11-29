@@ -1,9 +1,10 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { Project, User, UserRole, NotificationType } from '../types';
-import { saveProject, allocateProject, deleteProject, updateProjectFirestore, filterUserAccessibleProjects } from "../services/projectService";
+import { saveProject, allocateProject, deleteProject, updateProjectFirestore, filterUserAccessibleProjects, listDeletedProjectsInCurrentEnvironment, restoreProjectInCurrentEnvironment } from "../services/projectService";
 import { logActivity } from "../services/activityService";
 import { createNotification, notifyAdmins } from "../services/notificationService";
+import { APP_ENVIRONMENT } from '../utils/appEnvironment';
 
 import { 
   FolderPlus, 
@@ -63,6 +64,10 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
   // Delete State
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isDeletedProjectsOpen, setIsDeletedProjectsOpen] = useState(false);
+  const [deletedProjects, setDeletedProjects] = useState<Array<{ id: string; name: string; deletedAt?: string }>>([]);
+  const [isLoadingDeletedProjects, setIsLoadingDeletedProjects] = useState(false);
+  const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null);
 
   const [allocationForm, setAllocationForm] = useState({ projectId: '', inviteEmail: '' });
   const [allocationError, setAllocationError] = useState('');
@@ -328,7 +333,7 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
       setDeletingProjectId(null);
     } catch (err) {
       console.error(err);
-      alert('Failed to delete project');
+      alert(err instanceof Error ? err.message : 'Failed to hide project in this environment.');
     } finally {
       setIsProcessing(false);
     }
@@ -360,8 +365,39 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
   };
 
   const isAdmin = user.role === UserRole.SUPER_ADMIN || user.role === UserRole.ADMIN;
+  const normalizedUserRole = String(user.role || '').toLowerCase().trim();
+  const isSuperAdminUser = user.role === UserRole.SUPER_ADMIN || normalizedUserRole === 'super_admin' || normalizedUserRole === 'super admin';
   const isDeliveryManager = user.role === UserRole.DELIVERY_MANAGER;
   const isElevatedUser = isAdmin || isDeliveryManager;
+
+  const handleToggleDeletedProjects = async () => {
+    if (isDeletedProjectsOpen) {
+      setIsDeletedProjectsOpen(false);
+      return;
+    }
+    setIsDeletedProjectsOpen(true);
+    setIsLoadingDeletedProjects(true);
+    try {
+      setDeletedProjects(await listDeletedProjectsInCurrentEnvironment());
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not load deleted projects.');
+    } finally {
+      setIsLoadingDeletedProjects(false);
+    }
+  };
+
+  const handleRestoreProject = async (projectId: string) => {
+    if (!window.confirm(`Restore this project in ${APP_ENVIRONMENT || 'this environment'}?`)) return;
+    setRestoringProjectId(projectId);
+    try {
+      await restoreProjectInCurrentEnvironment(projectId);
+      setDeletedProjects(current => current.filter(project => project.id !== projectId));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not restore project.');
+    } finally {
+      setRestoringProjectId(null);
+    }
+  };
 
   return (
     <div className="space-y-6 pb-20 animate-in fade-in duration-500">
@@ -420,6 +456,15 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
                 Allocate
               </button>
             )}
+            {isSuperAdminUser && (
+              <button
+                onClick={handleToggleDeletedProjects}
+                className="flex items-center gap-2 bg-white text-slate-600 px-5 py-3 rounded-2xl font-black text-xs uppercase tracking-widest border border-slate-200 hover:bg-slate-50 transition-all shadow-sm"
+              >
+                <Trash2 size={16} />
+                {isDeletedProjectsOpen ? 'Hide Deleted' : `Deleted in ${APP_ENVIRONMENT || 'this environment'}`}
+              </button>
+            )}
             {canCreateProject && (
               <button 
                 onClick={handleOpenAdd}
@@ -432,6 +477,34 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
           </div>
         </div>
       </div>
+
+      {isDeletedProjectsOpen && isSuperAdminUser && (
+        <section className="bg-amber-50 border border-amber-200 rounded-3xl p-6 space-y-3">
+          <div>
+            <h3 className="text-sm font-black text-amber-900 uppercase tracking-widest">Hidden in {APP_ENVIRONMENT || 'this environment'}</h3>
+            <p className="text-xs text-amber-800 mt-1">Restoring here does not change visibility in the other environment.</p>
+          </div>
+          {isLoadingDeletedProjects ? (
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-800"><Loader2 size={16} className="animate-spin" /> Loading…</div>
+          ) : deletedProjects.length === 0 ? (
+            <p className="text-xs text-amber-800">No projects are hidden in this environment.</p>
+          ) : deletedProjects.map(project => (
+            <div key={project.id} className="flex items-center justify-between gap-4 bg-white rounded-2xl px-4 py-3 border border-amber-100">
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-800 truncate">{project.name}</p>
+                <p className="text-[10px] text-slate-500">{project.deletedAt ? new Date(project.deletedAt).toLocaleString() : 'Deletion date unavailable'}</p>
+              </div>
+              <button
+                onClick={() => handleRestoreProject(project.id)}
+                disabled={restoringProjectId === project.id}
+                className="shrink-0 rounded-xl bg-emerald-600 px-4 py-2 text-[10px] font-black uppercase tracking-widest text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {restoringProjectId === project.id ? 'Restoring…' : 'Restore here'}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
 
       {/* PROJECT LIST VIEW */}
       <div className="flex flex-col gap-4">
@@ -757,22 +830,22 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
             <div className="w-20 h-20 bg-red-50 rounded-full flex items-center justify-center mx-auto mb-8 text-red-500">
                <AlertTriangle size={40} />
             </div>
-            <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight mb-4">Delete Project?</h3>
-            <p className="text-sm text-slate-500 font-medium leading-relaxed mb-10">This will permanently remove the project and all associated scenarios, test cases, and scripts. This action is irreversible.</p>
+            <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight mb-4">Hide Project Here?</h3>
+            <p className="text-sm text-slate-500 font-medium leading-relaxed mb-10">This hides the project in {APP_ENVIRONMENT || 'this environment'} only. The shared project and its data remain available in the other environment.</p>
             <div className="flex flex-col gap-3">
                <button 
                   onClick={handleConfirmDelete}
                   disabled={isProcessing}
                   className="w-full py-4 bg-red-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-red-700 transition-all shadow-lg shadow-red-100 flex items-center justify-center gap-2"
                >
-                  {isProcessing ? <Loader2 size={18} className="animate-spin" /> : 'Delete Permanently'}
+                  {isProcessing ? <Loader2 size={18} className="animate-spin" /> : `Hide in ${APP_ENVIRONMENT || 'this environment'}`}
                </button>
                <button 
                   onClick={() => setDeletingProjectId(null)}
                   disabled={isProcessing}
                   className="w-full py-4 bg-slate-100 text-slate-500 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all"
                >
-                  Keep Project
+                  Cancel
                </button>
             </div>
           </div>

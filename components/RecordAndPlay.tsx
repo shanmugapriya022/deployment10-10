@@ -280,8 +280,8 @@ function sanitizeClientUrl(rawUrl: string, baseUrl?: string): string {
 const isConcreteRecordedLocator = (value: unknown): value is string => {
   if (typeof value !== 'string' || !value.trim()) return false;
   const locator = value.trim();
-  if (/^(?:element|target element|unknown|locator|body)$/i.test(locator)) return false;
-  return !/^(?:await\s+)?page\.locator\(['"](?:element|target element|unknown|body)['"]\)(?:\.\w+\([^)]*\))?;?$/i.test(locator);
+  if (/^(?:element|web element|ui element|unknown element|target element|unknown|locator|body|page)$/i.test(locator)) return false;
+  return !/^(?:await\s+)?page\.locator\(['"](?:element|web element|ui element|unknown element|target element|unknown|body)['"]\)(?:\.\w+\([^)]*\))?;?$/i.test(locator);
 };
 
 const getStepLocatorDisplay = (step: RecordedStep, showPlaywrightCode: boolean): string => {
@@ -298,9 +298,10 @@ const getStepLocatorDisplay = (step: RecordedStep, showPlaywrightCode: boolean):
     return primary.playwright;
   }
   if (structured) {
-    return showPlaywrightCode
-      ? toPlaywrightScript(structured)
-      : String(structured.name || structured.value || primary?.value || '');
+    const structuredDisplay = [structured.name, structured.value, primary?.value].find(isConcreteRecordedLocator);
+    if (structuredDisplay) {
+      return showPlaywrightCode ? toPlaywrightScript(structured) : structuredDisplay;
+    }
   }
 
   const legacyStep = step as RecordedStep & { selector?: string };
@@ -315,7 +316,14 @@ const getStepLocatorDisplay = (step: RecordedStep, showPlaywrightCode: boolean):
       : capturedLocator;
   }
 
-  return String(primary?.value || step.elementName || 'element');
+  const displayValue = [primary?.value, step.elementName, step.value].find(isConcreteRecordedLocator);
+  return displayValue || 'Locator not captured';
+};
+
+const getStepElementDisplay = (step: RecordedStep): string => {
+  const structured = step.structuredLocator || step.locator?.structuredLocator || step.locator?.primary?.structuredLocator;
+  return [step.elementName, structured?.name, step.locator?.primary?.value, step.locator?.alternatives?.[0]?.value]
+    .find(isConcreteRecordedLocator) || 'Locator not captured';
 };
 
 export type BrowserOptionId = 'chrome' | 'firefox' | 'edge' | 'safari' | 'mobile_chrome' | 'mobile_safari';
@@ -1462,6 +1470,9 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     }
     if (!dataRun && playbackDataRunIdRef.current) return;
     if (!dataRun && !playbackCreditsAlreadyCharged && !await chargePlaybackCredits()) return;
+    // Replays started from the Allure report must return to the live stage
+    // before execution begins. Keep paused playback on its current view.
+    setPlaybackActiveTab('view');
     if (!dataRun) {
       setPlaybackDataRunProgress(null);
       setPlaybackDataBatchReport(null);
@@ -3207,25 +3218,26 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         (isConcreteRecordedLocator(sourcePrimary.value) ? sourcePrimary.value : '');
       const capturedLocatorValue = eventData.action === 'navigate'
         ? navigationUrl
-        : [sourcePrimary.value, eventData.selector].find(isConcreteRecordedLocator);
+        : [sourcePrimary.value, eventData.selector, structuredLocator?.value, ...(Array.isArray(sourceLocator.alternatives) ? sourceLocator.alternatives.map((candidate: any) => candidate?.value) : [])]
+          .find(isConcreteRecordedLocator);
       let playwrightCode = [eventData.playwright, sourcePrimary.playwright].find(isConcreteRecordedLocator);
       if (!playwrightCode) {
-        const selector = capturedLocatorValue || 'body';
+        const selector = capturedLocatorValue;
         if (eventData.action === 'navigate') {
           playwrightCode = `await page.goto('${navigationUrl}')`;
-        } else if (eventData.action === 'click') {
+        } else if (selector && eventData.action === 'click') {
           playwrightCode = `await page.locator('${selector}').click()`;
-        } else if (eventData.action === 'fill' || eventData.action === 'type') {
+        } else if (selector && (eventData.action === 'fill' || eventData.action === 'type')) {
           playwrightCode = `await page.locator('${selector}').fill('${eventData.value || ''}')`;
-        } else if (eventData.action === 'press') {
+        } else if (selector && eventData.action === 'press') {
           playwrightCode = `await page.keyboard.press('${eventData.value}')`;
-        } else if (eventData.action === 'select' || eventData.action === 'selectOption') {
+        } else if (selector && (eventData.action === 'select' || eventData.action === 'selectOption')) {
           playwrightCode = `await page.locator('${selector}').selectOption('${eventData.value}')`;
-        } else if (eventData.action === 'check') {
+        } else if (selector && eventData.action === 'check') {
           playwrightCode = `await page.locator('${selector}').check()`;
-        } else if (eventData.action === 'uncheck') {
+        } else if (selector && eventData.action === 'uncheck') {
           playwrightCode = `await page.locator('${selector}').uncheck()`;
-        } else if (eventData.action === 'hover') {
+        } else if (selector && eventData.action === 'hover') {
           playwrightCode = `await page.locator('${selector}').hover()`;
         }
       }
@@ -3235,7 +3247,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         primary: {
           ...sourcePrimary,
           type: sourcePrimary.type || (eventData.action === 'navigate' ? 'url' : 'css'),
-          value: capturedLocatorValue || (eventData.action === 'navigate' ? eventData.value : eventData.selector || 'body'),
+          value: capturedLocatorValue || (eventData.action === 'navigate' ? navigationUrl : ''),
           playwright: playwrightCode,
           ...(structuredLocator ? { structuredLocator } : {})
         },
@@ -3247,7 +3259,8 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         id: Math.random().toString(36).substring(7),
         action: eventData.action === 'type' ? 'fill' : eventData.action,
         value: eventData.value,
-        elementName: eventData.elementName,
+        elementName: [eventData.elementName, structuredLocator?.name, capturedLocatorValue]
+          .find(isConcreteRecordedLocator) || 'Unknown element',
         locator,
         structuredLocator,
         screen: resolvedScreen || "MainPage",
@@ -3569,7 +3582,15 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       } else if (e.data?.type === 'OPEN_ADD_STEP') {
         handleOpenAddStepModal(e.data?.index);
       } else if (e.data?.type === 'CONSOLE_LOG') {
-        setConsoleLogs(prev => [...prev, e.data.log]);
+        const log = e.data?.log;
+        if (!log || typeof log.message !== 'string') return;
+        if (log.sessionId && sessionIdRef.current && log.sessionId !== sessionIdRef.current) return;
+        setConsoleLogs(prev => [...prev, {
+          type: String(log.type || 'info'),
+          message: log.message,
+          timestamp: Number(log.timestamp) || Date.now(),
+          url: String(log.url || e.origin || 'Browser')
+        }].slice(-500));
       }
     };
     window.addEventListener('message', handleMessage);
@@ -6029,7 +6050,16 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
         return `  // Type into ${safeElementName || locVal}\n  const el = await driver.elementByXPath("${locVal}");\n  await el.sendKeys("${String(step.value || '')}");`;
       }
       if (action === 'assertion') {
-        return `  // Assert ${safeElementName || locVal}\n  const el = await driver.elementByXPath("${locVal}");\n  expect(await el.isDisplayed()).toBe(true);`;
+        const assertionType = step.assertionType || 'visible';
+        if (assertionType === 'url') return `  // Assert current URL\n  expect(await driver.getUrl()).toBe("${String(step.value || '')}");`;
+        const assertionCode = assertionType === 'hidden'
+          ? 'expect(await el.isDisplayed()).toBe(false);'
+          : assertionType === 'text'
+          ? `expect(await el.getText()).toBe("${String(step.value || '')}");`
+          : assertionType === 'class'
+          ? `expect(await el.getAttribute('class')).toContain("${String(step.value || '')}");`
+          : 'expect(await el.isDisplayed()).toBe(true);';
+        return `  // Assert ${safeElementName || locVal}\n  const el = await driver.elementByXPath("${locVal}");\n  ${assertionCode}`;
       }
       return `  // Action: ${action} on ${locVal}`;
     }
@@ -6087,7 +6117,15 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
       return `  await ${locExpr}.setInputFiles('${safeVal || 'file.png'}');`;
     }
     if (action === 'assertion') {
-      return `  await expect(${locExpr}).toHaveText('${safeVal}');`;
+      const assertionType = step.assertionType || 'visible';
+      if (assertionType === 'hidden') return `  await expect(${locExpr}).not.toBeVisible();`;
+      if (assertionType === 'text') return `  await expect(${locExpr}).toHaveText('${safeVal}');`;
+      if (assertionType === 'class') {
+        const classPattern = safeVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return `  await expect(${locExpr}).toHaveClass(new RegExp('(?:^|\\\\s)${classPattern}(?:\\\\s|$)'));`;
+      }
+      if (assertionType === 'url') return `  await expect(page).toHaveURL('${safeVal}');`;
+      return `  await expect(${locExpr}).toBeVisible();`;
     }
     return `  // Action: ${action} on ${locVal || ''}`;
   };
@@ -8485,17 +8523,17 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                             </div>
                             <h4 className={`text-[11px] font-black text-slate-100 uppercase tracking-wider ${step.skipped ? 'line-through' : ''}`}>
                               {step.action === 'fill' ? (
-                                 <span>Entered {step.masked ? <span className="text-amber-400 font-bold">SENSITIVE DATA ({String(step.placeholder || '')})</span> : `"${String(step.value || '')}"`} in "{String(step.elementName || step.locator?.primary?.value || 'input')}"</span>
+                                 <span>Entered {step.masked ? <span className="text-amber-400 font-bold">SENSITIVE DATA ({String(step.placeholder || '')})</span> : `"${String(step.value || '')}"`} in "{getStepElementDisplay(step)}"</span>
                                ) :
-                               step.action === 'click' ? `Clicked "${String(step.elementName || step.locator?.primary?.value || 'element')}"` :
+                               step.action === 'click' ? `Clicked "${getStepElementDisplay(step)}"` :
                                step.action === 'navigate' ? `Redirected to "${String(step.value || step.url || '')}"` :
-                               step.action === 'upload' ? `Uploaded to "${String(step.elementName || step.locator?.primary?.value || 'element')}": ${String(step.value || '')}` :
+                               step.action === 'upload' ? `Uploaded to "${getStepElementDisplay(step)}": ${String(step.value || '')}` :
                                step.action === 'scroll' ? `Scrolled page` :
-                               step.action === 'focus' ? `Focused on "${String(step.elementName || step.locator?.primary?.value || 'element')}"` :
-                               step.action === 'blur' ? `Blurred from "${String(step.elementName || step.locator?.primary?.value || 'element')}"` :
+                               step.action === 'focus' ? `Focused on "${getStepElementDisplay(step)}"` :
+                               step.action === 'blur' ? `Blurred from "${getStepElementDisplay(step)}"` :
                                step.action === 'visibility' ? `Tab switched to ${String(step.state || 'background')}` :
                                step.action === 'submit' ? `Submitted form` :
-                               `${String(step.action || 'step').toUpperCase()} ${String(step.elementName || step.locator?.primary?.value || '')}`}
+                               `${String(step.action || 'step').toUpperCase()} ${getStepElementDisplay(step)}`}
                             </h4>
                           </div>
                           <div className="flex items-center gap-2">

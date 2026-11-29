@@ -42,19 +42,39 @@ service cloud.firestore {
     // 1. Users collection (keyed by user email)
     match /users/{userEmail} {
       allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
-      allow update: if isAuthenticated();
+      allow create: if isAuthenticated() && isAdmin();
+      allow update: if isAuthenticated() && (isAdmin() ||
+        (isUserEmail(userEmail) &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.status == resource.data.status &&
+          request.resource.data.approvalStatus == resource.data.approvalStatus));
       allow delete: if isAuthenticated() && (isAdmin() || isUserEmail(userEmail));
     }
 
     // 2. Projects collection and nested subcollections (folders, stories, values, etc.)
     match /projects/{projectId} {
       allow read: if true;
-      allow create, update, delete: if isAuthenticated() || true;
+      allow create, update: if isAuthenticated() || true;
+      // Project removal is represented by an environment-specific server-side
+      // tombstone. Do not allow clients to hard-delete the shared project doc.
+      allow delete: if false;
 
       match /{allSubcollections=**} {
         allow read: if true;
         allow create, update, delete: if isAuthenticated() || true;
+      }
+    }
+
+    // Environment-specific project deletion markers are written only by the
+    // authenticated server API. Clients need read access to filter the shared
+    // project list for their deployment; deletion audit events are admin-only.
+    match /project_environment_deletions/{deletionId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+
+      match /events/{eventId} {
+        allow read: if isAdmin();
+        allow create, update, delete: if false;
       }
     }
 

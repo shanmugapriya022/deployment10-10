@@ -67,6 +67,22 @@ export interface AllurePlaybackReportProps {
 
 type AllureSidebarTab = 'suites' | 'overview' | 'graphs' | 'timeline' | 'behaviors' | 'packages';
 
+const fixLocatorExpression = (type: string, value: string, elementName: string): string => {
+  const escape = (text: string) => text.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const locator = escape(value.trim());
+  if (type === 'text') return `page.getByText('${locator}', { exact: true })`;
+  if (type === 'placeholder') return `page.getByPlaceholder('${locator}', { exact: true })`;
+  if (type === 'data-testid') return `page.getByTestId('${locator}')`;
+  if (type === 'name') return `page.locator('[name="${locator}"]')`;
+  if (type === 'role') {
+    const [role, ...nameParts] = value.split('=');
+    return `page.getByRole('${escape(role || 'button')}', { name: '${escape(nameParts.join('=') || elementName)}', exact: true })`;
+  }
+  if (type === 'id') return `page.locator('#${locator.replace(/^#/, '')}')`;
+  if (type === 'xpath') return `page.locator('xpath=${locator}')`;
+  return `page.locator('${locator}')`;
+};
+
 export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
   playbackFlow,
   playbackStatus,
@@ -99,6 +115,7 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
   const [fixingStepIndex, setFixingStepIndex] = useState<number>(0);
   const [fixFormState, setFixFormState] = useState<{
     action: string;
+    assertionType: 'visible' | 'hidden' | 'text' | 'class' | 'url';
     elementName: string;
     locatorValue: string;
     locatorType: string;
@@ -109,6 +126,7 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
     skipStep: boolean;
   }>({
     action: 'click',
+    assertionType: 'visible',
     elementName: '',
     locatorValue: '',
     locatorType: 'css',
@@ -295,13 +313,28 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
     const targetIndex = stepIndex >= 0 && stepIndex < steps.length ? stepIndex : 0;
     const step = steps[targetIndex];
     if (!step) return;
+    const structured = step.structuredLocator || step.locator?.structuredLocator || step.locator?.primary?.structuredLocator;
+    const structuredType = structured?.strategy === 'scope' ? structured.childStrategy : structured?.strategy;
+    const structuredInput = structuredType === 'role'
+      ? `${structured?.role || 'button'}=${structured?.name || ''}`
+      : ['text', 'label', 'placeholder', 'alt', 'title', 'testid'].includes(String(structuredType))
+      ? String(structured?.name || structured?.value || '')
+      : String(structured?.value || '');
+    const suggestedLocatorType = structuredType === 'testid' ? 'data-testid'
+      : ['label', 'alt', 'title'].includes(String(structuredType)) ? 'text' : structuredType;
+    const supportedLocatorTypes = ['css', 'xpath', 'text', 'id', 'name', 'role', 'placeholder', 'data-testid'];
+    const existingLocator = [structuredInput, step.locator?.primary?.value, ...(step.locator?.alternatives || []).map(candidate => candidate.value)]
+      .find(value => typeof value === 'string' && value.trim() && !/^(?:element|web element|ui element|unknown element|unknown|body)$/i.test(value.trim())) || '';
+    const existingElementName = [step.elementName, structured?.name, existingLocator]
+      .find(value => typeof value === 'string' && value.trim() && !/^(?:element|web element|ui element|unknown element|unknown|body)$/i.test(value.trim())) || 'Target element';
 
     setFixingStepIndex(targetIndex);
     setFixFormState({
-      action: overrides?.action || step.action || 'click',
-      elementName: overrides?.elementName || step.elementName || (step.locator?.primary?.value ? String(step.locator.primary.value) : 'element'),
-      locatorValue: overrides?.locatorValue || step.locator?.primary?.value || (step as any).selector || '',
-      locatorType: overrides?.locatorType || step.locator?.primary?.type || 'css',
+      action: overrides?.action || (step.action === 'assert' ? 'assertion' : step.action) || 'click',
+      assertionType: overrides?.assertionType || step.assertionType || 'visible',
+      elementName: overrides?.elementName || existingElementName,
+      locatorValue: overrides?.locatorValue || existingLocator || (step as any).selector || '',
+      locatorType: overrides?.locatorType || (supportedLocatorTypes.includes(String(suggestedLocatorType)) ? suggestedLocatorType : 'css'),
       value: overrides?.value !== undefined ? overrides.value : (step.value || ''),
       timeout: overrides?.timeout || (step as any).timeout || resolutionGuide.suggestedTimeout || 10000,
       scrollIntoView: overrides?.scrollIntoView !== undefined ? overrides.scrollIntoView : ((step as any).scrollIntoView ?? resolutionGuide.suggestedScrollIntoView ?? true),
@@ -316,9 +349,12 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
     if (!playbackFlow || fixingStepIndex < 0 || fixingStepIndex >= steps.length) return;
 
     const originalStep = steps[fixingStepIndex];
+    const locatorValue = fixFormState.locatorValue.trim();
+    const locatorExpression = fixLocatorExpression(fixFormState.locatorType, locatorValue, fixFormState.elementName);
     const updatedStep: RecordedStep = {
       ...originalStep,
-      action: fixFormState.action as any,
+      action: (fixFormState.action === 'assert' ? 'assertion' : fixFormState.action) as any,
+      assertionType: fixFormState.action === 'assertion' ? fixFormState.assertionType : originalStep.assertionType,
       elementName: fixFormState.elementName,
       value: fixFormState.value,
       skipped: fixFormState.skipStep,
@@ -326,15 +362,13 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
         ...originalStep.locator,
         primary: {
           type: (fixFormState.locatorType || 'css') as any,
-          value: fixFormState.locatorValue,
-          playwright: fixFormState.locatorValue.startsWith('page.')
-            ? fixFormState.locatorValue
-            : fixFormState.locatorType === 'xpath'
-            ? `page.locator('${fixFormState.locatorValue}')`
-            : `page.locator('${fixFormState.locatorValue}')`
+          value: locatorValue,
+          playwright: `${locatorExpression}${fixFormState.action === 'assertion' ? '' : `.${fixFormState.action}()`}`
         },
-        alternatives: originalStep.locator?.alternatives || []
+        alternatives: originalStep.locator?.alternatives || [],
+        structuredLocator: undefined
       },
+      structuredLocator: undefined,
       ...((fixFormState.timeout ? { timeout: fixFormState.timeout } : {}) as any),
       ...((fixFormState.scrollIntoView !== undefined ? { scrollIntoView: fixFormState.scrollIntoView } : {}) as any)
     };
@@ -1728,7 +1762,7 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
                       <option value="hover">hover (Hover Mouse)</option>
                       <option value="press">press (Keyboard Key)</option>
                       <option value="wait">wait (Explicit Pause)</option>
-                      <option value="assert">assert (Verify Assertion)</option>
+                      <option value="assertion">assert (Verify Assertion)</option>
                     </select>
                   </div>
 
@@ -1754,7 +1788,7 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
                       Target Locator / Selector
                     </label>
                     <span className="text-[10px] text-indigo-400 font-mono">
-                      CSS, XPath, Text, or Playwright Selector
+                      CSS, XPath, Text, Role, Placeholder, or Test ID
                     </span>
                   </div>
                   <div className="flex gap-2">
@@ -1769,28 +1803,47 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
                       <option value="id">id</option>
                       <option value="name">name</option>
                       <option value="role">role</option>
+                      <option value="placeholder">placeholder</option>
+                      <option value="data-testid">data-testid</option>
                     </select>
                     <input
                       type="text"
                       value={fixFormState.locatorValue}
                       onChange={(e) => setFixFormState(prev => ({ ...prev, locatorValue: e.target.value }))}
-                      placeholder="e.g. button:has-text('Login') or text='Submit' or //button"
+                      placeholder={fixFormState.locatorType === 'role' ? 'e.g. button=Sign in' : "e.g. #submit, Login, //button, [data-testid='submit']"}
                       className="flex-1 px-3 py-2 rounded-lg bg-[#1a1c24] border border-[#323646] text-indigo-300 text-xs font-mono focus:border-indigo-500 focus:outline-none"
                     />
                   </div>
                 </div>
 
                 {/* Value / Input payload */}
-                {(fixFormState.action === 'type' || fixFormState.action === 'navigate' || fixFormState.action === 'press' || fixFormState.action === 'scroll') && (
+                {fixFormState.action === 'assertion' && (
+                  <div>
+                    <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">Assertion Method</label>
+                    <select
+                      value={fixFormState.assertionType}
+                      onChange={(e) => setFixFormState(prev => ({ ...prev, assertionType: e.target.value as typeof prev.assertionType }))}
+                      className="w-full px-3 py-2 rounded-lg bg-[#1a1c24] border border-[#323646] text-white text-xs font-mono focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="visible">Visible (isVisible / isDisplayed)</option>
+                      <option value="hidden">Not visible</option>
+                      <option value="text">Text matches (toHaveText)</option>
+                      <option value="class">Class matches (toHaveClass)</option>
+                      <option value="url">URL matches (toHaveURL)</option>
+                    </select>
+                  </div>
+                )}
+
+                {(fixFormState.action === 'type' || fixFormState.action === 'navigate' || fixFormState.action === 'press' || fixFormState.action === 'scroll' || (fixFormState.action === 'assertion' && ['text', 'class', 'url'].includes(fixFormState.assertionType))) && (
                   <div>
                     <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">
-                      Action Value / Input
+                      {fixFormState.action === 'assertion' ? 'Expected Value' : 'Action Value / Input'}
                     </label>
                     <input
                       type="text"
                       value={fixFormState.value}
                       onChange={(e) => setFixFormState(prev => ({ ...prev, value: e.target.value }))}
-                      placeholder={fixFormState.action === 'navigate' ? 'https://example.com' : 'Text to enter...'}
+                      placeholder={fixFormState.assertionType === 'url' ? 'https://example.com/path or **/path' : fixFormState.assertionType === 'class' ? 'expected-css-class' : fixFormState.action === 'navigate' ? 'https://example.com' : fixFormState.action === 'assertion' ? 'Expected text, class, or URL' : 'Text to enter...'}
                       className="w-full px-3 py-2 rounded-lg bg-[#1a1c24] border border-[#323646] text-white text-xs font-mono focus:border-indigo-500 focus:outline-none"
                     />
                   </div>
@@ -1844,9 +1897,24 @@ export const AllurePlaybackReport: React.FC<AllurePlaybackReportProps> = ({
                   Generated Code Preview
                 </span>
                 <p className="text-emerald-400">
-                  {fixFormState.skipStep 
-                    ? `// Step #${fixingStepIndex + 1} skipped`
-                    : `await page.locator('${fixFormState.locatorValue || fixFormState.elementName}').${fixFormState.action}(${fixFormState.value ? `'${fixFormState.value}', ` : ''}{ timeout: ${fixFormState.timeout} });`}
+                      {fixFormState.skipStep
+                        ? `// Step #${fixingStepIndex + 1} skipped`
+                        : fixFormState.action === 'assertion'
+                        ? (() => {
+                            const locator = fixLocatorExpression(fixFormState.locatorType, fixFormState.locatorValue, fixFormState.elementName);
+                            const expected = fixFormState.value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+                            const className = fixFormState.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                            if (fixFormState.assertionType === 'url') return `await expect(page).toHaveURL('${expected}');`;
+                            const matcher = fixFormState.assertionType === 'visible'
+                              ? `toBeVisible({ timeout: ${fixFormState.timeout} })`
+                              : fixFormState.assertionType === 'hidden'
+                              ? `not.toBeVisible({ timeout: ${fixFormState.timeout} })`
+                              : fixFormState.assertionType === 'text'
+                              ? `toHaveText('${expected}', { timeout: ${fixFormState.timeout} })`
+                              : `toHaveClass(/(?:^|\\s)${className}(?:\\s|$)/, { timeout: ${fixFormState.timeout} })`;
+                            return `await expect(${locator}).${matcher};`;
+                          })()
+                        : `await page.locator('${fixFormState.locatorValue || fixFormState.elementName}').${fixFormState.action}(${fixFormState.value ? `'${fixFormState.value}', ` : ''}{ timeout: ${fixFormState.timeout} });`}
                 </p>
               </div>
             </div>

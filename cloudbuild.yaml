@@ -11,6 +11,7 @@ steps:
   - name: gcr.io/cloud-builders/docker
     args:
       - build
+      - --build-arg=VITE_APP_ENVIRONMENT=production
       - -t
       - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE}:$COMMIT_SHA
       - .
@@ -38,6 +39,7 @@ steps:
       - --timeout=900
       - --concurrency=10
       - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
+      - --update-env-vars=APP_ENVIRONMENT=production,ENABLE_BACKUP_REPLICATION=false
       - --quiet
 
 images:

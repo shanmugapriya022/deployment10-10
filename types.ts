@@ -583,6 +583,7 @@ export interface UniversalLocator {
 export interface RecordedStep {
   id: string;
   action: 'click' | 'dblclick' | 'type' | 'fill' | 'select' | 'selectOption' | 'check' | 'uncheck' | 'hover' | 'scroll' | 'swipe' | 'long_press' | 'drag' | 'drop' | 'assertion' | 'navigate' | 'wait' | 'press' | 'upload' | 'focus' | 'blur' | 'visibility' | 'submit' | 'dialog' | 'open_tab' | 'close_tab' | 'switch_tab' | 'shortcut';
+  assertionType?: 'visible' | 'hidden' | 'text' | 'class' | 'url';
   locator: UniversalLocator;
   structuredLocator?: StructuredLocator;
   elementName?: string;

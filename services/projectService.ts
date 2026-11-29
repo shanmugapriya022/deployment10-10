@@ -12,7 +12,8 @@ import {
   Timestamp,
   FieldValue
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../firebase";
+import { db, auth, handleFirestoreError, OperationType } from "../firebase";
+import { APP_ENVIRONMENT } from "../utils/appEnvironment";
 import { syncAddDoc, syncUpdateDoc, syncDeleteDoc, syncSetDoc } from "./firestoreSync";
 import { isApiTestingScenario, isApiTestingCase, TestCase, TestScenario, Project, User, UserRole } from "../types";
 import seededUsers from "./seededUsers";
@@ -1904,13 +1905,50 @@ export const updateProjectFirestoreImmediate = async (projectId: string, data: a
 
 export const deleteProject = async (projectId: string) => {
   if (!projectId) return;
-  const path = `projects/${projectId}`;
-  const ref = doc(db, "projects", projectId);
-  try {
-    await syncDeleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  if (!APP_ENVIRONMENT) throw new Error('Project deletion is disabled because this deployment has no valid environment configuration.');
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Sign in again before deleting this project.');
+
+  const token = await currentUser.getIdToken();
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/environment-delete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ environment: APP_ENVIRONMENT })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(result?.error || `Could not delete project (${response.status}).`);
   }
+};
+
+/** Restore a project in the current environment only. Server authorization is authoritative. */
+export const restoreProjectInCurrentEnvironment = async (projectId: string) => {
+  if (!projectId) return;
+  if (!APP_ENVIRONMENT) throw new Error('Project restore is disabled because this deployment has no valid environment configuration.');
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Sign in again before restoring this project.');
+
+  const token = await currentUser.getIdToken();
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/environment-restore`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ environment: APP_ENVIRONMENT })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result?.error || `Could not restore project (${response.status}).`);
+};
+
+export const listDeletedProjectsInCurrentEnvironment = async (): Promise<Array<{ id: string; name: string; deletedAt?: string }>> => {
+  if (!APP_ENVIRONMENT) throw new Error('Deleted projects are unavailable because this deployment has no valid environment configuration.');
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Sign in again to view deleted projects.');
+  const token = await currentUser.getIdToken();
+  const response = await fetch('/api/projects/environment-deletions', {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result?.error || `Could not load deleted projects (${response.status}).`);
+  return Array.isArray(result.projects) ? result.projects : [];
 };
 
 export const allocateProject = async (projectId: string, email: string, role: 'Admin' | 'Team Member' = 'Team Member') => {

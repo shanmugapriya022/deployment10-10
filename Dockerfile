@@ -7,6 +7,11 @@ FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
+# The frontend needs a build-time environment label so each URL filters only
+# its own project-deletion tombstones.
+ARG VITE_APP_ENVIRONMENT
+ENV VITE_APP_ENVIRONMENT=${VITE_APP_ENVIRONMENT}
+
 # Optimize Node memory and Playwright download behavior during build
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright

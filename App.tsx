@@ -50,7 +50,7 @@ import {
   Workflow
 } from 'lucide-react';
 import MobileTesting from './components/MobileTesting';
-import { onSnapshot, query, collection, where, doc, orderBy, limit, serverTimestamp, getDocFromServer, or } from "firebase/firestore";
+import { onSnapshot, query, collection, where, doc, orderBy, limit, serverTimestamp, getDoc, getDocFromServer, or } from "firebase/firestore";
 import { signOut, onIdTokenChanged } from "firebase/auth";
 import { db, auth, handleFirestoreError, OperationType } from "./firebase";
 import { syncUpdateDoc, syncSetDoc } from "./services/firestoreSync";
@@ -78,6 +78,8 @@ import UserManagement from './components/UserManagement';
 import Reports from './components/Reports';
 import RecordAndPlay from './components/RecordAndPlay';
 import AuthComponent from './components/Auth';
+import UserApprovals from './components/UserApprovals';
+import { isUserApprovalAdmin } from './utils/userApprovalConfig';
 import { AutomatiqaLogo } from './components/AutomatiqaLogo';
 import { JiraSettings } from './components/JiraSettings';
 import { GithubSettings } from './components/GithubSettings';
@@ -102,8 +104,10 @@ import { saveProjectBackup, mergeAutomationScriptsWithBackup, mergeUploadVideoFl
 import { loadAllProjectFoldersAndStories } from './services/folderPersistenceService';
 import { toast as sonnerToast } from 'sonner';
 import { logger } from './services/appLogger';
+import { APP_ENVIRONMENT, IS_LOCAL_DEVELOPMENT } from './utils/appEnvironment';
+import { filterProjectsForEnvironment, getDeletedProjectIdsForEnvironment } from './utils/projectEnvironmentVisibility';
 
-type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'functional_performance' | 'jmeter_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
+type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'functional_performance' | 'jmeter_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 Minutes
 
@@ -124,6 +128,9 @@ const App: React.FC = () => {
   });
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isProjectsLoading, setIsProjectsLoading] = useState(false);
+  const [projectDeletionStateReady, setProjectDeletionStateReady] = useState(false);
+  const [projectDeletionStateError, setProjectDeletionStateError] = useState(false);
+  const [environmentDeletedProjectIds, setEnvironmentDeletedProjectIds] = useState<Set<string> | null>(null);
   const [testCaseInitialView, setTestCaseInitialView] = useState<'folders' | 'scenarios'>('scenarios');
   const [scriptInitialFolder, setScriptInitialFolder] = useState<{ id?: string; name?: string } | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -461,7 +468,82 @@ const App: React.FC = () => {
           }
         } else {
           logAuthDiagnostic('Auth state listener: user authenticated', { email: firebaseUser.email });
-          setUser(prev => {
+          (async () => {
+          try {
+            const token = await firebaseUser.getIdToken();
+            const response = await fetch('/api/auth/session-status', { headers: { Authorization: `Bearer ${token}` } });
+            if (response.status === 401 || response.status === 403) {
+              const denial = await response.json().catch(() => ({}));
+              logAuthDiagnostic('Session rejected by account approval API', { status: response.status, reason: denial?.error });
+              await signOut(auth).catch(() => {});
+              setUser(null);
+              clearStaleAuthSession();
+              return;
+            }
+            const result = await response.json();
+            let approvedProfile = result?.allowed === true && result?.user ? result.user as User : null;
+
+            // In local development the server may not have Firebase Admin
+            // credentials. Only use the client Firestore fallback for missing
+            // or unavailable API responses, never for an explicit 401/403.
+            if (!approvedProfile && (response.status === 404 || response.status >= 500)) {
+              const email = String(firebaseUser.email || '').trim().toLowerCase();
+              const profileSnap = await getDoc(doc(db, 'users', email));
+              if (profileSnap.exists()) {
+                const profile = profileSnap.data() as any;
+                const status = String(profile.status || 'active').toLowerCase();
+                const approvalStatus = String(profile.approvalStatus || '').toLowerCase();
+                if (status === 'active' && !['pending', 'rejected'].includes(approvalStatus)) {
+                  approvedProfile = {
+                    ...profile,
+                    email,
+                    name: profile.name || firebaseUser.displayName || email.split('@')[0],
+                    assignedProjectIds: Array.isArray(profile.assignedProjectIds) ? profile.assignedProjectIds : []
+                  } as User;
+                  logAuthDiagnostic('Account approval checked via Firestore fallback', { email });
+                }
+              }
+            }
+
+            if (!approvedProfile) {
+              logAuthDiagnostic('Session rejected by account approval check', { status: response.status, reason: result?.error });
+              await signOut(auth).catch(() => {});
+              setUser(null);
+              clearStaleAuthSession();
+              return;
+            }
+            setUser(approvedProfile);
+            sessionStorage.setItem('automatiqa_user', JSON.stringify(approvedProfile));
+            localStorage.setItem('automatiqa_user', JSON.stringify(approvedProfile));
+          } catch (error) {
+            logAuthDiagnostic('Approval API unavailable; checking the signed-in user profile directly', { message: (error as any)?.message });
+            try {
+              const email = String(firebaseUser.email || '').trim().toLowerCase();
+              const profileSnap = await getDoc(doc(db, 'users', email));
+              const profile = profileSnap.exists() ? profileSnap.data() as any : null;
+              const status = String(profile?.status || 'active').toLowerCase();
+              const approvalStatus = String(profile?.approvalStatus || '').toLowerCase();
+              if (profile && status === 'active' && !['pending', 'rejected'].includes(approvalStatus)) {
+                const approvedProfile = {
+                  ...profile,
+                  email,
+                  name: profile.name || firebaseUser.displayName || email.split('@')[0],
+                  assignedProjectIds: Array.isArray(profile.assignedProjectIds) ? profile.assignedProjectIds : []
+                } as User;
+                setUser(approvedProfile);
+                sessionStorage.setItem('automatiqa_user', JSON.stringify(approvedProfile));
+                localStorage.setItem('automatiqa_user', JSON.stringify(approvedProfile));
+                return;
+              }
+            } catch (fallbackError) {
+              logAuthDiagnostic('Direct Firestore approval fallback failed', { message: (fallbackError as any)?.message });
+            }
+            await signOut(auth).catch(() => {});
+            setUser(null);
+            clearStaleAuthSession();
+          }
+          })();
+          /* setUser(prev => {
             if (prev && prev.email.toLowerCase() === firebaseUser.email?.toLowerCase()) {
               return prev;
             }
@@ -502,7 +584,7 @@ const App: React.FC = () => {
               role: isSuper ? UserRole.SUPER_ADMIN : initialRole,
               assignedProjectIds: initialAssigned
             };
-          });
+          }); */
         }
       },
       (error) => {
@@ -574,6 +656,12 @@ const App: React.FC = () => {
     const unsubUser = onSnapshot(doc(db, "users", emailLower), async (docSnap) => {
       if (docSnap.exists()) {
         const freshUserData = docSnap.data() as User;
+        if (String((freshUserData as any).status || 'active').toLowerCase() !== 'active' || ['pending', 'rejected'].includes(String((freshUserData as any).approvalStatus || '').toLowerCase())) {
+          setUser(null);
+          await signOut(auth).catch(() => {});
+          clearStaleAuthSession();
+          return;
+        }
 
         // Ensure sathya@qaoncloud.com is never treated as Super Admin
         if (emailLower === 'sathya@qaoncloud.com' && freshUserData.role === UserRole.SUPER_ADMIN) {
@@ -622,23 +710,9 @@ const App: React.FC = () => {
         });
         sessionStorage.setItem('automatiqa_user', JSON.stringify(normalizedUser));
       } else {
-        // If user doc doesn't exist yet in this database, check seeded users and auto-provision
-        const seeded = (seededUsers as any[]).find(u => u.id?.toLowerCase() === emailLower || u.data?.email?.toLowerCase() === emailLower);
-        const seededData = seeded?.data;
-        const isDefaultSuperAdmin = emailLower === 'shanmugapriya@qaoncloud.com' || emailLower === 'vinuta@qaoncloud.com';
-        
-        const autoUser: User = {
-          email: emailLower,
-          name: seededData?.name || user.name || emailLower.split('@')[0],
-          role: (seededData?.role as UserRole) || (isDefaultSuperAdmin ? UserRole.SUPER_ADMIN : (user.role || UserRole.TEAM_MEMBER)),
-          assignedProjectIds: Array.isArray(seededData?.assignedProjectIds) ? seededData.assignedProjectIds : (user.assignedProjectIds || [])
-        };
-
-        try {
-          await syncSetDoc(doc(db, "users", emailLower), { ...autoUser, status: 'active', createdAt: new Date().toISOString() });
-        } catch (err) {
-          console.warn("Auto-provision user document error:", err);
-        }
+        setUser(null);
+        await signOut(auth).catch(() => {});
+        clearStaleAuthSession();
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, path);
@@ -696,6 +770,91 @@ const App: React.FC = () => {
       if (idleTimer) window.clearTimeout(idleTimer);
     };
   }, [user]);
+
+  // Load this deployment's project tombstones before exposing project data.
+  // Local development intentionally displays shared projects from both environments.
+  useEffect(() => {
+    if (!isAuthReady || !user || !auth.currentUser) {
+      setEnvironmentDeletedProjectIds(null);
+      setProjectDeletionStateReady(false);
+      setProjectDeletionStateError(false);
+      return;
+    }
+
+    // Local development is a cross-environment inspection view: keep all shared
+    // projects visible regardless of Production or Staging tombstones.
+    if (IS_LOCAL_DEVELOPMENT) {
+      setEnvironmentDeletedProjectIds(new Set());
+      setProjectDeletionStateReady(true);
+      setProjectDeletionStateError(false);
+      return;
+    }
+    if (!APP_ENVIRONMENT) {
+      setEnvironmentDeletedProjectIds(null);
+      setProjectDeletionStateReady(false);
+      setProjectDeletionStateError(true);
+      return;
+    }
+
+    setProjectDeletionStateReady(false);
+    setProjectDeletionStateError(false);
+    setEnvironmentDeletedProjectIds(null);
+    let cancelled = false;
+    let backendFallbackStarted = false;
+    const loadVisibilityFromServer = async (cause?: unknown) => {
+      if (backendFallbackStarted || cancelled) return;
+      backendFallbackStarted = true;
+      try {
+        const currentUser = auth.currentUser;
+        if (!currentUser) throw new Error('Sign in again to verify project visibility.');
+        const token = await currentUser.getIdToken();
+        const response = await fetch('/api/projects/environment-deletion-ids', {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result?.error || `Project visibility request failed (${response.status}).`);
+        if (result?.environment !== APP_ENVIRONMENT || !Array.isArray(result?.deletedProjectIds)) {
+          throw new Error('The server returned project visibility for a different environment.');
+        }
+        if (cancelled) return;
+        setEnvironmentDeletedProjectIds(new Set(result.deletedProjectIds.filter((id: unknown): id is string => typeof id === 'string')));
+        setProjectDeletionStateReady(true);
+        setProjectDeletionStateError(false);
+      } catch (error) {
+        if (cancelled) return;
+        setEnvironmentDeletedProjectIds(null);
+        setProjectDeletionStateReady(false);
+        setProjectDeletionStateError(true);
+        sonnerToast.error('Could not load project visibility state. Projects are hidden until it can be checked.');
+        console.error('[ProjectVisibility] Server fallback failed:', error, cause);
+      }
+    };
+    const deletionsQuery = query(
+      collection(db, 'project_environment_deletions'),
+      where('environment', '==', APP_ENVIRONMENT)
+    );
+    const unsubscribe = onSnapshot(deletionsQuery, { includeMetadataChanges: true }, (snapshot) => {
+      if (snapshot.metadata.fromCache) {
+        void loadVisibilityFromServer(new Error('Firestore returned a cached visibility snapshot.'));
+        return;
+      }
+      setEnvironmentDeletedProjectIds(getDeletedProjectIdsForEnvironment(
+        snapshot.docs.map(deletion => deletion.data()),
+        APP_ENVIRONMENT
+      ));
+      setProjectDeletionStateReady(true);
+      setProjectDeletionStateError(false);
+    }, (error) => {
+      console.warn('[ProjectVisibility] Client read unavailable; using authenticated server fallback:', error);
+      void loadVisibilityFromServer(error);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [isAuthReady, user?.email, APP_ENVIRONMENT]);
 
   // Real-time Firestore Sync for Projects
   useEffect(() => {
@@ -1391,9 +1550,12 @@ const App: React.FC = () => {
   }, [activeTab]);
 
   const accessibleProjects = useMemo(() => {
-    if (!user) return [];
-    return filterUserAccessibleProjects(projects, user);
-  }, [projects, user]);
+    if (!user || !projectDeletionStateReady || !environmentDeletedProjectIds) return [];
+    const visibleProjects = filterProjectsForEnvironment(projects, environmentDeletedProjectIds);
+    return filterUserAccessibleProjects(visibleProjects, user);
+  }, [projects, user, projectDeletionStateReady, environmentDeletedProjectIds]);
+
+  const visibleProjects = accessibleProjects;
 
   const activeProject = useMemo(() => {
     if (!accessibleProjects.length) return null;
@@ -2323,6 +2485,7 @@ const App: React.FC = () => {
     { id: 'ui_testing', label: 'UI Testing', icon: <Layout size={20} /> },
     ...(canViewReports ? [{ id: 'reports', label: 'Reports', icon: <BarChart3 size={20} /> }] : []),
     ...(isGlobalAdmin || isAdmin ? [{ id: 'user_management', label: 'Access Control', icon: <Users size={20} /> }] : []),
+    ...(isUserApprovalAdmin(user.email) ? [{ id: 'user_approvals', label: 'Registration Approvals', icon: <ShieldCheck size={20} /> }] : []),
   ];
 
   const renderContent = () => {
@@ -2331,7 +2494,15 @@ const App: React.FC = () => {
     // Guard for project-specific tabs
     const projectTabs = ['ai_user_generator', 'scenarios', 'cases', 'manual', 'execution', 'execution_manual_cases', 'execution_scripts', 'execution_api', 'execution_performance', 'scripts', 'record_play', 'mobile_testing', 'api', 'performance', 'web_performance', 'functional_performance', 'jmeter_performance', 'ui_testing', 'settings_jira', 'settings_github', 'settings_slack'];
     if (projectTabs.includes(activeTab) && !activeProject) {
-      if (isProjectsLoading) {
+      if (projectDeletionStateError) {
+        return (
+          <div className="flex flex-col items-center justify-center min-h-[60vh] bg-white rounded-[3rem] border border-red-100 shadow-sm p-12 text-center">
+            <AlertTriangle size={36} className="text-red-500 mb-5" />
+            <p className="text-sm font-bold text-slate-700">Project visibility could not be verified. Reload the page or contact an administrator.</p>
+          </div>
+        );
+      }
+      if (isProjectsLoading || !projectDeletionStateReady) {
         return (
           <div className="flex flex-col items-center justify-center min-h-[60vh] bg-white rounded-[3rem] border border-slate-100 shadow-sm p-12 text-center">
             <Loader2 size={36} className="animate-spin text-indigo-500 mb-5" />
@@ -2359,11 +2530,12 @@ const App: React.FC = () => {
     }
 
     switch (activeTab) {
-      case 'dashboard': return <Dashboard user={contextualUser} projects={projects} activeProject={activeProject} />;
-      case 'projects': return <ProjectList user={contextualUser} projects={projects} setProjects={setProjects} onSelectProject={(id) => { setSelectedProjectId(id); setActiveTab('ai_user_generator'); }} />;
+      case 'user_approvals': return isUserApprovalAdmin(user.email) ? <UserApprovals /> : <div className="p-10 text-center">Unauthorized</div>;
+      case 'dashboard': return <Dashboard user={contextualUser} projects={visibleProjects} activeProject={activeProject} />;
+      case 'projects': return <ProjectList user={contextualUser} projects={visibleProjects} setProjects={setProjects} onSelectProject={(id) => { setSelectedProjectId(id); setActiveTab('ai_user_generator'); }} />;
       case 'rag': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <RAGDashboard currentProject={activeProject} projects={projects} />;
+        return <RAGDashboard currentProject={activeProject} projects={visibleProjects} />;
       case 'ai_user_generator': return <AIGeneratorUser project={activeProject!} user={contextualUser} onUpdateProject={updateProject} />;
       case 'scenarios': return (
         <ScenarioGenerator
@@ -2683,7 +2855,7 @@ const App: React.FC = () => {
         return <AICacheSettings />;
       case 'settings_credits': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <CreditConsumption currentUser={contextualUser || user} activeProject={activeProject} projects={projects} onSelectProject={(id) => setSelectedProjectId(id)} />;
+        return <CreditConsumption currentUser={contextualUser || user} activeProject={activeProject} projects={visibleProjects} onSelectProject={(id) => setSelectedProjectId(id)} />;
       case 'api': return <ApiTesting project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
       case 'performance': return <PerformanceTesting project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
       case 'web_performance': 
@@ -2700,14 +2872,14 @@ const App: React.FC = () => {
       case 'ui_testing': return <UITesting project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
       case 'user_management': 
         if (!isGlobalAdmin && !isAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access</div>;
-        return <UserManagement currentUser={user || contextualUser} projects={projects} activeProject={activeProject} />;
+        return <UserManagement currentUser={user || contextualUser} projects={visibleProjects} activeProject={activeProject} />;
       case 'token_consumption':
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <CreditConsumption currentUser={user || contextualUser} activeProject={activeProject} projects={projects} onSelectProject={(id) => setSelectedProjectId(id)} />;
+        return <CreditConsumption currentUser={user || contextualUser} activeProject={activeProject} projects={visibleProjects} onSelectProject={(id) => setSelectedProjectId(id)} />;
       case 'reports': 
         if (!canViewReports) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access</div>;
-        return <Reports projects={projects} activeProject={activeProject} user={contextualUser} />;
-      default: return <Dashboard user={contextualUser} projects={projects} activeProject={activeProject} />;
+        return <Reports projects={visibleProjects} activeProject={activeProject} user={contextualUser} />;
+      default: return <Dashboard user={contextualUser} projects={visibleProjects} activeProject={activeProject} />;
     }
   };
 
@@ -3410,7 +3582,7 @@ const App: React.FC = () => {
         user={contextualUser}
         activeTab={activeTab}
         activeProject={activeProject}
-        projects={projects}
+        projects={visibleProjects}
         onNavigate={(tab: ActiveTab) => setActiveTab(tab)}
       />
       <JiraBugModal 

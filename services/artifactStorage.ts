@@ -33,9 +33,24 @@ export async function savePerformanceAnalysisReport(
   const safeProjectId = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeReportId = reportId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const reportRef = ref(storage, `performance_api_reports/${safeProjectId}/${safeReportId}.md`);
-  const uploaded = await uploadBytes(reportRef, new Blob([report], { type: 'text/markdown; charset=utf-8' }), {
-    contentType: 'text/markdown; charset=utf-8'
+  // Firebase Storage can retry a CORS/network failure for several minutes.
+  // Bound this wait so the caller can still save the report in the project
+  // repository and release its loading state.
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error('Shared report upload timed out. Check Firebase Storage CORS and retry.')), 10_000);
   });
+  let uploaded;
+  try {
+    uploaded = await Promise.race([
+      uploadBytes(reportRef, new Blob([report], { type: 'text/markdown; charset=utf-8' }), {
+        contentType: 'text/markdown; charset=utf-8'
+      }),
+      timeout
+    ]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
   return getDownloadURL(uploaded.ref);
 }
 

@@ -9,6 +9,7 @@
     "dev:fullstack": "tsx server.ts",
     "agent": "node public/automatiqa-agent.js",
     "start": "node dist/server.cjs",
+    "test:backup:emulator": "npx --yes firebase-tools@15.37.0 emulators:exec --project demo-automatiqa --only firestore,auth,storage \"node tests/backup-emulator.test.mjs\"",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "preview": "vite preview --host 0.0.0.0",
     "lint": "tsc --noEmit"
@@ -32,6 +33,7 @@
     "firebase": "^12.8.0",
     "firebase-admin": "^14.0.0",
     "framer-motion": "12.38.0",
+    "google-auth-library": "^10.5.0",
     "http-proxy-middleware": "^3.0.5",
     "jsdom": "^30.0.1",
     "jspdf": "^4.2.1",

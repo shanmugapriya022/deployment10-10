@@ -20,7 +20,9 @@ export default defineConfig(({ mode }) => {
       define: {
         // Strict security: Never expose Gemini credentials to the frontend browser bundle
         'process.env.API_KEY': JSON.stringify(''),
-        'process.env.GEMINI_API_KEY': JSON.stringify('')
+        'process.env.GEMINI_API_KEY': JSON.stringify(''),
+        __APP_ENVIRONMENT__: JSON.stringify(env.VITE_APP_ENVIRONMENT || ''),
+        __APP_IS_DEV__: JSON.stringify(mode === 'development')
       },
       resolve: {
         alias: {

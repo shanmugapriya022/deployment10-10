@@ -6,15 +6,13 @@ import {
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword 
 } from "firebase/auth";
-import { db, auth, backupAuth, handleFirestoreError, OperationType } from '../firebase';
-import { User as UserType, UserRole, NotificationType } from '../types';
-import { notifyAdmins, createNotification } from '../services/notificationService';
-import { syncSetDoc } from '../services/firestoreSync';
+import { db, auth, handleFirestoreError, OperationType } from '../firebase';
+import { User as UserType, UserRole } from '../types';
 import { parseApiResponse } from '../services/apiUtils';
 import { clearStaleAuthSession, logAuthDiagnostic } from '../services/authService';
 import { signOut } from 'firebase/auth';
-import seededUsers from '../services/seededUsers';
 import { AutomatiqaLogo } from './AutomatiqaLogo';
+import { getWorkspaceEmailError } from '../utils/userApprovalConfig';
 
 interface AuthProps {
   onLogin: (user: UserType) => void;
@@ -33,9 +31,11 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [email, setEmail] = useState('');
+  const workspaceEmailError = view === 'signup' ? getWorkspaceEmailError(email) : '';
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [name, setName] = useState('');
+  const [companyName, setCompanyName] = useState('');
 
   const clearState = () => {
     setError('');
@@ -45,6 +45,7 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setPassword('');
     setConfirmPassword('');
     setName('');
+    setCompanyName('');
     setShowPassword(false);
     setShowConfirmPassword(false);
   };
@@ -59,43 +60,21 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setError('');
     const normalizedEmail = email.trim().toLowerCase();
     if (!normalizedEmail) { setError('Email address is required.'); return; }
+    if (getWorkspaceEmailError(normalizedEmail)) { setError(''); return; }
     if (password !== confirmPassword) { setError('Passwords do not match.'); return; }
     if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
     setIsLoading(true);
-    const path = `users/${normalizedEmail}`;
     try {
-      const userCredential = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
-      
-      // Mirror registration to Backup Project Auth
-      try {
-        await createUserWithEmailAndPassword(backupAuth, normalizedEmail, password);
-      } catch (bAuthErr) {
-        console.warn("Backup Auth user mirror note:", bAuthErr);
-      }
-
-      const userRef = doc(db, "users", normalizedEmail);
-      
-      // Default admin logic: the users with specified emails are automatically Super Admins
-      const isDefaultSuperAdmin = normalizedEmail === 'shanmugapriya@qaoncloud.com' || normalizedEmail === 'vinuta@qaoncloud.com';
-      
-      const newUser: UserType = {
-        email: normalizedEmail,
-        name: name.trim() || normalizedEmail.split('@')[0],
-        role: isDefaultSuperAdmin ? UserRole.SUPER_ADMIN : UserRole.TEAM_MEMBER,
-        assignedProjectIds: []
-      };
-      await syncSetDoc(userRef, { ...newUser, status: 'active', createdAt: new Date().toISOString() });
-      await createNotification({
-        recipientEmail: normalizedEmail,
-        senderName: 'System Engine',
-        type: NotificationType.USER_SIGNUP,
-        title: 'Welcome to AutomatiQA',
-        message: `Welcome ${newUser.name}! Your account has been registered successfully. Admin will assign workspace projects.`
+      const response = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalizedEmail, password, name: name.trim(), companyName: companyName.trim() })
       });
-      await notifyAdmins('New User Registration', `${newUser.name} (${newUser.email}) registered a new account.`, 'System Engine', NotificationType.USER_SIGNUP);
+      const result = await parseApiResponse<{ message?: string; emailDeliveryStatus?: string }>(response);
+      if (!result.ok) throw new Error(result.error || 'Registration could not be completed.');
       setIsLoading(false);
-      setSuccessMsg('Account created successfully! Please sign in to establish your session.');
-      setTimeout(() => { switchView('login'); setEmail(normalizedEmail); }, 2000);
+      setSuccessMsg('Registration received. Your account is disabled until an AutomatiQA admin approves it.');
+      setTimeout(() => { switchView('login'); setEmail(normalizedEmail); }, 4000);
     } catch (err: any) {
       if (err.code) {
         const code = err.code || '';
@@ -104,9 +83,7 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
         else if (code === 'auth/weak-password') setError("The password is too weak. Use at least 6 characters.");
         else if (code === 'auth/network-request-failed') setError("Network verification failed. Please check your connectivity.");
         else setError("Onboarding failed. Please ensure all fields are correct.");
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+      } else setError(err.message || 'Registration could not be completed. Please try again.');
       setIsLoading(false);
     }
   };
@@ -206,51 +183,52 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
       }
 
       if (!userSnap || !userSnap.exists()) {
-        // Find seeded user data if available
-        const seeded = (seededUsers as any[]).find(u => u.id?.toLowerCase() === normalizedEmail || u.data?.email?.toLowerCase() === normalizedEmail);
-        const seededData = seeded?.data;
-
-        const isDefaultSuperAdmin = normalizedEmail === 'shanmugapriya@qaoncloud.com' || normalizedEmail === 'vinuta@qaoncloud.com';
-        const rawName = normalizedEmail.split('@')[0];
-        const formattedName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
-
-        const newUser: UserType = {
-          email: normalizedEmail,
-          name: seededData?.name || auth.currentUser?.displayName || formattedName,
-          role: (seededData?.role as UserRole) || (isDefaultSuperAdmin ? UserRole.SUPER_ADMIN : UserRole.TEAM_MEMBER),
-          assignedProjectIds: seededData?.assignedProjectIds || []
-        };
-
-        try {
-          await syncSetDoc(userRef, { ...newUser, status: 'active', createdAt: new Date().toISOString() });
-        } catch (syncErr) {
-          console.warn("Failed to persist auto-provisioned profile to Firestore, proceeding with session:", syncErr);
-        }
-
+        await signOut(auth).catch(() => {});
+        setError('No AutomatiQA account profile exists for this sign-in. Please contact an administrator.');
         setIsLoading(false);
-        try {
-          sessionStorage.setItem('automatiqa_user', JSON.stringify(newUser));
-          localStorage.setItem('automatiqa_user', JSON.stringify(newUser));
-        } catch (e) {}
-        logAuthDiagnostic('Login succeeded with auto-provisioned user', { email: normalizedEmail, role: newUser.role });
-        onLogin(newUser);
         return;
       }
 
       const userData = userSnap.data() as UserType;
+      const approvalStatus = String((userData as any).approvalStatus || '').toLowerCase();
+      const accountStatus = String((userData as any).status || 'active').toLowerCase();
+      if (accountStatus !== 'active' || ['pending', 'rejected'].includes(approvalStatus)) {
+        await signOut(auth).catch(() => {});
+        setError(approvalStatus === 'pending' || accountStatus === 'pending'
+          ? 'Your account is awaiting admin approval.'
+          : 'This account is not approved for sign-in. Please contact an administrator.');
+        setIsLoading(false);
+        return;
+      }
       setIsLoading(false);
       try {
         sessionStorage.setItem('automatiqa_user', JSON.stringify(userData));
         localStorage.setItem('automatiqa_user', JSON.stringify(userData));
       } catch (e) {}
       logAuthDiagnostic('Login succeeded with existing profile', { email: normalizedEmail, role: userData.role });
+      auth.currentUser?.getIdToken().then(token => fetch('/api/auth/login-notification', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+      })).catch(() => {});
       onLogin(userData);
     } catch (err: any) {
       logAuthDiagnostic('Login error encountered', { code: err.code, message: err.message });
       if (err.code) {
         const code = err.code || '';
         const message = err.message || '';
-        if (code === 'auth/invalid-credential' || code === 'auth/invalid-login-credentials' || code === 'auth/wrong-password' || code === 'auth/user-not-found' || message.includes('auth/invalid-credential') || message.includes('invalid-credential')) {
+        if (code === 'auth/user-disabled') {
+          try {
+            const statusResponse = await fetch('/api/auth/registration-status', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: normalizedEmail })
+            });
+            const statusResult = await parseApiResponse<{ status?: string }>(statusResponse);
+            const status = String(statusResult.data?.status || '').toLowerCase();
+            if (status === 'pending') setError('Your account is awaiting administrator approval. You will receive an email once your account is approved.');
+            else if (status === 'rejected') setError('Your account registration has been rejected. Please contact the AutomatiQA administrator.');
+            else setError('This account is disabled. Please contact the AutomatiQA administrator.');
+          } catch {
+            setError('This account is not approved for sign-in yet. Please contact the AutomatiQA administrator.');
+          }
+        } else if (code === 'auth/invalid-credential' || code === 'auth/invalid-login-credentials' || code === 'auth/wrong-password' || code === 'auth/user-not-found' || message.includes('auth/invalid-credential') || message.includes('invalid-credential')) {
           setError("Invalid email or password credentials.");
         } else if (code === 'auth/too-many-requests') {
           setError("Access temporarily blocked due to multiple failed attempts. Please try again later.");
@@ -518,6 +496,11 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
                 </div>
               </div>
 
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="signup-company" className={labelClass}>Company Name <span className="normal-case tracking-normal text-slate-400">(optional)</span></label>
+                <input id="signup-company" name="companyName" type="text" maxLength={120} value={companyName} onChange={e => setCompanyName(e.target.value)} className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm" placeholder="Company or organization" />
+              </div>
+
               {/* Workspace Email Input */}
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="signup-email" className={labelClass}>Workspace Email</label>
@@ -531,11 +514,14 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
                     tabIndex={0}
                     autoComplete="email"
                     value={email || ''} 
-                    onChange={e => setEmail(e.target.value)} 
-                    className="w-full pl-12 pr-6 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm" 
+                    onChange={e => { setEmail(e.target.value); setError(''); }} 
+                    aria-invalid={Boolean(workspaceEmailError)}
+                    aria-describedby={workspaceEmailError ? 'signup-email-error' : undefined}
+                    className={`w-full pl-12 pr-6 py-3.5 bg-slate-50 border rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:bg-white transition-all shadow-sm ${workspaceEmailError ? 'border-rose-300 focus:border-rose-400' : 'border-slate-200 focus:border-[#00A896]'}`}
                     placeholder="name@company.com" 
                   />
                 </div>
+                {workspaceEmailError && <p id="signup-email-error" role="alert" className="text-xs font-semibold text-rose-600 pl-1">{workspaceEmailError}</p>}
               </div>
 
               {/* Password Input */}

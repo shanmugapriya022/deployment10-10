@@ -34,7 +34,10 @@ import { aiJobManager, centralRateController, classifyGeminiError, logAIOperatio
 import { execSync } from "child_process";
 import crypto from "crypto";
 import multer from "multer";
-import { runFullReplication, startReplicationSchedule } from "./services/backupReplicationService";
+import { OAuth2Client } from "google-auth-library";
+import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./services/backupReplicationService";
+import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
+import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS } from "./utils/userApprovalConfig";
 import {
   LARGE_FILE_CONFIG,
   validateUploadedFile,
@@ -57,6 +60,8 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (reason) => {
   logger.error('SERVER', 'Unhandled Rejection in Node process', reason, 'unhandledRejection');
 });
+
+const backupSchedulerAuthClient = new OAuth2Client();
 
 // Initialize Playwright environment and browser paths
 setupPlaywrightBrowsersPath();
@@ -2389,9 +2394,9 @@ async function startServer() {
         });
 
         const script = `
+          <script>${SHARED_LOCATOR_ENGINE_SCRIPT}</script>
           <script>
             (function() {
-              console.log("AutomatiQA Recorder Initialized");
               const currentSessionId = "${sessionId || ''}";
               const initialTargetUrl = "${targetUrl}";
               const initialTargetOrigin = "${origin}";
@@ -2823,39 +2828,48 @@ async function startServer() {
               };
 
               // --- Console Log Capturing ---
-              const originalConsole = {
-                log: console.log,
-                warn: console.warn,
-                error: console.error,
-                info: console.info
-              };
+              const originalConsole = {};
+              ['log', 'warn', 'error', 'info', 'debug', 'trace'].forEach(type => {
+                if (typeof console[type] === 'function') originalConsole[type] = console[type];
+              });
 
               const captureLog = (type, args) => {
-                const targetWindow = window.opener || window.parent;
+                // A target app can contain nested iframes. Forward to the
+                // recorder host at the top of the frame tree so those logs do
+                // not stop at an intermediate target-owned frame.
+                const targetWindow = window.opener || window.top || window.parent;
                 if (targetWindow) {
-                  targetWindow.postMessage({
-                    type: 'CONSOLE_LOG',
-                    log: {
-                      type,
-                      message: Array.from(args).map(arg => {
-                        try {
-                          return typeof arg === 'object' ? JSON.stringify(arg) : String(arg);
-                        } catch (e) {
-                          return String(arg);
-                        }
-                      }).join(' '),
-                      timestamp: Date.now(),
-                      url: window.location.href
-                    }
-                  }, "*");
+                  try {
+                    targetWindow.postMessage({
+                      type: 'CONSOLE_LOG',
+                      source: 'automatiqa-recorder',
+                      log: {
+                        type,
+                        message: Array.from(args).map(arg => {
+                          try {
+                            if (arg instanceof Error) return arg.stack || String(arg.name || 'Error') + ': ' + String(arg.message || '');
+                            return typeof arg === 'object' ? JSON.stringify(arg) : String(arg);
+                          } catch (e) {
+                            return String(arg);
+                          }
+                        }).join(' '),
+                        timestamp: Date.now(),
+                        url: window.location.href,
+                        sessionId: currentSessionId
+                      }
+                    }, "*");
+                  } catch (e) {}
                 }
-                originalConsole[type].apply(console, args);
+                if (originalConsole[type]) originalConsole[type].apply(console, args);
               };
 
               console.log = (...args) => captureLog('log', args);
               console.warn = (...args) => captureLog('warn', args);
               console.error = (...args) => captureLog('error', args);
               console.info = (...args) => captureLog('info', args);
+              console.debug = (...args) => captureLog('debug', args);
+              console.trace = (...args) => captureLog('trace', args);
+              captureLog('info', ['AutomatiQA recorder console capture connected']);
 
               window.addEventListener('error', (e) => {
                 if (!e || e.message === 'Script error.' || e.message?.includes('Script error')) return;
@@ -3878,6 +3892,258 @@ async function startServer() {
   }
 
   const projectBackupsCache = new Map<string, any>();
+
+  const getProjectEnvironment = (): 'production' | 'staging' | null => {
+    // Local Vite always defaults to Staging. Do not inherit a stale production
+    // APP_ENVIRONMENT from a developer shell or .env when the browser is local.
+    if (!process.env.K_SERVICE) {
+      const localConfigured = String(process.env.VITE_APP_ENVIRONMENT || '').trim().toLowerCase();
+      return localConfigured === 'production' || localConfigured === 'staging' ? localConfigured : 'staging';
+    }
+    const configured = String(process.env.APP_ENVIRONMENT || '').trim().toLowerCase();
+    if (configured === 'production' || configured === 'staging') return configured;
+    return null;
+  };
+  const getEnvironmentDeletionRef = (environment: 'production' | 'staging', projectId: string) => {
+    const key = crypto.createHash('sha256').update(`${environment}:${projectId}`).digest('hex');
+    return adminDb.collection('project_environment_deletions').doc(key);
+  };
+  const isSuperAdminEmailOrRole = (email: string, role: unknown): boolean => {
+    const normalizedRole = String(role || '').toLowerCase().trim();
+    return ['shanmugapriya@qaoncloud.com', 'vinuta@qaoncloud.com', 'gomathy@qaoncloud.com'].includes(email) ||
+      normalizedRole === 'super admin' || normalizedRole === 'super_admin';
+  };
+
+  // Project deletion is environment-scoped. The shared project document stays
+  // intact; only the current deployment's tombstone is written.
+  app.post('/api/projects/:id/environment-delete', async (req, res) => {
+    try {
+      const environment = getProjectEnvironment();
+      if (!environment) return res.status(503).json({ success: false, error: 'Project deletion is disabled: APP_ENVIRONMENT must be production or staging.' });
+      if (req.body?.environment !== environment) return res.status(409).json({ success: false, error: 'Frontend and server environment settings do not match. Project deletion was not performed.' });
+      if (!adminDb) return res.status(503).json({ success: false, error: 'Project storage is unavailable.' });
+      const projectId = String(req.params.id || '').trim();
+      if (!projectId || projectId.includes('/') || projectId.length > 200) {
+        return res.status(400).json({ success: false, error: 'A valid project ID is required.' });
+      }
+
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const projectRef = adminDb.collection('projects').doc(projectId);
+      const projectSnap = await projectRef.get();
+      if (!projectSnap.exists) return res.status(404).json({ success: false, error: 'Project not found.' });
+      const projectData = projectSnap.data() || {};
+      const ownerEmail = String(projectData.ownerEmail || projectData.data?.ownerEmail || '').toLowerCase().trim();
+      const userSnap = await adminDb.collection('users').doc(userEmail).get();
+      const userRole = userSnap.data()?.role;
+      if (ownerEmail !== userEmail && !isSuperAdminEmailOrRole(userEmail, userRole)) {
+        return res.status(403).json({ success: false, error: 'Only the project owner or a Super Admin can delete this project.' });
+      }
+
+      const stateRef = getEnvironmentDeletionRef(environment, projectId);
+      const eventRef = stateRef.collection('events').doc();
+      const changed = await adminDb.runTransaction(async (transaction: any) => {
+        const stateSnap = await transaction.get(stateRef);
+        if (stateSnap.exists && stateSnap.data()?.deleted === true) return false;
+        const timestamp = new Date().toISOString();
+        transaction.set(stateRef, {
+          environment,
+          projectId,
+          deleted: true,
+          deletedAt: timestamp,
+          deletedBy: userEmail,
+          updatedAt: timestamp
+        }, { merge: true });
+        transaction.create(eventRef, { action: 'delete', environment, projectId, actor: userEmail, timestamp });
+        return true;
+      });
+      return res.json({ success: true, environment, projectId, alreadyDeleted: !changed });
+    } catch (error: any) {
+      console.error('[ProjectEnvironmentDelete] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not delete project in this environment.' });
+    }
+  });
+
+  // Restore is deliberately restricted to Super Admins and affects one environment.
+  app.post('/api/projects/:id/environment-restore', async (req, res) => {
+    try {
+      const environment = getProjectEnvironment();
+      if (!environment) return res.status(503).json({ success: false, error: 'Project restore is disabled: APP_ENVIRONMENT must be production or staging.' });
+      if (req.body?.environment !== environment) return res.status(409).json({ success: false, error: 'Frontend and server environment settings do not match. Project restore was not performed.' });
+      if (!adminDb) return res.status(503).json({ success: false, error: 'Project storage is unavailable.' });
+      const projectId = String(req.params.id || '').trim();
+      if (!projectId || projectId.includes('/') || projectId.length > 200) {
+        return res.status(400).json({ success: false, error: 'A valid project ID is required.' });
+      }
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const userSnap = await adminDb.collection('users').doc(userEmail).get();
+      if (!isSuperAdminEmailOrRole(userEmail, userSnap.data()?.role)) {
+        return res.status(403).json({ success: false, error: 'Super Admin access is required to restore a project.' });
+      }
+      const stateRef = getEnvironmentDeletionRef(environment, projectId);
+      const eventRef = stateRef.collection('events').doc();
+      const restored = await adminDb.runTransaction(async (transaction: any) => {
+        const stateSnap = await transaction.get(stateRef);
+        if (!stateSnap.exists || stateSnap.data()?.deleted !== true) return false;
+        const timestamp = new Date().toISOString();
+        transaction.set(stateRef, {
+          deleted: false,
+          restoredAt: timestamp,
+          restoredBy: userEmail,
+          updatedAt: timestamp
+        }, { merge: true });
+        transaction.create(eventRef, { action: 'restore', environment, projectId, actor: userEmail, timestamp });
+        return true;
+      });
+      if (!restored) return res.status(404).json({ success: false, error: 'No deleted project was found in this environment.' });
+      return res.json({ success: true, environment, projectId });
+    } catch (error: any) {
+      console.error('[ProjectEnvironmentRestore] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not restore project in this environment.' });
+    }
+  });
+
+  app.get('/api/projects/environment-deletion-ids', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const environment = getProjectEnvironment();
+      if (!environment) return res.status(503).json({ success: false, error: 'Project visibility is unavailable: APP_ENVIRONMENT must be production or staging.' });
+      if (!adminDb) return res.status(503).json({ success: false, error: 'Project storage is unavailable.' });
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const statesSnap = await adminDb.collection('project_environment_deletions')
+        .where('environment', '==', environment).get();
+      const deletedProjectIds = statesSnap.docs
+        .filter((state: any) => state.data()?.deleted === true)
+        .map((state: any) => String(state.data()?.projectId || ''))
+        .filter(Boolean);
+      return res.json({ success: true, environment, deletedProjectIds });
+    } catch (error: any) {
+      console.error('[ProjectVisibilityFallback] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not load project visibility state.' });
+    }
+  });
+
+  app.get('/api/projects/environment-deletions', async (req, res) => {
+    try {
+      const environment = getProjectEnvironment();
+      if (!environment) return res.status(503).json({ success: false, error: 'Deleted projects are unavailable: APP_ENVIRONMENT must be production or staging.' });
+      if (!adminDb) return res.status(503).json({ success: false, error: 'Project storage is unavailable.' });
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const userSnap = await adminDb.collection('users').doc(userEmail).get();
+      if (!isSuperAdminEmailOrRole(userEmail, userSnap.data()?.role)) {
+        return res.status(403).json({ success: false, error: 'Super Admin access is required to view deleted projects.' });
+      }
+      const statesSnap = await adminDb.collection('project_environment_deletions')
+        .where('environment', '==', environment).get();
+      const states = statesSnap.docs.filter((state: any) => state.data()?.deleted === true);
+      const projects = await Promise.all(states.map(async (state: any) => {
+        const data = state.data();
+        const projectId = String(data.projectId || '');
+        if (!projectId) return null;
+        const projectSnap = await adminDb.collection('projects').doc(projectId).get();
+        if (!projectSnap.exists) return { id: projectId, name: '(Project document missing)', deletedAt: data.deletedAt };
+        const project = projectSnap.data() || {};
+        return { id: projectId, name: project.name || project.data?.name || 'Untitled project', deletedAt: data.deletedAt };
+      }));
+      return res.json({ success: true, environment, projects: projects.filter(Boolean) });
+    } catch (error: any) {
+      console.error('[ProjectEnvironmentDeletionList] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not load deleted projects.' });
+    }
+  });
+
+  // Cloud Scheduler invokes this route with an OIDC token. Cloud Run's
+  // in-process timer is deliberately not used because instances can scale to zero.
+  app.post('/api/internal/backup-scheduled', async (req, res) => {
+    if (process.env.ENABLE_BACKUP_REPLICATION !== 'true') {
+      return res.status(403).json({ success: false, error: 'Backup replication is disabled.' });
+    }
+    const expectedEmail = String(process.env.BACKUP_SCHEDULER_SERVICE_ACCOUNT || '').trim().toLowerCase();
+    const audience = String(process.env.BACKUP_SCHEDULER_AUDIENCE || '').trim();
+    if (!expectedEmail || !audience) {
+      return res.status(503).json({ success: false, error: 'Backup scheduler authentication is not configured.' });
+    }
+    const authorization = String(req.headers.authorization || '');
+    const tokenMatch = authorization.match(/^Bearer\s+(.+)$/i);
+    if (!tokenMatch) return res.status(401).json({ success: false, error: 'Scheduler authentication is required.' });
+
+    try {
+      const ticket = await backupSchedulerAuthClient.verifyIdToken({ idToken: tokenMatch[1], audience });
+      const payload = ticket.getPayload();
+      const tokenEmail = String(payload?.email || '').trim().toLowerCase();
+      if (!payload?.email_verified || tokenEmail !== expectedEmail) {
+        return res.status(403).json({ success: false, error: 'Scheduler identity is not authorized.' });
+      }
+    } catch {
+      return res.status(401).json({ success: false, error: 'Scheduler token is invalid.' });
+    }
+
+    try {
+      const result = await runFullReplication();
+      if (result.status === 'success') return res.json({ success: true, result });
+      const statusCode = result.status === 'already_running' ? 409 : 500;
+      return res.status(statusCode).json({ success: false, result: { status: result.status, runId: result.runId } });
+    } catch (error: any) {
+      console.error('[BackupScheduler] Scheduled backup failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Scheduled backup failed.' });
+    }
+  });
+
+  app.get('/api/admin/backup-status', async (req, res) => {
+    try {
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const userSnap = adminDb ? await adminDb.collection('users').doc(userEmail).get() : null;
+      if (!isSuperAdminEmailOrRole(userEmail, userSnap?.data()?.role)) {
+        return res.status(403).json({ success: false, error: 'Super Admin access is required.' });
+      }
+      return res.json(await getBackupStatus());
+    } catch (error: any) {
+      console.error('[BackupStatus] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not load backup status.' });
+    }
+  });
+
+  app.post('/api/admin/backup-restore', async (req, res) => {
+    try {
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const userSnap = adminDb ? await adminDb.collection('users').doc(userEmail).get() : null;
+      if (!isSuperAdminEmailOrRole(userEmail, userSnap?.data()?.role)) {
+        return res.status(403).json({ success: false, error: 'Super Admin access is required.' });
+      }
+      const { runId, destinationProjectId, destinationDatabaseId, destinationBucketName, confirmation } = req.body || {};
+      const result = await restoreBackupSnapshot(
+        String(runId || ''), String(destinationProjectId || ''), String(destinationDatabaseId || ''),
+        String(destinationBucketName || ''), String(confirmation || '')
+      );
+      return res.json(result);
+    } catch (error: any) {
+      const message = String(error?.message || error || 'Backup restore failed');
+      console.error('[BackupRestore] Operation failed:', message);
+      return res.status(400).json({ success: false, error: message });
+    }
+  });
 
   // Save full project backup to server disk
   app.post("/api/projects/backup/:id", async (req, res) => {
@@ -8465,17 +8731,102 @@ async function startServer() {
             }
           } else if (action === 'assertion') {
             try {
-              if (!value) {
+              const assertionType = step.assertionType || 'visible';
+              const expectedValueRequired = ['text', 'class', 'url'].includes(assertionType);
+              if (expectedValueRequired && !value) {
                 stepPassed = false;
-                stepError = 'Assertion failed: no expected text specified.';
+                stepError = `Assertion failed: provide an expected value for the ${assertionType} assertion.`;
               } else {
-                const content = await targetPage.content().catch(() => '');
-                const pageText = await targetPage.innerText('body').catch(() => '');
-                const targetText = value.toLowerCase().trim();
-                const found = content.toLowerCase().includes(targetText) || pageText.toLowerCase().includes(targetText);
-                if (!found) {
-                  stepPassed = false;
-                  stepError = `Assertion failed: Text "${value}" not found on page body.`;
+                const assertionTimeout = Math.max(1000, Math.min(60000, Number(step.timeout) || 5000));
+                if (assertionType === 'url') {
+                  await targetPage.waitForURL(value, { timeout: assertionTimeout });
+                } else {
+                const structured = step.structuredLocator || step.locator?.structuredLocator || step.locator?.primary?.structuredLocator;
+                const primary = step.locator?.primary;
+                const locatorName = String(structured?.name || step.elementName || value).trim();
+                let assertionLocator: any;
+
+                if (structured) {
+                  const structuredValue = String(structured.value || primary?.value || '').trim();
+                  switch (structured.strategy) {
+                    case 'role': assertionLocator = targetPage.getByRole(structured.role || 'button', { name: locatorName, exact: structured.exact !== false }); break;
+                    case 'text': assertionLocator = targetPage.getByText(locatorName, { exact: structured.exact !== false }); break;
+                    case 'label': assertionLocator = targetPage.getByLabel(locatorName, { exact: structured.exact !== false }); break;
+                    case 'placeholder': assertionLocator = targetPage.getByPlaceholder(locatorName, { exact: structured.exact !== false }); break;
+                    case 'alt': assertionLocator = targetPage.getByAltText(locatorName, { exact: structured.exact !== false }); break;
+                    case 'title': assertionLocator = targetPage.getByTitle(locatorName, { exact: structured.exact !== false }); break;
+                    case 'testid': assertionLocator = targetPage.getByTestId(locatorName || structuredValue); break;
+                    case 'id': assertionLocator = targetPage.locator(`#${structuredValue.replace(/^#/, '')}`); break;
+                    case 'name': assertionLocator = targetPage.locator(`[name="${structuredValue.replace(/"/g, '\\"')}"]`); break;
+                    case 'href': assertionLocator = targetPage.locator(`a[href="${structuredValue.replace(/"/g, '\\"')}"]`); break;
+                    case 'xpath': assertionLocator = targetPage.locator(`xpath=${structuredValue}`); break;
+                    case 'scope': {
+                      const scope = targetPage.locator(String(structured.scope || 'body'));
+                      if (structured.childStrategy === 'role') assertionLocator = scope.getByRole(structured.role || 'button', { name: locatorName, exact: structured.exact !== false });
+                      else if (structured.childStrategy === 'text') assertionLocator = scope.getByText(locatorName, { exact: structured.exact !== false });
+                      else assertionLocator = scope.locator(String(structured.childValue || structuredValue));
+                      break;
+                    }
+                    default: assertionLocator = targetPage.locator(structuredValue || 'body');
+                  }
+                } else if (primary?.type === 'role') {
+                  const [roleValue, ...nameParts] = String(primary.value || '').split('=');
+                  const role = roleValue.match(/^(button|link|textbox|checkbox|radio|combobox|option|heading|tab|menuitem)\b/i)?.[1] || 'button';
+                  assertionLocator = targetPage.getByRole(role as any, { name: nameParts.join('=') || locatorName, exact: true });
+                } else if (primary?.type === 'text' || primary?.type === 'accessibility-id' || primary?.type === 'content-desc') {
+                  assertionLocator = targetPage.getByText(String(primary.value || value), { exact: true });
+                } else if (primary?.type === 'placeholder') {
+                  assertionLocator = targetPage.getByPlaceholder(String(primary.value || locatorName), { exact: true });
+                } else if (primary?.type === 'data-testid') {
+                  assertionLocator = targetPage.getByTestId(String(primary.value || locatorName));
+                } else if (primary?.type === 'id') {
+                  assertionLocator = targetPage.locator(`#${String(primary.value || '').replace(/^#/, '')}`);
+                } else if (primary?.type === 'name') {
+                  assertionLocator = targetPage.locator(`[name="${String(primary.value || '').replace(/"/g, '\\"')}"]`);
+                } else if (primary?.type === 'xpath') {
+                  assertionLocator = targetPage.locator(`xpath=${String(primary.value || '')}`);
+                } else if (primary?.value) {
+                  assertionLocator = targetPage.locator(String(primary.value));
+                } else {
+                  assertionLocator = targetPage.getByText(locatorName, { exact: true });
+                }
+
+                const matchCount = await assertionLocator.count().catch(() => 0);
+                if (assertionType === 'visible' || assertionType === 'hidden') {
+                  if (assertionType === 'hidden' && matchCount === 0) {
+                    // An absent element satisfies a negative visibility assertion.
+                  } else {
+                    await assertionLocator.first().waitFor({
+                      state: assertionType === 'hidden' ? 'hidden' : 'visible',
+                      timeout: assertionTimeout
+                    });
+                  }
+                } else if (assertionType === 'text' || assertionType === 'class') {
+                  const expected = String(value).replace(/\s+/g, ' ').trim();
+                  const deadline = Date.now() + assertionTimeout;
+                  let matched = false;
+                  while (Date.now() <= deadline && !matched) {
+                    const currentCount = await assertionLocator.count().catch(() => 0);
+                    if (currentCount > 0) {
+                      const actual = assertionType === 'text'
+                        ? await assertionLocator.first().innerText().catch(() => '')
+                        : await assertionLocator.first().getAttribute('class').catch(() => '');
+                      if (assertionType === 'text') {
+                        matched = String(actual).replace(/\s+/g, ' ').trim() === expected;
+                      } else {
+                        matched = String(actual || '').split(/\s+/).includes(expected);
+                      }
+                    }
+                    if (!matched) await targetPage.waitForTimeout(100);
+                  }
+                  if (!matched) {
+                    throw new Error(assertionType === 'text'
+                      ? `Expected text "${value}" was not found on the target element.`
+                      : `Expected CSS class "${value}" was not present on the target element.`);
+                  }
+                } else {
+                  throw new Error(`Unsupported assertion type "${assertionType}".`);
+                }
                 }
               }
             } catch (assertErr: any) {
@@ -10820,6 +11171,423 @@ async function startServer() {
     } catch (err: any) {
       console.error("Jira logging comment failed:", err);
       res.status(500).json({ error: err.message || "Failed to log comment on Jira ticket." });
+    }
+  });
+
+  const approvalAdminEmails = (process.env.USER_APPROVAL_ADMIN_EMAILS || DEFAULT_USER_APPROVAL_ADMINS.join(','))
+    .split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
+  const companyEmailDomains = (process.env.APPROVED_COMPANY_EMAIL_DOMAINS || DEFAULT_COMPANY_EMAIL_DOMAINS.join(','))
+    .split(',').map(value => value.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
+  const publicAppUrl = String(process.env.AUTOMATIQ_PUBLIC_URL || process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
+  const signupRateLimit = new Map<string, { count: number; resetAt: number }>();
+  const registrationStatusRateLimit = new Map<string, { count: number; resetAt: number }>();
+  const loginNoticeLastSentAt = new Map<string, number>();
+  const registrationRequestIdFor = (email: string) => crypto.createHash('sha256').update(email).digest('hex');
+  const isCompanyEmail = (email: string) => {
+    const domain = email.split('@')[1]?.toLowerCase() || '';
+    const validDomain = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain);
+    const matchesConfiguredAllowlist = companyEmailDomains.length === 0 || companyEmailDomains.includes(domain);
+    return Boolean(validDomain && !PERSONAL_EMAIL_DOMAINS.has(domain) && matchesConfiguredAllowlist);
+  };
+  const escapeEmailHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] || char));
+  const sendApprovalRequestEmail = async (requestId: string, email: string, name: string, companyName: string, requestedAt: string) => {
+    const safeName = escapeEmailHtml(name);
+    const safeEmail = escapeEmailHtml(email);
+    const safeCompany = escapeEmailHtml(companyName || 'Not provided');
+    const safeRequestedAt = escapeEmailHtml(requestedAt);
+    const approveUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=approve#user_approvals`;
+    const rejectUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=reject#user_approvals`;
+    await sendAutomatiqaEmail({
+      to: approvalAdminEmails,
+      subject: `AutomatiQA account approval requested: ${name}`,
+      text: `${name} (${email}) requested an AutomatiQA account. Company: ${companyName || 'Not provided'}. Requested: ${requestedAt}. Sign in to review: ${publicAppUrl}/#user_approvals`,
+      html: `<h2>AutomatiQA registration request</h2><p><strong>Name:</strong> ${safeName}<br/><strong>Company email:</strong> ${safeEmail}<br/><strong>Company:</strong> ${safeCompany}<br/><strong>Registration date:</strong> ${safeRequestedAt}</p><p>Sign in with an authorized admin account before approving or rejecting.</p><p><a href="${escapeEmailHtml(approveUrl)}" style="display:inline-block;padding:12px 18px;background:#009b78;color:#fff;text-decoration:none;border-radius:8px">Approve Account</a> &nbsp; <a href="${escapeEmailHtml(rejectUrl)}" style="display:inline-block;padding:12px 18px;background:#b42318;color:#fff;text-decoration:none;border-radius:8px">Reject Account</a></p>`
+    });
+  };
+  const sendApprovalConfirmationEmail = async (email: string, name: string) => {
+    const safeName = escapeEmailHtml(name);
+    await sendAutomatiqaEmail({
+      to: email,
+      subject: 'Your AutomatiQA Account Has Been Approved!',
+      text: `Hello ${name},\nYour AutomatiQA account registration has been successfully approved by the administrator.\nYou can now sign in to AutomatiQA using your registered company email address.\nSign in: ${publicAppUrl}/\nWelcome to AutomatiQA!`,
+      html: `<p>Hello ${safeName},</p><p>Your AutomatiQA account registration has been successfully approved by the administrator.</p><p>You can now sign in to AutomatiQA using your registered company email address.</p><p><a href="${escapeEmailHtml(publicAppUrl)}/" style="display:inline-block;padding:12px 18px;background:#00bfae;color:#07111d;text-decoration:none;border-radius:8px;font-weight:bold">Sign In to AutomatiQA</a></p><p>Welcome to AutomatiQA!</p>`
+    });
+  };
+  const sendApprovalRejectionEmail = async (email: string, name: string, reason: string) => {
+    const safeName = escapeEmailHtml(name);
+    const safeReason = escapeEmailHtml(reason);
+    await sendAutomatiqaEmail({
+      to: email,
+      subject: 'Update on your AutomatiQA account registration',
+      text: `Hello ${name}, your AutomatiQA account registration was not approved. Please contact the AutomatiQA administrator if you need more information.${reason ? ` Reason: ${reason}` : ''}`,
+      html: `<p>Hello ${safeName},</p><p>Your AutomatiQA account registration was not approved. Please contact the AutomatiQA administrator if you need more information.</p>${reason ? `<p><strong>Reason:</strong> ${safeReason}</p>` : ''}`
+    });
+  };
+  const recordApprovalAudit = async (event: Record<string, any>) => {
+    if (!adminDb) throw new Error('Registration audit storage is unavailable.');
+    await adminDb.collection('user_registration_audit').add({ ...event, createdAt: new Date().toISOString() });
+  };
+  const authenticateApprovalAdmin = async (req: express.Request, res: express.Response): Promise<string | null> => {
+    const authResult = await verifyFirebaseTokenHeader(req);
+    if (!authResult.authenticated || !authResult.userEmail) {
+      res.status(401).json({ success: false, error: 'A signed-in admin session is required.' });
+      return null;
+    }
+    if (!approvalAdminEmails.includes(authResult.userEmail)) {
+      res.status(403).json({ success: false, error: 'This account is not configured to approve AutomatiQA registrations.' });
+      return null;
+    }
+    return authResult.userEmail;
+  };
+
+  // Server-side registration creates a disabled Firebase Auth account and a
+  // pending profile. The browser never gets an authenticated session before approval.
+  app.post('/api/auth/register', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const name = String(req.body?.name || '').trim().slice(0, 100);
+    const companyName = String(req.body?.companyName || '').trim().slice(0, 120);
+    const password = String(req.body?.password || '');
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const attempts = signupRateLimit.get(ip);
+    if (attempts && attempts.resetAt > now && attempts.count >= 8) {
+      return res.status(429).json({ success: false, error: 'Too many registration attempts. Please try again later.' });
+    }
+    signupRateLimit.set(ip, !attempts || attempts.resetAt <= now ? { count: 1, resetAt: now + 15 * 60 * 1000 } : { ...attempts, count: attempts.count + 1 });
+
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+    }
+    if (!isCompanyEmail(email)) {
+      const domain = email.split('@')[1]?.toLowerCase() || '';
+      return res.status(400).json({ success: false, error: PERSONAL_EMAIL_DOMAINS.has(domain)
+        ? 'Please register using your official company email address. Personal email addresses such as Gmail, Yahoo, and Outlook are not allowed.'
+        : companyEmailDomains.length
+          ? `Use your organization's email domain (${companyEmailDomains.map(domain => `@${domain}`).join(', ')}).`
+          : 'Enter a valid company email address.' });
+    }
+    if (name.length < 2 || password.length < 6 || password.length > 128) {
+      return res.status(400).json({ success: false, error: 'Enter your name and a password between 6 and 128 characters.' });
+    }
+    if (!adminDb || !adminAuth) {
+      return res.status(503).json({ success: false, error: 'Registration is temporarily unavailable.' });
+    }
+    if (!isAutomatiqaEmailDeliveryConfigured()) {
+      return res.status(503).json({ success: false, error: 'Registration email delivery is not configured. Please configure the approved email provider before accepting registrations.' });
+    }
+
+    const requestId = registrationRequestIdFor(email);
+    const requestRef = adminDb.collection('user_registration_requests').doc(requestId);
+    const userRef = adminDb.collection('users').doc(email);
+    let createdAuthUid = '';
+    try {
+      const existingRequest = await requestRef.get();
+      if (existingRequest.exists && ['pending', 'approved'].includes(String(existingRequest.data()?.status || ''))) {
+        return res.status(409).json({ success: false, error: existingRequest.data()?.status === 'pending' ? 'Your registration is already awaiting admin approval.' : 'An account already exists for this email.' });
+      }
+      const existingProfile = await userRef.get();
+      if (existingProfile.exists) {
+        return res.status(409).json({ success: false, error: 'An account already exists for this email.' });
+      }
+      try {
+        await adminAuth.getUserByEmail(email);
+        return res.status(409).json({ success: false, error: 'An account already exists for this email.' });
+      } catch (lookupError: any) {
+        if (lookupError?.code !== 'auth/user-not-found') throw lookupError;
+      }
+
+      const authUser = await adminAuth.createUser({ email, password, displayName: name, disabled: true, emailVerified: false });
+      createdAuthUid = authUser.uid;
+      const timestamp = new Date().toISOString();
+      await userRef.set({
+        email,
+        name,
+        role: 'Team Member',
+        assignedProjectIds: [],
+        status: 'pending',
+        approvalStatus: 'pending',
+        companyName,
+        createdAt: timestamp
+      });
+      await requestRef.set({
+        email,
+        name,
+        companyName,
+        status: 'pending',
+        emailDeliveryStatus: 'queued',
+        requestedAt: timestamp,
+        updatedAt: timestamp
+      });
+      await recordApprovalAudit({ action: 'registration_submitted', email, name, companyName, timestamp, actorEmail: email });
+
+      try {
+        await sendApprovalRequestEmail(requestId, email, name, companyName, timestamp);
+        await requestRef.set({ emailDeliveryStatus: 'sent', updatedAt: new Date().toISOString() }, { merge: true });
+      } catch (mailError: any) {
+        console.error('[UserApproval] Could not deliver signup request email:', mailError?.message || mailError);
+        await requestRef.set({ emailDeliveryStatus: 'failed', updatedAt: new Date().toISOString() }, { merge: true });
+      }
+
+      return res.status(201).json({
+        success: true,
+        emailDeliveryStatus: (await requestRef.get()).data()?.emailDeliveryStatus || 'queued',
+        message: 'Registration received. Your account is disabled until an AutomatiQA admin approves it.'
+      });
+    } catch (error: any) {
+      console.error('[UserApproval] Registration failed:', error?.code || error?.message || error);
+      if (createdAuthUid) await adminAuth.deleteUser(createdAuthUid).catch(() => {});
+      await userRef.delete().catch(() => {});
+      await requestRef.delete().catch(() => {});
+      return res.status(500).json({ success: false, error: 'Registration could not be completed. Please try again or contact an approver.' });
+    }
+  });
+
+  // A disabled Firebase account cannot obtain an ID token, so this limited
+  // lookup lets the login form show the right pending/rejected explanation.
+  app.post('/api/auth/registration-status', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const attempts = registrationStatusRateLimit.get(ip);
+    if (attempts && attempts.resetAt > now && attempts.count >= 12) {
+      return res.status(429).json({ success: false, error: 'Too many status checks. Try again later.' });
+    }
+    registrationStatusRateLimit.set(ip, !attempts || attempts.resetAt <= now ? { count: 1, resetAt: now + 15 * 60 * 1000 } : { ...attempts, count: attempts.count + 1 });
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email) || !isCompanyEmail(email) || !adminDb) {
+      return res.json({ success: true, status: 'unknown' });
+    }
+    try {
+      const profile = await adminDb.collection('users').doc(email).get();
+      const status = String(profile.data()?.approvalStatus || profile.data()?.status || 'unknown').toLowerCase();
+      return res.json({ success: true, status: ['pending', 'rejected', 'approved', 'active'].includes(status) ? status : 'unknown' });
+    } catch (error: any) {
+      console.warn('[UserApproval] Login status lookup failed:', error?.message || error);
+      return res.json({ success: true, status: 'unknown' });
+    }
+  });
+
+  app.get('/api/auth/session-status', async (req, res) => {
+    try {
+      const authResult = await verifyFirebaseTokenHeader(req);
+      if (!authResult.authenticated || !authResult.userEmail) return res.status(401).json({ success: false, allowed: false, error: 'Sign in is required.' });
+      if (!adminDb || !adminAuth) return res.status(503).json({ success: false, allowed: false, error: 'Account approval status is unavailable.' });
+
+      const email = authResult.userEmail;
+      const userRef = adminDb.collection('users').doc(email);
+      let userSnap = await userRef.get();
+      if (!userSnap.exists && approvalAdminEmails.includes(email)) {
+        const isGlobalSuperAdmin = ['shanmugapriya@qaoncloud.com', 'vinuta@qaoncloud.com'].includes(email);
+        const profile = {
+          email,
+          name: String(authResult.user?.name || email.split('@')[0]),
+          role: isGlobalSuperAdmin ? 'Super Admin' : 'Team Member',
+          assignedProjectIds: [],
+          status: 'active',
+          createdAt: new Date().toISOString()
+        };
+        await userRef.set(profile);
+        userSnap = await userRef.get();
+      }
+      if (!userSnap.exists) return res.status(403).json({ success: false, allowed: false, error: 'No approved AutomatiQA account exists for this sign-in.' });
+
+      const profile = userSnap.data() || {};
+      const status = String(profile.status || 'active').toLowerCase();
+      if (status !== 'active' || profile.approvalStatus === 'pending' || profile.approvalStatus === 'rejected') {
+        await adminAuth.updateUser((await adminAuth.getUserByEmail(email)).uid, { disabled: true }).catch(() => {});
+        return res.status(403).json({ success: false, allowed: false, status, error: status === 'pending' ? 'Your account is waiting for admin approval.' : 'This account is not approved for AutomatiQA.' });
+      }
+
+      return res.json({
+        success: true,
+        allowed: true,
+        user: {
+          email,
+          name: profile.name || authResult.user?.name || email.split('@')[0],
+          role: profile.role || 'Team Member',
+          assignedProjectIds: Array.isArray(profile.assignedProjectIds) ? profile.assignedProjectIds : [],
+          status: 'active'
+        }
+      });
+    } catch (error: any) {
+      console.error('[AuthSessionStatus] Could not validate account:', error?.message || error);
+      return res.status(503).json({ success: false, allowed: false, error: 'Could not verify account approval. Please retry.' });
+    }
+  });
+
+  app.get('/api/admin/user-approvals', async (req, res) => {
+    const adminEmail = await authenticateApprovalAdmin(req, res);
+    if (!adminEmail) return;
+    if (!adminDb) return res.status(503).json({ success: false, error: 'Registration storage is unavailable.' });
+    try {
+      const requestedStatus = String(req.query.status || 'all').toLowerCase();
+      if (!['all', 'pending', 'approved', 'rejected'].includes(requestedStatus)) {
+        return res.status(400).json({ success: false, error: 'Unsupported registration status filter.' });
+      }
+      const snapshot = await adminDb.collection('user_registration_requests').get();
+      const requestsByEmail = new Map<string, any>(snapshot.docs.map((request: any) => {
+        const data = request.data();
+        return [String(data.email || '').toLowerCase(), { id: request.id, ...data }];
+      }));
+      const registeredUsers = await adminDb.collection('users').get();
+      registeredUsers.docs.forEach((userDoc: any) => {
+        const data = userDoc.data() || {};
+        const email = String(data.email || userDoc.id).toLowerCase();
+        if (!requestsByEmail.has(email)) {
+          const accountStatus = String(data.approvalStatus || data.status || 'approved').toLowerCase();
+          const status = accountStatus === 'active' ? 'approved' : (['pending', 'approved', 'rejected'].includes(accountStatus) ? accountStatus : 'approved');
+          requestsByEmail.set(email, {
+            id: registrationRequestIdFor(email), email, name: data.name || email.split('@')[0],
+            companyName: data.companyName || '', status, requestedAt: data.createdAt || '',
+            approvedAt: data.approvedAt || '', approvedBy: data.approvedBy || '',
+            rejectedAt: data.rejectedAt || '', rejectedBy: data.rejectedBy || '', rejectionReason: data.rejectionReason || ''
+          });
+        }
+      });
+      const requests = Array.from(requestsByEmail.values())
+        .filter((request: any) => requestedStatus === 'all' || request.status === requestedStatus)
+        .sort((a: any, b: any) => String(b.requestedAt || '').localeCompare(String(a.requestedAt || '')));
+      return res.json({ success: true, requests, adminEmail });
+    } catch (error: any) {
+      console.error('[UserApproval] Could not list pending requests:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not load pending registration requests.' });
+    }
+  });
+
+  app.post('/api/admin/user-approvals/action', async (req, res) => {
+    const adminEmail = await authenticateApprovalAdmin(req, res);
+    if (!adminEmail) return;
+    if (!adminDb || !adminAuth) return res.status(503).json({ success: false, error: 'Account administration is unavailable.' });
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    if (!email || !isCompanyEmail(email) || !['approve', 'reject', 'resend'].includes(action)) {
+      return res.status(400).json({ success: false, error: 'A valid company email and action are required.' });
+    }
+
+    const requestRef = adminDb.collection('user_registration_requests').doc(registrationRequestIdFor(email));
+    const userRef = adminDb.collection('users').doc(email);
+    try {
+      const requestSnap = await requestRef.get();
+      const requestData = requestSnap.data();
+      if (!requestSnap.exists || !requestData) return res.status(404).json({ success: false, error: 'Registration request was not found.' });
+      const userSnap = await userRef.get();
+      if (!userSnap.exists) return res.status(404).json({ success: false, error: 'User profile was not found.' });
+      const userData = userSnap.data() || {};
+      const authUser = await adminAuth.getUserByEmail(email);
+      const timestamp = new Date().toISOString();
+
+      if (action === 'resend') {
+        if (requestData.status === 'pending') {
+          await sendApprovalRequestEmail(requestRef.id, email, String(requestData.name || userData.name || email), String(requestData.companyName || userData.companyName || ''), String(requestData.requestedAt || timestamp));
+          await requestRef.set({ emailDeliveryStatus: 'sent', updatedAt: timestamp }, { merge: true });
+          return res.json({ success: true, message: 'Approval request email sent.' });
+        }
+        if (requestData.status === 'approved' && requestData.confirmationEmailDeliveryStatus === 'failed') {
+          await sendApprovalConfirmationEmail(email, String(requestData.name || userData.name || email));
+          await requestRef.set({ confirmationEmailDeliveryStatus: 'sent', updatedAt: timestamp }, { merge: true });
+          return res.json({ success: true, message: 'Approval confirmation email sent.' });
+        }
+        if (requestData.status === 'rejected' && requestData.rejectionEmailDeliveryStatus === 'failed') {
+          await sendApprovalRejectionEmail(email, String(requestData.name || userData.name || email), String(requestData.rejectionReason || ''));
+          await requestRef.set({ rejectionEmailDeliveryStatus: 'sent', updatedAt: timestamp }, { merge: true });
+          return res.json({ success: true, message: 'Rejection notification email sent.' });
+        }
+        return res.status(409).json({ success: false, error: 'There is no failed email notification to resend for this request.' });
+      }
+
+      const transition = await adminDb.runTransaction(async (transaction: any) => {
+        const current = await transaction.get(requestRef);
+        if (!current.exists || current.data()?.status !== 'pending') return false;
+        transaction.update(requestRef, { status: `processing_${action}`, processingBy: adminEmail, processingAt: timestamp, updatedAt: timestamp });
+        return true;
+      });
+      if (!transition) return res.status(409).json({ success: false, error: 'This registration request has already been handled.' });
+
+      if (action === 'approve') {
+        await adminAuth.updateUser(authUser.uid, { disabled: false });
+        await adminDb.runTransaction(async (transaction: any) => {
+          const currentRequest = await transaction.get(requestRef);
+          const currentUser = await transaction.get(userRef);
+          if (!currentRequest.exists || currentRequest.data()?.status !== 'processing_approve' || !currentUser.exists) {
+            throw new Error('Registration approval state changed while processing.');
+          }
+          transaction.set(userRef, { status: 'active', approvalStatus: 'approved', approvedAt: timestamp, approvedBy: adminEmail }, { merge: true });
+          transaction.set(requestRef, { status: 'approved', approvedAt: timestamp, approvedBy: adminEmail, updatedAt: timestamp }, { merge: true });
+        });
+        await recordApprovalAudit({ action: 'registration_approved', email, name: requestData.name || userData.name || '', actorEmail: adminEmail, timestamp })
+          .catch((auditError: any) => console.error('[UserApproval] Approval audit write failed:', auditError?.message || auditError));
+        let confirmationEmailSent = true;
+        try {
+          await sendApprovalConfirmationEmail(email, String(requestData.name || userData.name || email));
+        } catch (mailError: any) {
+          confirmationEmailSent = false;
+          await userRef.set({ approvalEmailDeliveryStatus: 'failed' }, { merge: true });
+          console.error('[UserApproval] Account approved but confirmation email failed:', mailError?.message || mailError);
+        }
+        await requestRef.set({ confirmationEmailDeliveryStatus: confirmationEmailSent ? 'sent' : 'failed' }, { merge: true });
+        return res.json({ success: true, confirmationEmailSent, message: confirmationEmailSent ? 'Account approved and confirmation email sent.' : 'Account approved, but the confirmation email could not be delivered.' });
+      }
+
+      const rejectionReason = String(req.body?.reason || '').trim().slice(0, 500);
+      await adminAuth.updateUser(authUser.uid, { disabled: true });
+      await adminDb.runTransaction(async (transaction: any) => {
+        const currentRequest = await transaction.get(requestRef);
+        const currentUser = await transaction.get(userRef);
+        if (!currentRequest.exists || currentRequest.data()?.status !== 'processing_reject' || !currentUser.exists) {
+          throw new Error('Registration rejection state changed while processing.');
+        }
+        transaction.set(userRef, { status: 'rejected', approvalStatus: 'rejected', rejectedAt: timestamp, rejectedBy: adminEmail, rejectionReason }, { merge: true });
+        transaction.set(requestRef, { status: 'rejected', rejectedAt: timestamp, rejectedBy: adminEmail, rejectionReason, updatedAt: timestamp }, { merge: true });
+      });
+      await recordApprovalAudit({ action: 'registration_rejected', email, name: requestData.name || userData.name || '', actorEmail: adminEmail, timestamp, reason: rejectionReason })
+        .catch((auditError: any) => console.error('[UserApproval] Rejection audit write failed:', auditError?.message || auditError));
+      let rejectionEmailSent = true;
+      try {
+        await sendApprovalRejectionEmail(email, String(requestData.name || userData.name || email), rejectionReason);
+      } catch (mailError: any) {
+        rejectionEmailSent = false;
+        await requestRef.set({ rejectionEmailDeliveryStatus: 'failed' }, { merge: true });
+        console.error('[UserApproval] Rejection email delivery failed:', mailError?.message || mailError);
+      }
+      if (rejectionEmailSent) await requestRef.set({ rejectionEmailDeliveryStatus: 'sent' }, { merge: true });
+      return res.json({ success: true, rejectionEmailSent, message: rejectionEmailSent ? 'Registration rejected and user notified.' : 'Registration rejected, but the notification email could not be delivered.' });
+    } catch (error: any) {
+      console.error('[UserApproval] Could not process request:', error?.message || error);
+      const pendingSnap = await requestRef.get().catch(() => null);
+      if (pendingSnap?.exists && String(pendingSnap.data()?.status || '').startsWith('processing_')) {
+        await requestRef.set({ status: 'pending', updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+        if (action === 'approve') {
+          await adminAuth.getUserByEmail(email).then((account: any) => adminAuth.updateUser(account.uid, { disabled: true })).catch(() => {});
+          await userRef.set({ status: 'pending', approvalStatus: 'pending' }, { merge: true }).catch(() => {});
+        }
+      }
+      return res.status(500).json({ success: false, error: 'Could not process this registration request.' });
+    }
+  });
+
+  app.post('/api/auth/login-notification', async (req, res) => {
+    const authResult = await verifyFirebaseTokenHeader(req);
+    if (!authResult.authenticated || !authResult.userEmail) return res.status(401).json({ success: false, error: 'Signed-in user is required.' });
+    const email = authResult.userEmail;
+    if (!adminDb || !isCompanyEmail(email)) return res.status(403).json({ success: false, error: 'Account is not eligible for login notifications.' });
+    const now = Date.now();
+    if (now - (loginNoticeLastSentAt.get(email) || 0) < 5 * 60 * 1000) return res.json({ success: true, throttled: true });
+    try {
+      const profileSnap = await adminDb.collection('users').doc(email).get();
+      if (!profileSnap.exists || String(profileSnap.data()?.status || 'active').toLowerCase() !== 'active') {
+        return res.status(403).json({ success: false, error: 'Only approved users can generate login notifications.' });
+      }
+      const timestamp = new Date().toISOString();
+      await sendAutomatiqaEmail({
+        to: approvalAdminEmails,
+        subject: `AutomatiQA sign-in: ${email}`,
+        text: `${email} signed in to AutomatiQA at ${timestamp}.`,
+        html: `<p><strong>${escapeEmailHtml(email)}</strong> signed in to AutomatiQA at ${escapeEmailHtml(timestamp)}.</p>`
+      });
+      loginNoticeLastSentAt.set(email, now);
+      return res.json({ success: true });
+    } catch (error: any) {
+      console.error('[AuthLoginNotice] Email notification failed:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Login notification email could not be delivered.' });
     }
   });
 
@@ -15552,8 +16320,7 @@ RULES:
       process.env.ENABLE_BACKUP_REPLICATION === "true";
 
     if (enableBackupReplication) {
-      console.log("[BackupReplication] Enabled");
-      startReplicationSchedule();
+      console.log("[BackupReplication] Enabled; waiting for authenticated Cloud Scheduler requests");
     } else {
       console.log("[BackupReplication] Disabled for this environment");
     }

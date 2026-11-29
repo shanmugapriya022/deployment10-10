@@ -13,6 +13,12 @@ dist/
 dist-ssr/
 build/
 coverage/
+.firebase/
+firebase-debug.log
+firestore-debug.log
+storage-debug.log
+ui-debug.log
+.tmp-backup-emulator-*/
 
 # Environment variables and secrets
 .env
