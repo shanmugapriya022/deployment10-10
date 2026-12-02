@@ -7,6 +7,12 @@ import {
 } from "firebase/firestore";
 import { mainDb, backupDb, db, useBackup, handleFirestoreError, OperationType } from "../firebase";
 import { logger, getTraceId } from "./appLogger";
+import {
+  protectProjectDocumentWrite,
+  enforceProjectMergeOptions,
+  isDocumentTooLargeError,
+  documentTooLargeError
+} from "../utils/projectDocumentGuard";
 
 /**
  * Recursively strips out any keys with `undefined` values,
@@ -252,11 +258,14 @@ export async function syncAddDoc(collectionRef: any, data: any) {
  * Sets document data, supporting options (such as merge).
  */
 export async function syncSetDoc(docRef: any, data: any, options?: any) {
-  const cleanData = sanitizeForFirestore(data);
   const path = docRef.path;
+  // Project documents are always merged (never replaced) and can never have
+  // their identity/access fields blanked, whatever options a caller passes.
+  const cleanData = protectProjectDocumentWrite(path, sanitizeForFirestore(data));
   const timeoutMs = options?.timeoutMs || 25000;
   // Separate Firestore setDoc options (like { merge: true }) from internal sync options
-  const { timeoutMs: _t, ...firestoreOptions } = options || {};
+  const { timeoutMs: _t, ...requestedOptions } = options || {};
+  const firestoreOptions = enforceProjectMergeOptions(path, requestedOptions) || {};
   const hasOptions = Object.keys(firestoreOptions).length > 0;
 
   if (useBackup) {
@@ -304,9 +313,13 @@ export async function syncSetDoc(docRef: any, data: any, options?: any) {
  * Updates an existing document in both databases (upsert with merge: true).
  */
 export async function syncUpdateDoc(docRef: any, data: any) {
-  const cleanData = sanitizeForFirestore(data);
   const path = docRef.path;
+  // Project documents can never have their identity/access fields blanked.
+  const cleanData = protectProjectDocumentWrite(path, sanitizeForFirestore(data));
 
+  // An update is always a merge. If Firestore rejects it because the merged
+  // document would exceed 1 MiB, the write is reported and NOT retried as a
+  // full replace: replacing with partial data is what erased whole projects.
   if (useBackup) {
     try {
       await withAdaptiveTimeoutAndRetry(
@@ -316,21 +329,9 @@ export async function syncUpdateDoc(docRef: any, data: any) {
       logSuccessBackup(path);
       return;
     } catch (err: any) {
-      const errMsg = err?.message || String(err);
-      if (errMsg.includes('exceeds the maximum allowed size') || errMsg.includes('1,048,576')) {
-        logger.warn('FirestoreSync', `Backup document size exceeded on merge on ${path}. Overwriting without merge...`, { path });
-        try {
-          await withAdaptiveTimeoutAndRetry(
-            () => setDoc(doc(backupDb, path), cleanData),
-            { opType: 'UPDATE', path, initialTimeoutMs: 15000 }
-          );
-          logSuccessBackup(path);
-          return;
-        } catch (backupReplaceErr) {
-          console.error("Backup Database save failed:", backupReplaceErr);
-          handleFirestoreError(backupReplaceErr, OperationType.WRITE, path);
-          throw backupReplaceErr;
-        }
+      if (isDocumentTooLargeError(err)) {
+        logger.warn('FirestoreSync', `Merge on ${path} exceeds the document size limit; existing document kept unchanged.`, { path });
+        throw documentTooLargeError(path, err);
       }
       console.error("Backup Database save failed:", err);
       handleFirestoreError(err, OperationType.WRITE, path);
@@ -347,24 +348,12 @@ export async function syncUpdateDoc(docRef: any, data: any) {
     logSuccessMain(path);
     mainSuccess = true;
   } catch (mainErr: any) {
-    const errMsg = mainErr?.message || String(mainErr);
-    if (errMsg.includes('exceeds the maximum allowed size') || errMsg.includes('1,048,576') || errMsg.includes('size')) {
-      logger.warn('FirestoreSync', `Document size exceeded on merge on ${path}. Overwriting without merge to shrink document...`, { path });
-      try {
-        await withAdaptiveTimeoutAndRetry(
-          () => setDoc(doc(mainDb, path), cleanData),
-          { opType: 'UPDATE', path, initialTimeoutMs: 30000 }
-        );
-        logSuccessMain(path);
-        mainSuccess = true;
-      } catch (replaceErr) {
-        logMainSaveError(replaceErr, path);
-        throw replaceErr;
-      }
-    } else {
-      logMainSaveError(mainErr, path);
-      throw mainErr;
+    if (isDocumentTooLargeError(mainErr)) {
+      logger.warn('FirestoreSync', `Merge on ${path} exceeds the document size limit; existing document kept unchanged.`, { path });
+      throw documentTooLargeError(path, mainErr);
     }
+    logMainSaveError(mainErr, path);
+    throw mainErr;
   }
 
   if (mainSuccess && backupDb && backupDb !== mainDb) {

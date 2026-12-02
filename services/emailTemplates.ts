@@ -46,6 +46,14 @@ export function accountActivationEmail(name: string, activationUrl: string): Ema
   };
 }
 
+export function passwordResetEmail(name: string, resetUrl: string): EmailTemplate {
+  return {
+    subject: 'Reset your AutomatiQA password',
+    text: `Hello ${name},\n\nWe received a request to reset your AutomatiQA password. Use this secure, time-limited link to choose a new password: ${resetUrl}\n\nIf you did not request this, you can ignore this email; your password will not change.`,
+    html: layout('Reset your password', `<p>Hello ${escapeHtml(name)},</p><p>We received a request to reset your AutomatiQA password. Use the secure, time-limited link below to choose a new password.</p>${button(resetUrl, 'Reset Password')}<p style="font-size:13px;color:#64748b">If you did not request this, you can ignore this email; your password will not change.</p>`)
+  };
+}
+
 export function accountRejectionEmail(name: string, reason: string): EmailTemplate {
   const reasonBlock = reason ? `\nReason: ${reason}` : '';
   return {

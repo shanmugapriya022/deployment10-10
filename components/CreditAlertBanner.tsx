@@ -382,7 +382,8 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
           {/* Clear Text Format Display */}
           <div className="flex items-center gap-2">
             {projectName && projectName !== 'undefined' && projectName !== 'UNDEFINED' && (
-              <span className="px-2 py-0.5 rounded-md bg-slate-900/10 text-slate-800 text-[10px] font-black uppercase tracking-tight flex items-center gap-1">
+              <span className="px-2 py-0.5 rounded-md bg-slate-900/10 text-slate-800 text-[10px] font-black normal-case tracking-tight flex items-center gap-1">
+                {/* Show the project name exactly as stored (same casing as the sidebar). */}
                 <Layers size={11} /> {projectName}
               </span>
             )}
@@ -498,7 +499,9 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
                 </div>
                 <div>
                   <div className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest border ${isApproved ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30' : 'bg-white/10 text-[#00E1C5] border-white/10'}`}>
-                    <Crown size={12} /> {projectName ? `${projectName} • ${planType || 'Trial'} Plan` : isApproved ? 'Subscription Active & Approved' : 'Basic Plan Allocation'}
+                    <Crown size={12} /> {projectName
+                      ? <><span className="normal-case">{projectName}</span>{` • ${planType || 'Trial'} Plan`}</>
+                      : isApproved ? 'Subscription Active & Approved' : 'Basic Plan Allocation'}
                   </div>
                   <h3 className="text-xl font-black text-white mt-1">
                     {projectName 

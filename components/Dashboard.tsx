@@ -402,7 +402,7 @@ const Dashboard: React.FC<DashboardProps> = ({ user, projects, activeProject }) 
               Dashboard
             </h2>
             <p className="text-xs text-teal-600 font-extrabold mt-1.5 uppercase tracking-widest">
-              {selectedProjectName === 'all' ? 'All Projects' : selectedProjectName} · {qualityType === 'Manual Test Case Execution' ? 'Functional Test Case Execution' : qualityType} coverage
+              {selectedProjectName === 'all' ? 'All Projects' : <span className="normal-case">{selectedProjectName}</span>} · {qualityType === 'Manual Test Case Execution' ? 'Functional Test Case Execution' : qualityType} coverage
             </p>
           </div>
           
@@ -412,7 +412,7 @@ const Dashboard: React.FC<DashboardProps> = ({ user, projects, activeProject }) 
               <select 
                 value={selectedWorkspaceId || ''}
                 onChange={(e) => setSelectedWorkspaceId(e.target.value)}
-                className="w-full pl-4 pr-10 py-3.5 bg-teal-50/60 border border-teal-100 rounded-xl text-[10px] font-black text-[#009B87] uppercase tracking-widest outline-none hover:bg-teal-100/50 transition-all appearance-none cursor-pointer"
+                className="w-full pl-4 pr-10 py-3.5 bg-teal-50/60 border border-teal-100 rounded-xl text-[10px] font-black text-[#009B87] normal-case tracking-wide outline-none hover:bg-teal-100/50 transition-all appearance-none cursor-pointer"
               >
                 <option value="all">All Projects</option>
                 {userAssociatedProjects.map(p => (

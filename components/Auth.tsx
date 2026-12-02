@@ -26,7 +26,6 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [resetLink, setResetLink] = useState('');
 
   const [showPassword, setShowPassword] = useState(false);
 
@@ -39,7 +38,6 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const clearState = () => {
     setError('');
     setSuccessMsg('');
-    setResetLink('');
     setEmail('');
     setPassword('');
     setName('');
@@ -245,7 +243,6 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
 
     setError("");
     setSuccessMsg("");
-    setResetLink("");
 
     const inputEmail = email.trim();
 
@@ -264,34 +261,33 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setIsLoading(true);
 
     try {
-      await sendPasswordResetEmail(auth, normalizedEmail);
-
-      // Attempt to retrieve a direct password reset link from the backend
-      // to display as a reliable corporate firewall bypass backup option
-      try {
-        const linkRes = await fetch('/api/auth/reset-link', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: normalizedEmail })
-        });
-        const parsed = await parseApiResponse(linkRes);
-        if (parsed.ok && parsed.data?.resetLink) {
-          setResetLink(parsed.data.resetLink);
-        }
-      } catch (linkErr) {
-        console.warn("Could not retrieve secure recovery bypass link:", linkErr);
+      // The reset link is emailed by the AutomatiQA server (company SMTP, so it
+      // is not blocked like firebaseapp.com mail). It is never shown on screen.
+      const response = await fetch('/api/auth/reset-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalizedEmail })
+      });
+      const parsed = await parseApiResponse<{ message?: string; deliveryFailed?: boolean }>(response);
+      if (parsed.ok) {
+        setSuccessMsg(parsed.data?.message || 'If an approved AutomatiQA account exists for this email, a password reset link has been sent to it.');
+        return;
       }
-
-      setSuccessMsg(
-        "Automatiqa Apps password reset email sent successfully. Please check your inbox."
-      );
+      if (response.status === 429 || response.status === 400) {
+        setError(parsed.error || 'Please try again later.');
+        return;
+      }
+      // Our email delivery is unavailable: fall back to Firebase's own reset email.
+      await sendPasswordResetEmail(auth, normalizedEmail);
+      setSuccessMsg('If an approved AutomatiQA account exists for this email, a password reset link has been sent to it.');
     } catch (err: any) {
-      if (err.code === "auth/user-not-found") {
-        setError("No account exists with this email.");
-      } else if (err.code === "auth/invalid-email") {
+      if (err?.code === "auth/invalid-email") {
         setError("Invalid email address.");
+      } else if (err?.code === "auth/user-not-found") {
+        // Same message as success so the form does not reveal which accounts exist.
+        setSuccessMsg('If an approved AutomatiQA account exists for this email, a password reset link has been sent to it.');
       } else {
-        setError(err.message);
+        setError(err?.message || 'Could not send the password reset email. Please try again.');
       }
     } finally {
       setIsLoading(false);
@@ -616,26 +612,6 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
                   />
                 </div>
               </div>
-
-              {/* Direct recovery secure link for qaoncloud delivery bypass */}
-              {resetLink && (
-                <div className="p-4 bg-emerald-50 border border-emerald-100 rounded-2xl flex flex-col gap-3 shadow-sm animate-in fade-in duration-200">
-                  <p className="text-xs text-emerald-700 font-semibold leading-relaxed">
-                    ℹ️ <strong>Delivery Warning:</strong> Corporate email firewalls (such as <strong>qaoncloud.com</strong>) often completely block emails from sandbox domains (<em>automatiqa.firebaseapp.com</em>).
-                  </p>
-                  <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                    To guarantee you are not blocked, click the direct secure recovery link below to reset your password immediately:
-                  </p>
-                  <a 
-                    href={resetLink} 
-                    target="_blank" 
-                    rel="noopener noreferrer" 
-                    className="block w-full text-center py-3 bg-[#00dfc2] hover:bg-[#00c5ac] text-[#0a0e1a] rounded-xl font-black text-xs uppercase tracking-widest text-decoration-none shadow-md transition-all"
-                  >
-                    Reset Password Now (Automatiqa Apps)
-                  </a>
-                </div>
-              )}
 
             </div>
 

@@ -59,9 +59,19 @@ export default function UserApprovals() {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: request.email, action, reason })
     });
     setWorking(null);
-    setMessage(result.ok ? (result.data?.message || 'Request updated.') : (result.error || 'Could not update request.'));
-    if (result.ok && action !== 'resend') await refresh();
+    const outcome = result.ok ? (result.data?.message || 'Request updated.') : (result.error || 'Could not update request.');
+    // Refresh after every successful action (including a resend) so delivery
+    // status labels and buttons reflect the server state, then show the outcome.
+    if (result.ok) await refresh();
+    setMessage(outcome);
   };
+
+  // Mirrors the server's resend rules, so the button only appears when the
+  // failed email for the request's current status can actually be resent.
+  const canResend = (request: ApprovalRequest) =>
+    (request.status === 'pending' && request.emailDeliveryStatus === 'failed') ||
+    (request.status === 'approved' && request.confirmationEmailDeliveryStatus === 'failed') ||
+    (request.status === 'rejected' && request.rejectionEmailDeliveryStatus === 'failed');
 
   const dateText = (value?: string) => value ? new Date(value).toLocaleString() : '—';
   const statusStyle = (status: string) => status === 'approved' ? 'bg-emerald-100 text-emerald-700' : status === 'rejected' ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800';
@@ -90,7 +100,7 @@ export default function UserApprovals() {
         </div>
         <div className="flex gap-2">
           <button onClick={() => setDetails(details?.id === request.id ? null : request)} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border text-xs font-bold"><Eye size={14}/> Details</button>
-          {(request.emailDeliveryStatus === 'failed' || request.confirmationEmailDeliveryStatus === 'failed' || request.rejectionEmailDeliveryStatus === 'failed') && <button disabled={!!working} onClick={() => void act(request, 'resend')} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border text-xs font-bold"><Mail size={14}/> Resend email</button>}
+          {canResend(request) && <button disabled={!!working} onClick={() => void act(request, 'resend')} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border text-xs font-bold"><Mail size={14}/> {request.status === 'approved' ? 'Resend activation email' : 'Resend email'}</button>}
           {request.status === 'pending' && <>
             <button disabled={!!working} onClick={() => void act(request, 'reject')} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border text-xs font-bold text-red-700"><X size={14}/> Reject</button>
             <button disabled={!!working} onClick={() => void act(request, 'approve')} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-teal-600 text-white text-xs font-bold"><Check size={14}/> Approve</button>

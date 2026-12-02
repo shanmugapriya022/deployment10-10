@@ -7,6 +7,7 @@ import {
   setDoc,
   writeBatch,
   arrayUnion,
+  arrayRemove,
   serverTimestamp,
   getDoc,
   Timestamp,
@@ -1976,6 +1977,18 @@ export const listDeletedProjectsInCurrentEnvironment = async (): Promise<Array<{
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result?.error || `Could not load deleted projects (${response.status}).`);
   return Array.isArray(result.projects) ? result.projects : [];
+};
+
+/**
+ * Removes a member with a field-level arrayRemove. Project writes never send
+ * an empty member list (that could erase access), so removal is explicit.
+ */
+export const removeProjectMember = async (projectId: string, email: string) => {
+  if (!projectId || !email) return;
+  const normalizedEmail = email.toLowerCase().trim();
+  await syncUpdateDoc(doc(db, "projects", projectId), {
+    allocatedUserEmails: arrayRemove(normalizedEmail)
+  });
 };
 
 export const allocateProject = async (projectId: string, email: string, role: 'Admin' | 'Team Member' = 'Team Member') => {

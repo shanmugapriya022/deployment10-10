@@ -1,7 +1,7 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { Project, User, UserRole, NotificationType } from '../types';
-import { saveProject, allocateProject, deleteProject, updateProjectFirestore, filterUserAccessibleProjects, listDeletedProjectsInCurrentEnvironment, restoreProjectInCurrentEnvironment } from "../services/projectService";
+import { saveProject, allocateProject, removeProjectMember, deleteProject, updateProjectFirestore, filterUserAccessibleProjects, listDeletedProjectsInCurrentEnvironment, restoreProjectInCurrentEnvironment } from "../services/projectService";
 import { logActivity } from "../services/activityService";
 import { createNotification, notifyAdmins } from "../services/notificationService";
 import { APP_ENVIRONMENT } from '../utils/appEnvironment';
@@ -186,6 +186,9 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
         projectRoles: currentRoles
       };
 
+      // Explicit field-level removal: works even when the last member is
+      // removed (project writes never send an empty member list).
+      await removeProjectMember(viewingMembersProject.id, emailLower);
       await updateProjectFirestore(viewingMembersProject.id, updatedProj);
       setViewingMembersProject(updatedProj);
     } catch (err) {

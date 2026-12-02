@@ -20,6 +20,8 @@ import { GoogleGenAI } from "@google/genai";
 import crypto from "crypto";
 import firebaseConfig from "../firebase-applet-config.json";
 import { logger } from "./appLogger";
+import { defaultThinkingConfigFor, markLegacyThinkingModel, isThinkingConfigRejection } from "../utils/geminiThinking";
+import { runWithModelFallback } from "../utils/geminiResilience";
 
 // ==============================================================================
 // 1. CONFIGURATION & ENVIRONMENT VERIFICATION
@@ -76,6 +78,32 @@ export function getGeminiClient(): GoogleGenAI {
         },
       },
     });
+    // Every call made through this client gets (a) the low-latency thinking
+    // default (calls that set their own thinkingConfig keep it) and (b) the
+    // shared resilience policy: transient failures and timeouts are retried on
+    // the fallback model instead of reaching the user.
+    const models: any = _genAIClient.models;
+    const originalGenerateContent = models.generateContent.bind(models);
+    const callTimeoutMs = Math.max(30000, Number(process.env.GEMINI_MODEL_CALL_TIMEOUT_MS) || 90000);
+    models.generateContent = async (request: any) => {
+      const callerSetThinking = Boolean(request?.config?.thinkingConfig);
+      const callModel = async (model: string) => {
+        const attempt = { ...request, model, config: { ...(request?.config || {}) } };
+        if (!callerSetThinking) attempt.config.thinkingConfig = defaultThinkingConfigFor(model);
+        try {
+          return await originalGenerateContent(attempt);
+        } catch (error) {
+          if (callerSetThinking || !attempt.config.thinkingConfig?.thinkingLevel || !isThinkingConfigRejection(error)) throw error;
+          markLegacyThinkingModel(model);
+          return originalGenerateContent({ ...attempt, config: { ...attempt.config, thinkingConfig: { thinkingBudget: 0 } } });
+        }
+      };
+      return runWithModelFallback(callModel, String(request?.model || AI_CONFIG.PRIMARY_MODEL), {
+        fallbackModel: AI_CONFIG.FALLBACK_MODEL,
+        timeoutMs: callTimeoutMs,
+        label: 'client',
+      });
+    };
   }
   return _genAIClient;
 }
@@ -814,7 +842,11 @@ export class AIJobManager {
         // geminiService has already tried the configured models for a timed
         // out request. Re-running the whole generation job only creates a
         // second long wait for the UI without helping the timed-out call.
-        if (err?.code === 'GEMINI_MODEL_TIMEOUT') {
+        // The same applies once the shared resilience policy has exhausted
+        // its fallback-model retries for a transient failure.
+        // Validation errors (e.g. unrelated comparison inputs) are final:
+        // re-running the job cannot change the answer.
+        if (err?.code === 'GEMINI_MODEL_TIMEOUT' || err?.code === 'GEMINI_UNAVAILABLE' || err?.userFacing === true) {
           break;
         }
 
@@ -900,7 +932,10 @@ export class AIJobManager {
     job.status = "FAILED";
     job.completedAt = new Date().toISOString();
     job.errorCode = finalClassification.diagnosticCode;
-    job.error = finalClassification.userFriendlyMessage;
+    // Keep the resilience policy's own user-facing message when it gave up.
+    job.error = (lastError?.code === 'GEMINI_MODEL_TIMEOUT' || lastError?.code === 'GEMINI_UNAVAILABLE' || lastError?.userFacing === true) && lastError?.message
+      ? lastError.message
+      : finalClassification.userFriendlyMessage;
     await this.persistJob(job);
 
     logAIOperation("AI_JOB_FAILED", {

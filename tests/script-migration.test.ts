@@ -10,7 +10,46 @@ import {
   isSameStack,
   languagesForTarget,
   buildSuiteMarkdown,
+  resolveScriptSourceFiles,
 } from '../utils/scriptMigration';
+
+// Minimal markdown splitter for tests: "### `path`" followed by one fenced block.
+const parseMarkdown = (markdown: string) => {
+  const files: Array<{ path: string; content: string }> = [];
+  const re = /###\s*`([^`]+)`\s*\n```[^\n]*\n([\s\S]*?)\n```/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(markdown)) !== null) files.push({ path: match[1], content: match[2] });
+  return files;
+};
+
+test('repository script with file names but no code is filled from a backup copy', () => {
+  const script = { files: [{ path: 'tests/login.spec.ts', content: '' }, { path: 'pages/LoginPage.ts' }, { path: '.env', content: 'BASE_URL=x... [trimmed for Firestore]' }] };
+  const backup = { files: [{ path: 'tests/login.spec.ts', content: "test('a', async () => {});" }, { path: 'src/pages/LoginPage.ts', content: 'export class LoginPage {}' }] };
+  const resolved = resolveScriptSourceFiles(script, [backup], parseMarkdown);
+  assert.deepEqual(resolved.files.map(file => file.path), ['tests/login.spec.ts', 'pages/LoginPage.ts']);
+  assert.equal(resolved.files[1].content, 'export class LoginPage {}');
+  assert.deepEqual(resolved.missingPaths, ['.env']);
+});
+
+test('code stored only in the suite markdown is parsed into files', () => {
+  const script = { files: [{ path: 'tests/a.spec.ts', content: '' }], content: '### `tests/a.spec.ts`\n```ts\nconst a = 1;\n```' };
+  const resolved = resolveScriptSourceFiles(script, [], parseMarkdown);
+  assert.deepEqual(resolved.files, [{ path: 'tests/a.spec.ts', content: 'const a = 1;' }]);
+});
+
+test('a stale path list (file_1.ts) falls back to the real files of another copy', () => {
+  const script = { files: [{ path: 'file_1.ts', content: '' }, { path: 'file_2.ts', content: '' }] };
+  const payload = { files: [{ path: 'tests/login.spec.ts', content: 'x' }, { path: 'pages/Login.ts', content: 'y' }] };
+  const resolved = resolveScriptSourceFiles(script, [payload], parseMarkdown);
+  assert.deepEqual(resolved.files.map(file => file.path), ['tests/login.spec.ts', 'pages/Login.ts']);
+  assert.deepEqual(resolved.missingPaths, []);
+});
+
+test('no stored code anywhere resolves to nothing (never to template content)', () => {
+  const resolved = resolveScriptSourceFiles({ files: [{ path: 'a.ts', content: '' }], content: '/* POM Suite placeholder */' }, [], parseMarkdown);
+  assert.deepEqual(resolved.files, []);
+  assert.deepEqual(resolved.missingPaths, ['a.ts']);
+});
 
 const sourceFiles = [
   { path: 'src/test/java/LoginTest.java', content: 'x'.repeat(12000) },

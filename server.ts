@@ -38,7 +38,7 @@ import multer from "multer";
 import { OAuth2Client } from "google-auth-library";
 import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./services/backupReplicationService";
 import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
-import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
+import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
 import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import {
@@ -11281,6 +11281,7 @@ async function startServer() {
   const signupRateLimit = new Map<string, { count: number; resetAt: number }>();
   const registrationStatusRateLimit = new Map<string, { count: number; resetAt: number }>();
   const loginNoticeLastSentAt = new Map<string, number>();
+  const passwordResetRateLimit = new Map<string, { count: number; resetAt: number }>();
   const registrationRequestIdFor = (email: string) => crypto.createHash('sha256').update(email).digest('hex');
   const isCompanyEmail = (email: string) => {
     return isCorporateEmailAddress(email, companyEmailDomains);
@@ -11664,48 +11665,77 @@ async function startServer() {
     }
   });
 
-  // Direct Password Reset Assistance API
+  // Password reset: the link is only ever delivered to the account's own inbox.
+  // It is never returned in the response or written to logs, and the response
+  // is identical whether or not an account exists (no account enumeration).
   app.post("/api/auth/reset-link", async (req, res) => {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: "Email address is required." });
+    const normalizedEmail = String(req.body?.email || '').trim().toLowerCase();
+    const genericResponse = {
+      success: true,
+      message: 'If an approved AutomatiQA account exists for this email, a password reset link has been sent to it.'
+    };
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(normalizedEmail)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
     }
 
-    const normalizedEmail = email.trim().toLowerCase();
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const bump = (key: string, limit: number) => {
+      const entry = passwordResetRateLimit.get(key);
+      if (entry && entry.resetAt > now && entry.count >= limit) return false;
+      passwordResetRateLimit.set(key, !entry || entry.resetAt <= now ? { count: 1, resetAt: now + 15 * 60 * 1000 } : { ...entry, count: entry.count + 1 });
+      return true;
+    };
+    if (!bump(`ip:${ip}`, 10)) {
+      return res.status(429).json({ success: false, error: 'Too many reset requests. Please try again later.' });
+    }
+    // Per-address limit stays silent so it cannot reveal which accounts exist.
+    if (!bump(`email:${normalizedEmail}`, 3)) return res.json(genericResponse);
+
+    if (!adminDb || !adminAuth || !isAutomatiqaEmailDeliveryConfigured()) {
+      return res.status(503).json({ success: false, deliveryFailed: true, error: 'Password reset email is temporarily unavailable.' });
+    }
 
     try {
-      // Check if user profile exists in Firestore (with graceful fallback if Firestore fails)
-      let userExists = true;
+      const profileSnap = await adminDb.collection('users').doc(normalizedEmail).get();
+      // Configured approval admins may not have a profile until their first
+      // sign-in; every other user needs an approved, active profile.
+      const profile: Record<string, any> | null = profileSnap.exists
+        ? (profileSnap.data() || {})
+        : (approvalAdminEmails.includes(normalizedEmail) ? { status: 'active' } : null);
+      // Same rule as session-status: a profile without a status is active.
+      const status = String(profile?.status || 'active').toLowerCase();
+      const approval = String(profile?.approvalStatus || '').toLowerCase();
+      // Pending or rejected registrations must not get a way to set a password.
+      if (!profile || status !== 'active' || approval === 'pending' || approval === 'rejected') {
+        return res.json(genericResponse);
+      }
+      let authUser: any;
       try {
-        const userRef = adminDb.collection("users").doc(normalizedEmail);
-        const userSnap = await userRef.get();
-        if (!userSnap.exists) {
-          userExists = false;
-        }
-      } catch (dbErr) {
-        console.warn(`Database check failed during reset-link generation for ${normalizedEmail}, continuing with authentication validation:`, dbErr);
+        authUser = await adminAuth.getUserByEmail(normalizedEmail);
+      } catch {
+        return res.json(genericResponse);
       }
+      if (authUser.disabled) return res.json(genericResponse);
 
-      if (!userExists) {
-        return res.status(404).json({ error: "No account found with this email address in our system." });
+      let resetUrl: string;
+      try {
+        resetUrl = await adminAuth.generatePasswordResetLink(normalizedEmail, { url: `${publicAppUrl}/`, handleCodeInApp: false });
+      } catch (linkErr: any) {
+        // An unauthorized continue-URL domain must not block the reset itself.
+        console.warn('[PasswordReset] Continue URL rejected; using the default action page:', linkErr?.code || linkErr?.message);
+        resetUrl = await adminAuth.generatePasswordResetLink(normalizedEmail);
       }
-
-      // Generate the password reset link using singleton Admin Auth
-      const authInstance = adminAuth || getAdminAuth(getAdminApps()[0] || undefined);
-      const resetLink = await authInstance.generatePasswordResetLink(normalizedEmail);
-
-      console.log(`[PASSWORD RESET] Generated reset link for ${normalizedEmail}: ${resetLink}`);
-
-      res.json({ 
-        success: true, 
-        resetLink,
-        message: "Password reset link generated successfully." 
-      });
+      try {
+        await sendAutomatiqaEmail({ to: normalizedEmail, ...passwordResetEmail(String(profile.name || normalizedEmail.split('@')[0]), resetUrl) });
+      } catch (mailError: any) {
+        console.error('[PasswordReset] Reset email delivery failed:', mailError?.message || mailError);
+        return res.status(503).json({ success: false, deliveryFailed: true, error: 'The password reset email could not be sent. Please try again later or contact the administrator.' });
+      }
+      return res.json(genericResponse);
     } catch (error: any) {
-      console.error(`Failed to generate password reset link for ${normalizedEmail}:`, error);
-      res.status(500).json({ 
-        error: error.message || "Failed to generate password reset link." 
-      });
+      console.error('[PasswordReset] Could not process reset request:', error?.code || error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not process the password reset request. Please try again.' });
     }
   });
 

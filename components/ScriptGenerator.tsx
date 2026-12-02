@@ -57,7 +57,7 @@ import {
 import { toast } from 'sonner';
 import { ScriptMigrationModal } from './ScriptMigrationModal';
 import type { MigrationResult } from '../services/scriptMigrationService';
-import { buildSuiteMarkdown } from '../utils/scriptMigration';
+import { buildSuiteMarkdown, resolveScriptSourceFiles, ResolvedScriptSource, ScriptSourceCandidate } from '../utils/scriptMigration';
 import { loadAutomationScriptPayloads, restoreScriptPayloads } from '../services/scriptPayloadStore';
 import type { ScriptPayload } from '../utils/scriptPayload';
 import JSZip from 'jszip';
@@ -1516,6 +1516,51 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
     return Boolean(creditResult.success);
   };
 
+  // Reads a repository script's real code from every store that may hold it.
+  // Cheap local copies are tried first; the server backup and the Firestore
+  // payload store are only read when files are still missing. Nothing here
+  // writes to any store, and template "synthesized" files are never used.
+  const resolveMigrationSourceFiles = async (script: AutomationScript): Promise<ResolvedScriptSource> => {
+    const parse = (markdown: string) => parseScriptIntoFiles(markdown, script.tool as any, script.language as any);
+    const pick = (scripts: any[] | undefined): ScriptSourceCandidate | null => {
+      const match = (scripts || []).find((item: any) => item?.id === script.id);
+      return match ? { files: match.files, content: match.content } : null;
+    };
+    const candidates: ScriptSourceCandidate[] = [];
+    const payload = scriptPayloads.get(script.id);
+    if (payload) candidates.push(payload);
+
+    const localBackup = pick((() => {
+      try { return JSON.parse(localStorage.getItem(`automatiqa_project_backup_${project.id}`) || '{}').automationScripts; } catch { return []; }
+    })());
+    if (localBackup) candidates.push(localBackup);
+
+    let resolved = resolveScriptSourceFiles(script, candidates, parse);
+    if (resolved.files.length > 0 && resolved.missingPaths.length === 0) return resolved;
+
+    // IndexedDB / memory backup (no server preference, so nothing is overwritten).
+    try {
+      const backup = pick((await getProjectBackup(project.id))?.automationScripts);
+      if (backup) candidates.push(backup);
+    } catch {}
+    // Server backup, read-only.
+    try {
+      const response = await fetch(`/api/projects/backup/${encodeURIComponent(project.id)}`);
+      if (response.ok) {
+        const serverBackup = pick((await response.json())?.automationScripts);
+        if (serverBackup) candidates.push(serverBackup);
+      }
+    } catch {}
+    // Fresh read of the Firestore payload store (may have been written after load).
+    try {
+      const freshPayload = (await loadAutomationScriptPayloads(project.id)).get(script.id);
+      if (freshPayload) candidates.push(freshPayload);
+    } catch {}
+
+    resolved = resolveScriptSourceFiles(script, candidates, parse);
+    return resolved;
+  };
+
   const buildMigratedDraft = ({ result, sourceScript, sourceLabel, source, target }: {
     result: MigrationResult;
     sourceScript: AutomationScript | null;
@@ -1592,59 +1637,47 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
     return assignedFolder?.name?.trim() || getProjectScriptFolderName(script);
   }, [getProjectScriptFolderName, project.automationFolders]);
 
-  const getMergeFiles = useCallback((script: AutomationScript): AutomationScriptFile[] => {
-    let sourceFiles = script.files && script.files.length > 0 ? script.files : [];
-    let sourceContent = script.content || '';
-    try {
-      const rawBackup = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (rawBackup) {
-        const backupProject = JSON.parse(rawBackup);
+  // Files whose code was found in deeper stores (IndexedDB, server backup,
+  // Firestore payload store) when the merge dialog opened.
+  const [mergeResolvedFiles, setMergeResolvedFiles] = useState<Map<string, AutomationScriptFile[]>>(() => new Map());
+
+  /**
+   * A script's real files for merging. Code may live in the script record,
+   * the Firestore payload store, the local backup or the suite document, so
+   * all of them are consulted (same resolver as Script Migration). Entries
+   * whose code exists nowhere are excluded, unless `keepUnresolved` is set
+   * (used for the merge target so none of its files are ever dropped).
+   */
+  const getMergeFiles = useCallback((script: AutomationScript, keepUnresolved = false): AutomationScriptFile[] => {
+    const deepResolved = mergeResolvedFiles.get(script.id);
+    let resolvedFiles: AutomationScriptFile[];
+    let missingPaths: string[] = [];
+    if (deepResolved && deepResolved.length > 0) {
+      resolvedFiles = deepResolved;
+    } else {
+      const candidates: ScriptSourceCandidate[] = [];
+      const payload = scriptPayloads.get(script.id);
+      if (payload) candidates.push(payload);
+      try {
+        const backupProject = JSON.parse(localStorage.getItem(`automatiqa_project_backup_${project.id}`) || '{}');
         const backupScript = (backupProject.automationScripts || []).find((item: AutomationScript) => item.id === script.id);
-        const backupFiles: AutomationScriptFile[] = Array.isArray(backupScript?.files) ? backupScript.files : [];
-
-        if (backupFiles.length > 0) {
-          if (sourceFiles.length === 0) {
-            sourceFiles = backupFiles;
-          } else {
-            sourceFiles = sourceFiles.map(file => {
-              const backupFile = backupFiles.find(candidate =>
-                candidate.path === file.path ||
-                (candidate.path.split('/').pop() || candidate.path) === (file.path.split('/').pop() || file.path)
-              );
-              if (backupFile && (
-                !file.content?.trim() ||
-                /\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage/i.test(file.content) ||
-                (!/\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage/i.test(backupFile.content || '') &&
-                  (backupFile.content || '').length > (file.content || '').length)
-              )) {
-                return { ...file, ...backupFile, path: file.path };
-              }
-              return file;
-            });
-          }
-        }
-
-        if (
-          (!sourceContent.trim() ||
-            /\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage/i.test(sourceContent)) &&
-          typeof backupScript?.content === 'string'
-        ) {
-          sourceContent = backupScript.content;
-        }
+        if (backupScript) candidates.push({ files: backupScript.files, content: backupScript.content });
+      } catch (error) {
+        console.warn('[ScriptGenerator] Could not read script files from project backup:', error);
       }
-    } catch (error) {
-      console.warn('[ScriptGenerator] Could not restore script files from project backup:', error);
+      const resolved = resolveScriptSourceFiles(
+        script,
+        candidates,
+        markdown => parseScriptIntoFiles(markdown, script.tool as any, script.language as any)
+      );
+      resolvedFiles = resolved.files;
+      missingPaths = resolved.missingPaths;
     }
-
-    if (sourceFiles.length === 0) {
-      sourceFiles = parseScriptIntoFiles(sourceContent, script.tool, script.language);
-    }
-    return filterDeletedScriptFiles(sourceFiles, script.deletedFilePaths || []).filter(file =>
-      Boolean(file?.path?.trim()) &&
-      typeof file.content === 'string' &&
-      !/\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage/i.test(file.content)
-    );
-  }, [project.id]);
+    const files = keepUnresolved && missingPaths.length > 0
+      ? [...resolvedFiles, ...(script.files || []).filter(file => missingPaths.includes(String(file?.path || '').trim()))]
+      : resolvedFiles;
+    return filterDeletedScriptFiles(files, script.deletedFilePaths || []);
+  }, [project.id, scriptPayloads, mergeResolvedFiles]);
 
   const getMergeFileKey = (scriptId: string, fileIndex: number, path: string) =>
     `${scriptId}::${fileIndex}::${path}`;
@@ -4103,6 +4136,8 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
     handleOpenAppendModal(script);
   };
 
+  const [isResolvingMergeFiles, setIsResolvingMergeFiles] = useState(false);
+
   const handleOpenMergeScriptsModal = (script: AutomationScript) => {
     setMergeScriptsModal({
       targetScript: script,
@@ -4110,6 +4145,28 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       selectedFolderName: null,
       searchQuery: ''
     });
+
+    // Scripts whose code is not in the record or local backup are looked up in
+    // the deeper stores so their folders still appear (read-only).
+    const unresolved = mergeableScripts.filter(candidate =>
+      candidate.id !== script.id && getMergeFiles(candidate).length === 0 && !mergeResolvedFiles.has(candidate.id)
+    );
+    if (unresolved.length === 0) return;
+    setIsResolvingMergeFiles(true);
+    void Promise.all(unresolved.map(async (candidate): Promise<[string, AutomationScriptFile[]]> => {
+      try {
+        const resolved = await resolveMigrationSourceFiles(candidate);
+        return [candidate.id, resolved.files];
+      } catch {
+        return [candidate.id, []];
+      }
+    })).then(results => {
+      setMergeResolvedFiles(previous => {
+        const next = new Map(previous);
+        results.forEach(([id, files]) => { if (files.length > 0) next.set(id, files); });
+        return next;
+      });
+    }).finally(() => setIsResolvingMergeFiles(false));
   };
 
   const handleMergeSelectedScripts = async () => {
@@ -4140,7 +4197,8 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       .filter(segment => segment && segment !== '.' && segment !== '..')
       .join('/');
 
-    const mergedFiles = getMergeFiles(targetScript).map(file => ({ ...file }));
+    // Keep every target file, including any whose code could not be located.
+    const mergedFiles = getMergeFiles(targetScript, true).map(file => ({ ...file }));
     const filesByPath = new Map(mergedFiles.map(file => [normalizePath(file.path).toLowerCase(), file]));
     const addedPaths: string[] = [];
 
@@ -6021,6 +6079,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
             isOpen={isMigrationOpen}
             onClose={() => setIsMigrationOpen(false)}
             scripts={allArtifacts}
+            resolveSourceFiles={resolveMigrationSourceFiles}
             onBeforeMigrate={handleMigrationCreditCheck}
             onChargeMigration={handleMigrationCharge}
             onMigrated={handleMigrated}
@@ -7380,8 +7439,14 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
               <div className="border border-slate-200 rounded-2xl max-h-80 overflow-y-auto p-2 bg-slate-50/50 space-y-1.5">
                 {!mergeScriptsModal.selectedFolderName ? (
                   availableMergeFolders.length === 0 ? (
-                    <div className="text-center py-8 text-xs text-slate-400">
-                      No script folders are available in this project.
+                    <div className="text-center py-8 text-xs text-slate-400 flex items-center justify-center gap-2">
+                      {isResolvingMergeFiles ? (
+                        <><RefreshCw size={14} className="animate-spin" /> Reading script folders...</>
+                      ) : mergeScriptsModal.searchQuery.trim() ? (
+                        'No script folders match your search.'
+                      ) : (
+                        'No other scripts with readable code are available in this project.'
+                      )}
                     </div>
                   ) : availableMergeFolders.map(folder => (
                     <button

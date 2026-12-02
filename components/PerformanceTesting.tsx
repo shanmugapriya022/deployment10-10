@@ -119,6 +119,10 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
   const [isReportNamingModalOpen, setIsReportNamingModalOpen] = useState(false);
   const [reportArtifactLabel, setReportArtifactLabel] = useState('');
   const [isSavingReport, setIsSavingReport] = useState(false);
+  // Id of the report currently being archived (excluded from the duplicate check).
+  const [savingReportId, setSavingReportId] = useState('');
+  const savingReportIdRef = useRef('');
+  const reportSaveCancelledRef = useRef(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [scenarios, setScenarios] = useState<any[]>([]);
@@ -585,8 +589,13 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     }
 
     setIsSavingReport(true);
+    const reportId = `perf_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+    // The report being saved must never be reported as its own duplicate once
+    // the project state updates (that produced a false "already exists" error).
+    savingReportIdRef.current = reportId;
+    setSavingReportId(reportId);
+    reportSaveCancelledRef.current = false;
     try {
-      const reportId = `perf_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
       const analysisReport = analysisResult
         ? typeof analysisResult === 'string' ? analysisResult : JSON.stringify(analysisResult)
         : undefined;
@@ -599,6 +608,12 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
           sharedStorageFailed = true;
           console.error('Failed to store shared Performance API report:', error);
         }
+      }
+
+      // Discard pressed during the upload: do not add the report.
+      if (reportSaveCancelledRef.current) {
+        toast.info('Report archive discarded.');
+        return;
       }
 
       const newReport: PerformanceScript = {
@@ -614,19 +629,37 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       };
       const updatedScripts = [newReport, ...(project.performanceScripts || [])];
 
-      await onUpdateProject({ ...project, performanceScripts: updatedScripts });
-      logActivity(user.email, user.name, `Archived AI Performance report: ${newReport.name}`, project.id, project.name);
-      toast.success(sharedStorageFailed
-        ? 'Report saved to the project repository, but its shared cloud copy failed. It may not be available on other devices.'
-        : 'Performance report archived successfully.');
+      // The project state updates immediately (the report folder appears), so
+      // the dialog closes now; the cloud sync finishes in the background.
+      const persistence = Promise.resolve(onUpdateProject({ ...project, performanceScripts: updatedScripts }));
       setIsReportNamingModalOpen(false);
       setReportArtifactLabel('');
+      logActivity(user.email, user.name, `Archived AI Performance report: ${newReport.name}`, project.id, project.name);
+      try {
+        await persistence;
+        toast.success(sharedStorageFailed
+          ? 'Report saved to the project repository, but its shared cloud copy failed. It may not be available on other devices.'
+          : 'Performance report archived successfully.');
+      } catch (syncError) {
+        console.error('Performance report cloud sync failed:', syncError);
+        toast.warning('Report archived on this device, but cloud sync failed. It will retry with the next project save.');
+      }
     } catch (error) {
       console.error('Failed to persist Performance API report:', error);
       toast.error(error instanceof Error ? `Could not persist report: ${error.message}` : 'Could not persist the report. Please retry.');
     } finally {
+      savingReportIdRef.current = '';
+      setSavingReportId('');
       setIsSavingReport(false);
     }
+  };
+
+  // Discard always works: it closes the dialog, and if the report upload is
+  // still in progress the archive is cancelled (nothing is added).
+  const discardReportArchive = () => {
+    if (isSavingReport) reportSaveCancelledRef.current = true;
+    setIsReportNamingModalOpen(false);
+    setReportArtifactLabel('');
   };
 
   const handleImportGraphFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1636,7 +1669,8 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       {isReportNamingModalOpen && (() => {
         const finalReportName = reportArtifactLabel.trim();
         const isReportDuplicate = (project.performanceScripts || []).some(
-          s => (s.name || '').trim().toLowerCase() === finalReportName.trim().toLowerCase()
+          s => s.id !== savingReportId &&
+            (s.name || '').trim().toLowerCase() === finalReportName.trim().toLowerCase()
         );
 
         return (
@@ -1685,10 +1719,10 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
                          {isSavingReport ? <Loader2 className="animate-spin" size={18} /> : <Save size={18} />}
                          {isSavingReport ? 'PERSISTING REPORT...' : 'PERSIST TO REGISTRY'}
                       </button>
-                      <button 
-                         disabled={isSavingReport}
-                         onClick={() => { setIsReportNamingModalOpen(false); setReportArtifactLabel(''); }}
-                         className="w-full py-5 bg-slate-100 text-slate-500 rounded-[1.5rem] font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all active:scale-[0.98]"
+                      <button
+                         type="button"
+                         onClick={discardReportArchive}
+                         className="w-full py-5 bg-slate-100 text-slate-500 rounded-[1.5rem] font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all active:scale-[0.98] cursor-pointer"
                       >
                          DISCARD REPORT
                       </button>

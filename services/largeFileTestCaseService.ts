@@ -9,6 +9,7 @@ import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import { centralRateController, aiJobManager, classifyGeminiError, getGeminiClient, AI_CONFIG, logAIOperation } from "./centralGeminiService";
 import { logger } from "./appLogger";
 import { InstructionAnalysis, buildInstructionDirectiveText } from "../utils/instructionAnalysis";
+import { defaultThinkingConfigFor, markLegacyThinkingModel, isThinkingConfigRejection } from "../utils/geminiThinking";
 
 export interface LargeFileConfig {
   MAX_UPLOAD_SIZE: number;
@@ -661,15 +662,25 @@ Ensure every distinct requirement identified above is covered by at least one ex
     logger.logOperation('TestCaseGenerator', `Chunk_${chunk.chunkIndex}`, 'STARTED', `[TestCaseGenerator] Starting AI generation for chunk ${chunk.chunkIndex}`, { jobId, chunkIndex: chunk.chunkIndex, model: modelToUse });
 
     try {
-      const response = await ai.models.generateContent({
+      const requestChunk = (thinkingConfig: Record<string, any>) => ai.models.generateContent({
         model: modelToUse,
         contents: prompt,
         config: {
           temperature: 0.15,
           topP: 0.8,
-          responseMimeType: "application/json"
+          responseMimeType: "application/json",
+          // Low thinking keeps each section well inside the request timeout.
+          thinkingConfig
         }
       });
+      let response: any;
+      try {
+        response = await requestChunk(defaultThinkingConfigFor(modelToUse));
+      } catch (thinkingErr: any) {
+        if (!isThinkingConfigRejection(thinkingErr)) throw thinkingErr;
+        markLegacyThinkingModel(modelToUse);
+        response = await requestChunk({ thinkingBudget: 0 });
+      }
 
       releaseSlot();
       const durationMs = Date.now() - startTime;

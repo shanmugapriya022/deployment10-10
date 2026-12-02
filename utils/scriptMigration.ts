@@ -198,6 +198,103 @@ export const findMissingTargetFiles = (plan: MigrationPlan, convertedFiles: Migr
   return Array.from(planned).filter(path => !produced.has(normalizePath(path)));
 };
 
+// ---------------------------------------------------------------------------
+// Source-file resolution for repository scripts
+// ---------------------------------------------------------------------------
+
+const STORAGE_PLACEHOLDER = /\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage|\[trimmed in Firestore recovery copy\]/i;
+
+/** A file is usable for migration only when it carries real, untrimmed code. */
+export const isUsableSourceFile = (file: Partial<MigrationFile> | null | undefined): file is MigrationFile =>
+  Boolean(file && typeof file.path === 'string' && file.path.trim() &&
+    typeof file.content === 'string' && file.content.trim() && !STORAGE_PLACEHOLDER.test(file.content));
+
+/** Markdown that is a real suite document (not a stub or a trimmed copy). */
+const isUsableMarkdown = (content: unknown): content is string =>
+  typeof content === 'string' && content.trim().length > 0 && !STORAGE_PLACEHOLDER.test(content) &&
+  !content.startsWith('/* POM Suite') && !content.startsWith('/* Generated script');
+
+const baseName = (path: string) => normalizePath(path).split('/').pop() || normalizePath(path);
+
+export interface ScriptSourceCandidate {
+  files?: Array<{ path?: string; content?: string }>;
+  content?: string;
+}
+
+export interface ResolvedScriptSource {
+  files: MigrationFile[];
+  /** Paths the script lists whose code could not be found anywhere. */
+  missingPaths: string[];
+}
+
+/**
+ * Resolves a repository script's real source files from every place its code
+ * may be stored (the script itself, backups, the payload store). `candidates`
+ * are consulted in order; `parseMarkdown` splits a suite document into files.
+ * Expected paths come from the script's file list; when it has none, the
+ * first candidate that yields usable files defines the suite.
+ */
+export const resolveScriptSourceFiles = (
+  script: ScriptSourceCandidate,
+  candidates: ScriptSourceCandidate[],
+  parseMarkdown: (markdown: string) => Array<{ path: string; content: string }>
+): ResolvedScriptSource => {
+  const sources: MigrationFile[][] = [script, ...candidates].map(candidate => {
+    const direct = (candidate?.files || []).filter(isUsableSourceFile).map(file => ({ path: file.path, content: file.content }));
+    const parsed = isUsableMarkdown(candidate?.content)
+      ? parseMarkdown(candidate!.content!).filter(isUsableSourceFile).map(file => ({ path: file.path, content: file.content }))
+      : [];
+    return [...direct, ...parsed];
+  });
+
+  const expectedPaths = (script.files || [])
+    .map(file => String(file?.path || '').trim())
+    .filter(Boolean);
+
+  if (expectedPaths.length === 0) {
+    const first = sources.find(list => list.length > 0) || [];
+    const seen = new Set<string>();
+    return {
+      files: first.filter(file => !seen.has(normalizePath(file.path)) && Boolean(seen.add(normalizePath(file.path)))),
+      missingPaths: [],
+    };
+  }
+
+  const files: MigrationFile[] = [];
+  const missingPaths: string[] = [];
+  expectedPaths.forEach(path => {
+    let found: MigrationFile | undefined;
+    for (const list of sources) {
+      found = list.find(file => normalizePath(file.path) === normalizePath(path));
+      if (found) break;
+    }
+    if (!found) {
+      // Fall back to a unique file-name match (paths may differ between copies).
+      for (const list of sources) {
+        const matches = list.filter(file => baseName(file.path) === baseName(path));
+        if (matches.length === 1) { found = matches[0]; break; }
+      }
+    }
+    if (found) files.push({ path, content: found.content });
+    else missingPaths.push(path);
+  });
+
+  // The stored path list can be stale (e.g. generic names such as file_1.ts
+  // from an earlier parse). If none of it resolves but another copy holds
+  // real files, that copy is the suite.
+  if (files.length === 0) {
+    const fallback = sources.find(list => list.length > 0);
+    if (fallback) {
+      const seen = new Set<string>();
+      return {
+        files: fallback.filter(file => !seen.has(normalizePath(file.path)) && Boolean(seen.add(normalizePath(file.path)))),
+        missingPaths: [],
+      };
+    }
+  }
+  return { files, missingPaths };
+};
+
 const LANG_TAGS: Record<string, string> = {
   ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', py: 'python', java: 'java',
   cs: 'csharp', json: 'json', xml: 'xml', yml: 'yaml', yaml: 'yaml', feature: 'gherkin', md: 'markdown',

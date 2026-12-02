@@ -97,7 +97,8 @@ import { Sliders, Github, Sparkles, UserPlus, Slack, Gauge } from 'lucide-react'
 import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, ApiTestSuiteEvidence, TestStatus, TestCase, TestPriority, TestType, TestIntent, isApiTestingScenario } from './types';
 import { logActivity } from './services/activityService';
 import { markAsRead } from './services/notificationService';
-import { cleanFirestoreData, updateProjectFirestore, getDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore } from './services/projectService';
+import { cleanFirestoreData, updateProjectFirestore, getDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore, saveScenariosToFirestore } from './services/projectService';
+import { findScenariosToHeal } from './utils/scenarioHeal';
 import { loadAutomationScriptPayloads, restoreScriptPayloads } from './services/scriptPayloadStore';
 import { getSubscriptionRequests, subscribeToSubscriptionRequests } from './services/subscriptionService';
 import { getProjectPlans, subscribeToProjectPlans, getFirestoreTokenLogs, subscribeToFirestoreTokenLogs } from './services/tokenConsumptionService';
@@ -1656,6 +1657,12 @@ const App: React.FC = () => {
 
     loadScenariosFromFirestore(selectedProjectId).then(firestoreScenarios => {
       if (firestoreScenarios.length === 0) return;
+      // Computed outside the state updater (React may run updaters later).
+      const currentProject = projectsRef.current.find(project => project.id === selectedProjectId);
+      const healedScenarios = findScenariosToHeal(
+        firestoreScenarios,
+        mergeScenariosWithBackup(selectedProjectId, firestoreScenarios, currentProject?.scenarios || [], getDeletedIds(selectedProjectId))
+      );
       setProjects(prev => prev.map(project => {
         if (project.id !== selectedProjectId) return project;
         return {
@@ -1668,6 +1675,14 @@ const App: React.FC = () => {
           )
         };
       }));
+      // Self-heal: text that exists only in this browser's backup (blank in
+      // Firestore) is written back, so every device and URL sees it again.
+      // The scenario save never overwrites stored text with blank values.
+      if (healedScenarios.length > 0) {
+        console.info(`[App] Restoring ${healedScenarios.length} scenario description(s) from this browser's backup to Firestore.`);
+        saveScenariosToFirestore(selectedProjectId, healedScenarios, [], { partial: true })
+          .catch(err => console.warn('[App] Scenario self-heal write notice:', err));
+      }
     }).catch(err => console.warn('[App] Error loading normalized scenarios for project:', err));
 
     // Restore full automation script code over trimmed project-document copies
@@ -3210,7 +3225,7 @@ const App: React.FC = () => {
                'settings_jira', 'settings_github', 'settings_slack'
              ].includes(activeTab) && (
                <div className="bg-[#00E1C5]/10 border border-[#00E1C5]/25 px-5 py-2.5 rounded-full text-[10px] font-black text-[#009B87] uppercase tracking-widest shadow-sm">
-                 PROJECT: {String(activeProject?.name || 'Workspace').toUpperCase()}
+                 PROJECT: <span className="normal-case">{String(activeProject?.name || 'Workspace')}</span>
                </div>
              )}
           </div>

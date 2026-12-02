@@ -194,6 +194,8 @@ export const buildInstructionDirectiveText = (analysis: InstructionAnalysis): st
   if (analysis.formatRules.length) lines.push(`FORMAT RULES: ${analysis.formatRules.join(' | ')}`);
   if (analysis.assumptions.length) lines.push(`INTERPRETATION NOTES: ${analysis.assumptions.join(' | ')}`);
   lines.push(
+    'CONTENT DISCIPLINE: put in each field only what that field means. No commentary, notes, assumptions, labels, prefixes or explanations inside values, and no test cases outside the requested scope.',
+    'Follow every part of the original instructions, including wording, ordering, language and any structure they describe; when the analysis and the original text differ, the original text wins.',
     'This specification overrides every generic default in this prompt (coverage categories, quantity, test data, field set, and formatting) wherever they differ.',
     '========================================'
   );

@@ -1,10 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight, X, Upload, Folder, FileCode, Loader2, CheckCircle2, AlertTriangle, ChevronDown, ChevronRight, Info
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { AutomationScript } from '../types';
-import { parseScriptIntoFiles } from '../services/codeGenerators/multiFrameworkScriptGenerator';
 import { runScriptMigration, MigrationResult, MigrationProgress } from '../services/scriptMigrationService';
 import {
   MigrationFile,
@@ -13,6 +12,7 @@ import {
   MIGRATION_TARGETS,
   isSameStack,
   languagesForTarget,
+  ResolvedScriptSource,
 } from '../utils/scriptMigration';
 
 interface ScriptMigrationModalProps {
@@ -20,6 +20,8 @@ interface ScriptMigrationModalProps {
   onClose: () => void;
   /** Repository scripts (saved and draft) that can be migrated. */
   scripts: AutomationScript[];
+  /** Reads a repository script's real source files from every store that may hold them. */
+  resolveSourceFiles: (script: AutomationScript) => Promise<ResolvedScriptSource>;
   /** Checks credits before any AI work. Returns false to abort. */
   onBeforeMigrate: () => Promise<boolean>;
   /** Charges credits once the migration succeeded. Returns false if the charge failed. */
@@ -48,25 +50,13 @@ const guessLanguage = (paths: string[]): string => {
   return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Java';
 };
 
-/** Files of a repository script, split into individual files when stored as one document. */
-const getScriptFiles = (script: AutomationScript): MigrationFile[] => {
-  if (Array.isArray(script.files) && script.files.length > 0) {
-    return script.files.map(file => ({ path: file.path, content: file.content }));
-  }
-  const parsed = parseScriptIntoFiles(script.content || '', script.tool, script.language);
-  if (parsed.length > 0) return parsed.map(file => ({ path: file.path, content: file.content }));
-  const ext = script.language === 'Python' ? 'py' : script.language === 'Java' ? 'java' : script.language === 'C#' ? 'cs' : script.language === 'JavaScript' ? 'js' : 'ts';
-  const safe = (script.title || 'script').replace(/[^a-zA-Z0-9_-]/g, '_');
-  return script.content?.trim() ? [{ path: `${safe}.${ext}`, content: script.content }] : [];
-};
-
 const normalizeSourceTool = (tool: string): string => {
   const match = MIGRATION_SOURCES.find(option => option.toLowerCase() === String(tool || '').toLowerCase());
   return match || (String(tool || '').toLowerCase().includes('bdd') ? `${String(tool).split(' ')[0]} (BDD/Cucumber)` : tool) || 'Selenium';
 };
 
 export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
-  isOpen, onClose, scripts, onBeforeMigrate, onChargeMigration, onMigrated, buildDraft
+  isOpen, onClose, scripts, resolveSourceFiles, onBeforeMigrate, onChargeMigration, onMigrated, buildDraft
 }) => {
   const [sourceMode, setSourceMode] = useState<'repository' | 'upload'>('repository');
   const [selectedScriptId, setSelectedScriptId] = useState('');
@@ -94,12 +84,34 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   ), [scripts]);
 
   const selectedScript = migratableScripts.find(script => script.id === selectedScriptId) || null;
-  const sourceFiles: MigrationFile[] = useMemo(() => (
-    sourceMode === 'repository' ? (selectedScript ? getScriptFiles(selectedScript) : []) : uploadedFiles
-  ), [sourceMode, selectedScript, uploadedFiles]);
+
+  // Repository scripts are resolved asynchronously: their code may live in the
+  // script record, a backup or the payload store rather than in `files`.
+  const [resolvedSource, setResolvedSource] = useState<ResolvedScriptSource | null>(null);
+  const [isResolving, setIsResolving] = useState(false);
+  const resolveTokenRef = useRef(0);
+  useEffect(() => {
+    if (sourceMode !== 'repository' || !selectedScript) {
+      setResolvedSource(null);
+      setIsResolving(false);
+      return;
+    }
+    const token = ++resolveTokenRef.current;
+    setIsResolving(true);
+    setResolvedSource(null);
+    resolveSourceFiles(selectedScript)
+      .then(source => { if (resolveTokenRef.current === token) setResolvedSource(source); })
+      .catch(() => { if (resolveTokenRef.current === token) setResolvedSource({ files: [], missingPaths: [] }); })
+      .finally(() => { if (resolveTokenRef.current === token) setIsResolving(false); });
+    // Re-resolve only when the selected script itself changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceMode, selectedScript?.id]);
+
+  const sourceFiles: MigrationFile[] = sourceMode === 'repository' ? (resolvedSource?.files || []) : uploadedFiles;
+  const missingSourcePaths = sourceMode === 'repository' ? (resolvedSource?.missingPaths || []) : [];
 
   const sameStack = isSameStack({ tool: sourceTool, language: sourceLanguage }, { tool: targetTool, language: targetLanguage });
-  const canMigrate = sourceFiles.length > 0 && !sameStack && !isMigrating;
+  const canMigrate = sourceFiles.length > 0 && !sameStack && !isMigrating && !isResolving;
 
   if (!isOpen) return null;
 
@@ -261,9 +273,26 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
               </div>
             )}
 
-            {sourceFiles.length > 0 && (
+            {isResolving && (
               <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                <FileCode size={12} /> {sourceFiles.length} source file(s): {sourceFiles.slice(0, 4).map(file => file.path).join(', ')}{sourceFiles.length > 4 ? ` +${sourceFiles.length - 4} more` : ''}
+                <Loader2 size={12} className="animate-spin" /> Reading the script's source files...
+              </p>
+            )}
+            {!isResolving && sourceFiles.length > 0 && (
+              <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                <FileCode size={12} /> {sourceFiles.length} readable source file(s): {sourceFiles.slice(0, 4).map(file => file.path).join(', ')}{sourceFiles.length > 4 ? ` +${sourceFiles.length - 4} more` : ''}
+              </p>
+            )}
+            {!isResolving && missingSourcePaths.length > 0 && sourceFiles.length > 0 && (
+              <p className="text-[11px] font-bold text-amber-700 flex items-start gap-1.5">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span>{missingSourcePaths.length} file(s) have no stored code and will be skipped: {missingSourcePaths.slice(0, 5).join(', ')}{missingSourcePaths.length > 5 ? ` +${missingSourcePaths.length - 5} more` : ''}. Use "Upload files" to include them.</span>
+              </p>
+            )}
+            {!isResolving && sourceMode === 'repository' && selectedScript && sourceFiles.length === 0 && (
+              <p className="text-[11px] font-bold text-rose-700 flex items-start gap-1.5">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span>The code for this script could not be found in any stored copy (it was saved by an older version that kept only file names). Regenerate the script, or migrate it with "Upload files".</span>
               </p>
             )}
 

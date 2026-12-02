@@ -24,6 +24,8 @@ import {
   normalizePath as normalizeMigrationPath
 } from "./utils/scriptMigration";
 import { SuiteFile, validateGeneratedSuite, formatSuiteIssues, isTestFile } from "./utils/scriptSuiteValidator";
+import { defaultThinkingConfigFor, markLegacyThinkingModel, isThinkingConfigRejection } from "./utils/geminiThinking";
+import { runWithModelFallback, FRIENDLY_TIMEOUT_MESSAGE, FRIENDLY_BUSY_MESSAGE } from "./utils/geminiResilience";
 
 // Server-side Gemini API client initialization
 const isBrowser = typeof window !== 'undefined';
@@ -66,15 +68,33 @@ export function setLastUsageMetadata(meta: GeminiUsageMeta | null) {
 if (!isBrowser && ai && ai.models && typeof ai.models.generateContent === 'function') {
   const originalGenerateContent = ai.models.generateContent.bind(ai.models);
   ai.models.generateContent = async (...args: any[]) => {
-    // Minimize thinking budget for near-instant latency across all generation calls
+    // Keep model "thinking" low for latency. Gemini 3-series models use
+    // thinkingLevel; the legacy thinkingBudget is not reliably honoured there
+    // and leaves them at their slow default (dynamic/high) thinking.
     const req = args[0];
+    let appliedDefaultThinking = false;
     if (req && typeof req === 'object') {
       if (!req.config) req.config = {};
       if (!req.config.thinkingConfig) {
-        req.config.thinkingConfig = { thinkingBudget: 0 };
+        req.config.thinkingConfig = defaultThinkingConfigFor(String(req.model || ''));
+        appliedDefaultThinking = true;
       }
     }
-    const response = await originalGenerateContent(...args);
+    let response: any;
+    try {
+      response = await originalGenerateContent(...args);
+    } catch (error: any) {
+      // Safety net: if a model rejects the thinking setting we chose, remember
+      // that and retry once with the legacy setting instead of failing.
+      if (appliedDefaultThinking && req?.config?.thinkingConfig?.thinkingLevel && isThinkingConfigRejection(error)) {
+        markLegacyThinkingModel(String(req.model || ''));
+        console.warn(`[Gemini API] Model '${req.model}' rejected thinkingLevel; retrying with thinkingBudget 0.`);
+        req.config.thinkingConfig = { thinkingBudget: 0 };
+        response = await originalGenerateContent(...args);
+      } else {
+        throw error;
+      }
+    }
     if (response && response.usageMetadata) {
       setLastUsageMetadata({
         promptTokenCount: response.usageMetadata.promptTokenCount || 0,
@@ -138,6 +158,11 @@ export function formatGeminiError(error: any): string {
 
   if (rawMsg.includes('<!doctype') || rawMsg.includes('<html')) {
     return "Server is temporarily unavailable. Please wait a moment and try again.";
+  }
+
+  // Never show raw model-timeout text to users.
+  if (/Gemini model request exceeded \d+ seconds|GEMINI_MODEL_TIMEOUT/i.test(rawMsg)) {
+    return FRIENDLY_TIMEOUT_MESSAGE;
   }
 
   let cleanMsg = rawMsg;
@@ -672,113 +697,23 @@ const MODEL_CALL_TIMEOUT_MS = Math.max(30000, Number(process.env.GEMINI_MODEL_CA
 // Complete automation suites (and their repairs) produce much longer outputs.
 const SCRIPT_MODEL_CALL_TIMEOUT_MS = Math.max(MODEL_CALL_TIMEOUT_MS, 240000);
 
-const withRetry = async (fn: (modelName: string) => Promise<any>, maxRetries = 2, timeoutMs: number = MODEL_CALL_TIMEOUT_MS): Promise<any> => {
-  let selectedModel = PRIMARY_MODEL;
-  let lastError: any = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          fn(selectedModel),
-          new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => {
-              const timeoutError: any = new Error(`Gemini model request exceeded ${Math.round(timeoutMs / 1000)} seconds`);
-              timeoutError.code = 'GEMINI_MODEL_TIMEOUT';
-              reject(timeoutError);
-            }, timeoutMs);
-          })
-        ]);
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-      }
-    } catch (error: any) {
-      lastError = error;
-      const rawMsg = typeof error === 'string' ? error : (error?.message || String(error));
-      const status = error?.status || error?.code;
-
-      // A second full-duration model attempt after a timeout doubles the user's
-      // wait without improving a request that has already stalled. Let the
-      // feature-level resilient fallback handle the timeout instead.
-      if (error?.code === 'GEMINI_MODEL_TIMEOUT') {
-        throw error;
-      }
-
-      const isAuthOrLeaked = 
-        rawMsg.includes('leaked') || 
-        rawMsg.includes('PERMISSION_DENIED') || 
-        rawMsg.includes('API_KEY_SERVICE_BLOCKED') ||
-        rawMsg.includes('API key not valid') ||
-        rawMsg.includes('API_KEY') ||
-        rawMsg.includes('blocked') ||
-        status === 403;
-
-      // 403 Forbidden / Configuration Error -> STOP IMMEDIATELY! NEVER RETRY 403!
-      if (isAuthOrLeaked) {
-        console.error(`[Gemini API] 403 Authentication/Configuration error: ${rawMsg}. Halting retries.`);
-        throw new Error("AI service authentication or project configuration error (403). Please verify API key permissions.");
-      }
-
-      const isQuotaOrRateLimit = 
-        rawMsg.includes('429') || 
-        status === 429 || 
-        rawMsg.includes('RESOURCE_EXHAUSTED') || 
-        rawMsg.includes('Quota exceeded') ||
-        rawMsg.includes('resource_exhausted') ||
-        rawMsg.includes('rate limit') ||
-        rawMsg.includes('quota');
-
-      if (isQuotaOrRateLimit) {
-        if (FALLBACK_MODEL && FALLBACK_MODEL !== selectedModel) {
-          console.warn(`[Gemini API] Quota/rate-limit hit for model '${selectedModel}'. Switching to fallback model '${FALLBACK_MODEL}'...`);
-          selectedModel = FALLBACK_MODEL;
-          continue;
-        }
-        if (attempt < maxRetries) {
-          // Exponential backoff with jitter: 2s, 4s
-          const backoff = (2000 * Math.pow(2, attempt)) + Math.floor(Math.random() * 400);
-          console.warn(`[Gemini API] 429 rate-limit detected for model '${selectedModel}'. Backing off for ${backoff}ms... (Attempt ${attempt + 1}/${maxRetries})`);
-          await new Promise(resolve => setTimeout(resolve, backoff));
-          continue;
-        }
-        throw new Error("Gemini API rate limit or quota reached. Your request was throttled to protect your quota. Please wait a moment and try again.");
-      }
-
-      const isUnavailableError = 
-        rawMsg.includes('503') || 
-        status === 503 || 
-        rawMsg.includes('UNAVAILABLE') || 
-        rawMsg.includes('high demand') ||
-        rawMsg.includes('temporary') ||
-        rawMsg.includes('overloaded') ||
-        rawMsg.includes('timeout') ||
-        rawMsg.includes('ETIMEDOUT') ||
-        rawMsg.includes('aborted') ||
-        rawMsg.includes('not available') ||
-        rawMsg.includes('NOT_FOUND') ||
-        status === 404;
-
-      if (attempt === 0 && FALLBACK_MODEL && FALLBACK_MODEL !== selectedModel) {
-        console.warn(`[Gemini API] Primary model '${selectedModel}' encountered error (${rawMsg.slice(0, 100)}). Switching to fallback model '${FALLBACK_MODEL}'...`);
-        selectedModel = FALLBACK_MODEL;
-        continue;
-      }
-
-      if (isUnavailableError && attempt < maxRetries) {
-        const backoff = 1500 + Math.floor(Math.random() * 300);
-        await new Promise(resolve => setTimeout(resolve, backoff));
-        continue;
-      }
-
-      if (attempt < maxRetries) {
-        const delay = 1000 * Math.pow(1.5, attempt) + Math.floor(Math.random() * 200);
-        await new Promise(resolve => setTimeout(resolve, delay));
-      }
+// `maxRetries` is kept for call-site compatibility; the attempt plan (primary,
+// fallback, extended fallback) comes from the shared resilience policy.
+const withRetry = async (fn: (modelName: string) => Promise<any>, _maxRetries = 2, timeoutMs: number = MODEL_CALL_TIMEOUT_MS): Promise<any> => {
+  try {
+    return await runWithModelFallback(fn, PRIMARY_MODEL, { fallbackModel: FALLBACK_MODEL, timeoutMs, label: 'service' });
+  } catch (error: any) {
+    const rawMsg = typeof error === 'string' ? error : (error?.message || String(error));
+    const status = error?.status || error?.code;
+    // Authentication / configuration problems are never retried and get a clear message.
+    if (status === 403 || /leaked|PERMISSION_DENIED|API_KEY_SERVICE_BLOCKED|API key not valid|API_KEY/.test(rawMsg)) {
+      console.error(`[Gemini API] Authentication/configuration error: ${rawMsg}. Halting retries.`);
+      throw new Error("AI service authentication or project configuration error (403). Please verify API key permissions.");
     }
+    // Exhausted transient retries already carry a friendly message (and code).
+    if (rawMsg === FRIENDLY_TIMEOUT_MESSAGE || rawMsg === FRIENDLY_BUSY_MESSAGE) throw error;
+    throw new Error(formatGeminiError(error));
   }
-
-  throw new Error(formatGeminiError(lastError));
 };
 
 export const analyzeTestIntent = async (cases: any[]): Promise<any[]> => {
@@ -3917,6 +3852,14 @@ Return data in the specified JSON schema.`;
         let added = 0;
         rawCases.forEach(raw => {
           const testCase = toCase(raw);
+          // An entry with no content in any requested field is not a test case;
+          // dropping it lets the count top-up replace it with a real one.
+          if (instructionAnalysis.fieldsSpecified) {
+            const values = Object.values(testCase.customFields || {}) as Array<string | string[]>;
+            if (!values.some(value => (Array.isArray(value) ? value.some(item => String(item).trim()) : String(value || '').trim()))) return;
+          } else if (!String(testCase?.title || '').trim()) {
+            return;
+          }
           const signature = signatureOf(testCase);
           if (!signature || signature === '{}' || seen.has(signature)) return;
           seen.add(signature);
@@ -8495,6 +8438,89 @@ export const generateFallbackUIComparisonCorrections = (comparisonReport: string
 `;
 };
 
+export const UI_INPUT_MISMATCH_CODE = 'UI_INPUT_MISMATCH';
+
+const toInlineImagePart = (image: string) => {
+  const value = String(image || '');
+  const mimeType = value.startsWith('data:image/jpeg') || value.startsWith('data:image/jpg') ? 'image/jpeg'
+    : value.startsWith('data:image/webp') ? 'image/webp' : 'image/png';
+  return { inlineData: { mimeType, data: value.includes(',') ? value.split(',')[1] : value } };
+};
+
+/**
+ * Input validation for Figma-vs-App comparison: confirms both inputs show the
+ * same product and the same screen/flow before any report is produced.
+ * Throws a user-facing validation error when they do not; returns normally
+ * when they match or when the check is inconclusive (never blocks a real
+ * comparison on a low-confidence judgement).
+ */
+const assertComparableUIInputs = async (appImages: string[], figmaImages: string[]): Promise<void> => {
+  const app = appImages.filter(Boolean).slice(0, 2);
+  const figma = figmaImages.filter(Boolean).slice(0, 2);
+  if (app.length === 0 || figma.length === 0) return;
+
+  const prompt = `You are validating inputs for a Figma-design-versus-application UI comparison.
+The first image group is the FIGMA DESIGN (expected); the second group is the APPLICATION UI (actual).
+Decide whether they can be meaningfully compared.
+
+- sameProduct: true only if both depict the same product/application (same brand, product name, logo, or clearly the same app identity). A design mockup may use placeholder text or an earlier visual style; that is still the same product if its identity, purpose, field set and structure align. Two different companies'/products' screens are NOT the same product, even when both are the same kind of screen (e.g. two different login pages).
+- sameScreen: true only if the application image shows the same screen or step of the flow that the design specifies (e.g. login vs login), not an unrelated page of the product.
+- appIdentity / figmaIdentity: one short phrase each naming the product and screen you see.
+- reason: one sentence explaining the decision.
+- confidence: "high", "medium" or "low".
+Return JSON only.`;
+
+  const parts: any[] = [];
+  figma.forEach((image, index) => parts.push({ text: `--- FIGMA DESIGN IMAGE ${index + 1} ---` }, toInlineImagePart(image)));
+  app.forEach((image, index) => parts.push({ text: `--- APPLICATION UI IMAGE ${index + 1} ---` }, toInlineImagePart(image)));
+  parts.push({ text: prompt });
+
+  let verdict: any = null;
+  try {
+    const result = await withRetry((model) => ai.models.generateContent({
+      model,
+      contents: parts,
+      config: {
+        temperature: 0,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            sameProduct: { type: Type.BOOLEAN },
+            sameScreen: { type: Type.BOOLEAN },
+            appIdentity: { type: Type.STRING },
+            figmaIdentity: { type: Type.STRING },
+            reason: { type: Type.STRING },
+            confidence: { type: Type.STRING, enum: ['high', 'medium', 'low'] }
+          },
+          required: ['sameProduct', 'sameScreen', 'appIdentity', 'figmaIdentity', 'reason', 'confidence']
+        }
+      }
+    }));
+    verdict = JSON.parse(String(result?.text || '{}').replace(/^```(?:json)?\s*|\s*```$/g, ''));
+  } catch (checkErr: any) {
+    // An unavailable check must not block the comparison itself.
+    console.warn('[UIComparison] Input relevance check unavailable; continuing:', checkErr?.message || checkErr);
+    return;
+  }
+
+  const confident = verdict?.confidence === 'high' || verdict?.confidence === 'medium';
+  if (!confident || (verdict?.sameProduct !== false && verdict?.sameScreen !== false)) return;
+
+  const what = verdict.sameProduct === false
+    ? 'they show different products'
+    : 'they show different screens of the product';
+  const error: any = new Error(
+    `Validation error: the Application UI and the Figma design cannot be compared because ${what}. ` +
+    `Application UI: ${String(verdict.appIdentity || 'unidentified').slice(0, 160)}. ` +
+    `Figma design: ${String(verdict.figmaIdentity || 'unidentified').slice(0, 160)}. ` +
+    `${String(verdict.reason || '').slice(0, 300)} Please upload the Figma design and the application screen for the same product and page.`
+  );
+  error.code = UI_INPUT_MISMATCH_CODE;
+  error.userFacing = true;
+  throw error;
+};
+
 export const compareAppAndFigmaUI = async (
   appScreenshots: string[],
   appUrl?: string,
@@ -8520,23 +8546,21 @@ export const compareAppAndFigmaUI = async (
       }
       throw new Error('Invalid comparison response from service');
     } catch (err: any) {
-      // Never generate a synthetic report after the server rejects credits.
-      if (isCreditLimitError(err)) throw err;
-      console.warn('[geminiService] compareAppAndFigmaUI clientProxy failed, switching to resilient fallback UI comparison:', err?.message || err);
-      return generateFallbackUIComparisonReport({
-        appScreenshots,
-        appUrl,
-        figmaImages,
-        figmaUrl,
-        videoFrames,
-        documents,
-        options,
-        reqInfo: resolveStandardRequirement(options?.standardRequirement, options?.companyStandards)
-      });
+      // Never show a synthetic report: a validation error (unrelated inputs),
+      // a credit error or a service failure is reported to the user as is.
+      console.warn('[geminiService] compareAppAndFigmaUI failed:', err?.message || err);
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
   const reqInfo = resolveStandardRequirement(options?.standardRequirement, options?.companyStandards);
+
+  // Validate that the inputs show the same product and screen before
+  // producing any report (unrelated inputs get a validation error).
+  await assertComparableUIInputs(
+    [...(appScreenshots || []), ...((videoFrames || []).map(frame => frame?.image).filter(Boolean) as string[])],
+    figmaImages || []
+  );
 
   let docText = "";
   if (documents && documents.length > 0) {
@@ -8584,7 +8608,7 @@ CRITICAL FIGMA VS MULTI-PAGE VIDEO / PARTIAL SCREENSHOT COMPARISON RULES:
    - Only mark a page as **MISMATCHED** when a corresponding Figma page is provided and the Application UI page actually differs from it.
 
 2. **STRICT FAILURE CRITERIA FOR "FAILED (INPUTS DO NOT MATCH)"**:
-   - ONLY output the failure block below if the Figma design and the Application UI (specifically the matching first page/frame) represent COMPLETELY UNRELATED applications, entirely different software products, or unrelated domains (e.g. comparing a weather widget Figma against an enterprise HR video, or an e-commerce checkout against a banking portal).
+   - ONLY output the failure block below if the Figma design and the Application UI (specifically the matching first page/frame) represent different software products (different brand, product name, logo or app identity — even when both are the same kind of screen, e.g. two different companies' login pages), unrelated domains (e.g. a weather widget Figma against an enterprise HR video), or unrelated screens of the product.
    - If both represent the same application/workflow (even if Figma has 1 screen and the video has 16 walkthrough pages), you MUST proceed with Step 2 and generate the full UI Validation Report.
 
 IF AND ONLY IF BOTH INPUTS ARE COMPLETELY DIFFERENT/UNRELATED PRODUCTS:
@@ -8761,23 +8785,25 @@ ${reqInfo.hasRequirement ? '- **Standard Requirements Match**: [MATCHED / UNMATC
       contents: parts,
     }));
 
-    if (response?.text && response.text.trim()) {
-      return response.text.trim();
+    const reportText = String(response?.text || '').trim();
+    if (reportText) {
+      // The model itself concluded the inputs are unrelated: report it as a
+      // validation error, never as a comparison report.
+      if (/COMPARISON STATUS:\s*FAILED \(INPUTS DO NOT MATCH\)|TOTAL_SCREEN_MISMATCH/i.test(reportText)) {
+        const reason = reportText.match(/\*\*Reason\*\*:\s*([^\n]+)/i)?.[1]?.trim();
+        const mismatch: any = new Error(`Validation error: the Application UI and the Figma design cannot be compared because they do not show the same product and screen. ${reason ? `${reason} ` : ''}Please upload the Figma design and the application screen for the same product and page.`);
+        mismatch.code = UI_INPUT_MISMATCH_CODE;
+        mismatch.userFacing = true;
+        throw mismatch;
+      }
+      return reportText;
     }
+    throw new Error('The AI service returned an empty comparison report. Please retry.');
   } catch (apiErr: any) {
-    console.warn("[geminiService] compareAppAndFigmaUI Gemini API call failed or rate-limited. Generating comprehensive resilient UI comparison report:", apiErr?.message || apiErr);
+    // A synthetic report would present invented discrepancies as findings.
+    console.warn("[geminiService] compareAppAndFigmaUI Gemini API call failed:", apiErr?.message || apiErr);
+    throw apiErr instanceof Error ? apiErr : new Error(String(apiErr));
   }
-
-  return generateFallbackUIComparisonReport({
-    appScreenshots,
-    appUrl,
-    figmaImages,
-    figmaUrl,
-    videoFrames,
-    documents,
-    options,
-    reqInfo
-  });
 };
 
 export const correctUIComparisonDiscrepancies = async (

@@ -2800,6 +2800,28 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       const allFormattedCases: TestCase[] = [];
       const successfulScenarioIds: string[] = [];
 
+      // The same binding instruction analysis as the main Generate button:
+      // requested fields, structure and count are applied to every scenario.
+      const modalInstructions = String(generateDirectives || focusDirectives || '').trim();
+      let modalAnalysis: InstructionAnalysis | null = null;
+      if (analyzeInstructionsFirst && modalInstructions) {
+        if (isAnalysisCurrent(instructionAnalysis, modalInstructions)) {
+          modalAnalysis = instructionAnalysis;
+        } else {
+          toast.info('Analyzing your instructions...');
+          modalAnalysis = await analyzeTestCaseInstructions(modalInstructions, {
+            scenarioTitle: targetScenarios.length === 1 ? targetScenarios[0].title : `${targetScenarios.length} selected scenarios`,
+            documentName: reqDocFile?.name,
+            screenshotCount: screenshots.length,
+            hasVideo: Boolean(videoData?.frames?.length),
+            projectId: project.id,
+            projectName: project.name
+          });
+        }
+        if (modalAnalysis?.understanding) toast.info(`AI understood: ${modalAnalysis.understanding}`);
+      }
+      const modalStrictFields = Boolean(modalAnalysis?.fieldsSpecified);
+
       for (let i = 0; i < targetScenarios.length; i++) {
         const scen = targetScenarios[i];
         setGeneratingCurrentIndex(i);
@@ -2814,6 +2836,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           username: scen.username || defaultUsername,
           password: scen.password || defaultPassword,
           refineInstructions: generateDirectives || focusDirectives,
+          ...(modalAnalysis ? { instructionAnalysis: modalAnalysis } : {}),
           docContent: reqDocFile?.content || scen.docContent,
           docFileName: reqDocFile?.name || scen.docFileName,
           // First scenario deducts 20 credits; subsequent scenarios in this click reuse the session quota (strictly 20 credits total)
@@ -2864,8 +2887,14 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
               userStoryNumber: scen.userStoryNumber,
               userStorySummary: scen.userStorySummary,
               title: tc.title || `Test Case ${idx + 1}`,
-              steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : ['Execute scenario steps'],
-              expectedResult: tc.expectedResult || scen.expectedResults || 'Execution succeeds.',
+              ...(modalStrictFields ? {
+                // Only the requested fields; no placeholder content is injected.
+                outputFields: tc.outputFields || modalAnalysis!.fields,
+                customFields: tc.customFields || {},
+                description: tc.description
+              } : {}),
+              steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : (modalStrictFields ? [] : ['Execute scenario steps']),
+              expectedResult: tc.expectedResult || (modalStrictFields ? '' : scen.expectedResults || 'Execution succeeds.'),
               status: TestStatus.NOT_EXECUTED,
               isApproved: false,
               testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
