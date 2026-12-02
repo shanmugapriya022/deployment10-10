@@ -50,7 +50,7 @@ import {
   Workflow
 } from 'lucide-react';
 import MobileTesting from './components/MobileTesting';
-import { onSnapshot, query, collection, where, doc, orderBy, limit, serverTimestamp, getDoc, getDocFromServer, or } from "firebase/firestore";
+import { onSnapshot, query, collection, where, doc, documentId, orderBy, limit, serverTimestamp, getDoc, getDocFromServer, or } from "firebase/firestore";
 import { signOut, onIdTokenChanged } from "firebase/auth";
 import { db, auth, handleFirestoreError, OperationType } from "./firebase";
 import { syncUpdateDoc, syncSetDoc } from "./services/firestoreSync";
@@ -98,6 +98,7 @@ import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, Api
 import { logActivity } from './services/activityService';
 import { markAsRead } from './services/notificationService';
 import { cleanFirestoreData, updateProjectFirestore, getDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore } from './services/projectService';
+import { loadAutomationScriptPayloads, restoreScriptPayloads } from './services/scriptPayloadStore';
 import { getSubscriptionRequests, subscribeToSubscriptionRequests } from './services/subscriptionService';
 import { getProjectPlans, subscribeToProjectPlans, getFirestoreTokenLogs, subscribeToFirestoreTokenLogs } from './services/tokenConsumptionService';
 import { saveProjectBackup, mergeAutomationScriptsWithBackup, mergeUploadVideoFlowsWithBackup, mergeRecordedFlowsWithBackup, mergeFoldersWithBackup, mergeProjectWithBackupData, filterDeletedScriptFiles, mergePerformanceScriptsWithBackup, mergeUserStoriesWithBackup, mergeScenariosWithBackup, syncFolderReferences, mergeUITestingFoldersWithBackup, mergeUITestingReportsWithBackup, mergeFigmaDesignReviewsWithBackup, mergeUIComparisonReportsWithBackup, mergeUITestingInputsWithBackup, getProjectBackupSync } from './services/storageBackupService';
@@ -875,21 +876,45 @@ const App: React.FC = () => {
     // Fetch only documents this user can access. Downloading the entire projects
     // collection delayed the first result and made every login process unrelated
     // projects before the assigned-project list could be shown.
+    const assignedProjectIds = Array.isArray(user.assignedProjectIds)
+      ? user.assignedProjectIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+      : user.assignedProjectIds && typeof user.assignedProjectIds === 'object'
+        ? Object.keys(user.assignedProjectIds).filter(Boolean)
+        : [];
+    const projectFilters = [
+      where('ownerEmail', '==', email),
+      where('allocatedUserEmails', 'array-contains', email)
+    ];
     const projectsQuery = isSuperAdminUser
       ? query(collection(db, path))
-      : query(collection(db, path), or(
-          where('ownerEmail', '==', email),
-          where('allocatedUserEmails', 'array-contains', email)
-        ));
+      : query(collection(db, path), or(...projectFilters));
     if (projectsRef.current.length === 0) setIsProjectsLoading(true);
 
-    const unsub = onSnapshot(projectsQuery, (snap) => {
-      const rawProjectsData = snap.docs.map(d => {
+    // Keep all three assignment sources live. In particular, a project listed
+    // in users/{email}.assignedProjectIds must remain available even if the
+    // project's allocatedUserEmails array is stale or missing.
+    const projectSnapshotSources = new Map<string, any[]>();
+    const refreshProjectsFromSnapshots = () => {
+      const mergedSnapshotDocs = new Map<string, any>();
+      projectSnapshotSources.forEach(sourceDocs => sourceDocs.forEach(projectDoc => mergedSnapshotDocs.set(projectDoc.id, projectDoc)));
+      const rawProjectsData = Array.from(mergedSnapshotDocs.values()).map(d => {
         const data = d.data() as any;
-        if (data && data.data && typeof data.data === 'object' && data.name === undefined) {
-          return { id: d.id, ...data.data } as Project;
+        const cachedProject = projectsRef.current.find(project => project.id === d.id);
+        const backupProject = getProjectBackupSync(d.id) as Partial<Project> | null;
+        const resolvedName = (typeof data?.name === 'string' && data.name.trim())
+          ? data.name
+          : (typeof data?.data?.name === 'string' && data.data.name.trim())
+            ? data.data.name
+            : cachedProject?.name || backupProject?.name || d.id;
+        if (data && data.data && typeof data.data === 'object') {
+          return {
+            id: d.id,
+            ...data.data,
+            ...data,
+            name: resolvedName
+          } as Project;
         }
-        return { id: d.id, ...data } as Project;
+        return { id: d.id, ...data, name: resolvedName } as Project;
       });
       const projectsData = rawProjectsData.map(p => {
         const persistedDeletedIds = p.deletedItemIdsVersion === 2 && Array.isArray(p.deletedItemIds) ? p.deletedItemIds : [];
@@ -1531,12 +1556,35 @@ const App: React.FC = () => {
         localStorage.setItem(`automatiqa_projects_cache_${email}`, JSON.stringify(filtered));
         localStorage.removeItem('automatiqa_projects_cache');
       } catch (e) {}
+    };
+
+    const unsub = onSnapshot(projectsQuery, (snap) => {
+      projectSnapshotSources.set('owned-or-allocated', snap.docs);
+      refreshProjectsFromSnapshots();
     }, (error) => {
       setIsProjectsLoading(false);
       handleFirestoreError(error, OperationType.LIST, path);
     });
 
-    return () => unsub();
+    const assignedProjectUnsubs: Array<() => void> = [];
+    if (!isSuperAdminUser) {
+      for (let offset = 0; offset < assignedProjectIds.length; offset += 30) {
+        const ids = assignedProjectIds.slice(offset, offset + 30);
+        const sourceKey = `assigned-${offset}`;
+        const assignedQuery = query(collection(db, path), where(documentId(), 'in', ids));
+        assignedProjectUnsubs.push(onSnapshot(assignedQuery, (snap) => {
+          projectSnapshotSources.set(sourceKey, snap.docs);
+          refreshProjectsFromSnapshots();
+        }, (error) => {
+          console.warn('[Projects] Could not load profile-assigned projects:', error?.message || error);
+        }));
+      }
+    }
+
+    return () => {
+      unsub();
+      assignedProjectUnsubs.forEach(unsubscribe => unsubscribe());
+    };
   }, [user?.email, user?.role, JSON.stringify(user?.assignedProjectIds), isAuthReady, fallbackTrigger]);
 
   // Sync activeTab to localStorage and window hash for seamless page refreshes
@@ -1621,6 +1669,18 @@ const App: React.FC = () => {
         };
       }));
     }).catch(err => console.warn('[App] Error loading normalized scenarios for project:', err));
+
+    // Restore full automation script code over trimmed project-document copies
+    // (needed on devices without a local backup). Legacy scripts that cannot be
+    // recovered are flagged and never display the old storage marker.
+    loadAutomationScriptPayloads(selectedProjectId).then(payloads => {
+      setProjects(prev => prev.map(project => {
+        if (project.id !== selectedProjectId || !Array.isArray(project.automationScripts)) return project;
+        const restored = restoreScriptPayloads(project.automationScripts, payloads);
+        const changed = restored.some((script, index) => script !== project.automationScripts![index]);
+        return changed ? { ...project, automationScripts: restored } : project;
+      }));
+    }).catch(err => console.warn('[App] Error loading automation script payloads:', err));
   }, [selectedProjectId]);
 
   useEffect(() => {
@@ -1831,9 +1891,35 @@ const App: React.FC = () => {
       previousBackup,
       getDeletedIds(updatedProject.id)
     );
+
+    // Feature pages update project content, not assignment metadata. Preserve
+    // known project identity and membership if a stale feature snapshot omitted
+    // or blanked those fields before the project refreshes.
+    const nonEmptyName = [withDurableData.name, currentProject?.name, previousBackup?.name]
+      .find(name => typeof name === 'string' && name.trim());
+    const mergeUniqueEmails = (...sources: unknown[]) => Array.from(new Set(
+      sources.flatMap(source => Array.isArray(source) ? source : [])
+        .filter((email): email is string => typeof email === 'string' && Boolean(email.trim()))
+        .map(email => email.trim())
+    ));
+    const withStableProjectIdentity = {
+      ...withDurableData,
+      name: nonEmptyName || updatedProject.id,
+      ownerEmail: withDurableData.ownerEmail || currentProject?.ownerEmail || previousBackup?.ownerEmail || '',
+      allocatedUserEmails: mergeUniqueEmails(
+        previousBackup?.allocatedUserEmails,
+        currentProject?.allocatedUserEmails,
+        withDurableData.allocatedUserEmails
+      ),
+      projectRoles: {
+        ...(previousBackup?.projectRoles || {}),
+        ...(currentProject?.projectRoles || {}),
+        ...(withDurableData.projectRoles || {})
+      }
+    } as Project;
     
     // Ensure all permanently deleted items are stripped
-    const cleanUpdatedProject = cleanProjectDeletedItems(withDurableData);
+    const cleanUpdatedProject = cleanProjectDeletedItems(withStableProjectIdentity);
 
     // Keep the synchronous project reference ahead of React's next render. A
     // second page save in the same tick must merge with this just-saved state,

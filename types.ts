@@ -120,7 +120,9 @@ export interface TestCase {
   isApproved?: boolean;
   evidence?: string;
   videoEvidence?: string;
-  testType?: TestType;
+  // Imports may contain domain-specific categories (for example Accessibility
+  // or Regression) beyond the built-in Functional / Non-Functional / UI values.
+  testType?: TestType | string;
   testIntent?: TestIntent;
   priority?: TestPriority;
   testData?: string;
@@ -137,6 +139,10 @@ export interface TestCase {
   saved?: boolean;
   scriptGeneratorFolderId?: string;
   scriptGeneratorFolderName?: string;
+  // User-requested field layout from analyzed Refine Instructions. When set,
+  // the preview, saved view and exports show only these fields, in order.
+  outputFields?: Array<{ key: string; label: string; valueType: 'text' | 'list'; meaning?: string }>;
+  customFields?: Record<string, string | string[]>;
 }
 
 export interface TestScenario {
@@ -236,6 +242,20 @@ export interface AutomationScript {
   dataDrivenFileName?: string;
   dataDrivenRowsCount?: number;
   dataDrivenHeaders?: string[];
+  // Set when stored code was shortened by older storage logic and the full
+  // version could not be recovered; the script should be regenerated.
+  contentIncomplete?: boolean;
+  // Script Migration: the suite this script was converted from, and the
+  // verification report produced during conversion.
+  migratedFrom?: { scriptId?: string; title?: string; tool: string; language: string };
+  migrationReport?: {
+    summary: string;
+    sourceTestCount: number;
+    preservedTestCount: number;
+    missingTests: string[];
+    unsupported: string[];
+    migratedAt: string;
+  };
 }
 
 export interface DataDrivenTestData {

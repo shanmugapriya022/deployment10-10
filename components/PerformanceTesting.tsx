@@ -297,6 +297,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     if (!content) return [];
     const trimmed = content.trim();
     const rawData: {t: number, ts: number, s: boolean, v: number, l?: string, rc?: string}[] = [];
+    const maxGraphSamples = 50_000;
 
     if (trimmed.toLowerCase().includes('<jmetertestplan')) {
         setIsDesignFile(true);
@@ -347,6 +348,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       const tagRegex = /<(?:sample|httpSample|sampleResult)\s+([^+]+)>/gi;
       let tagMatch;
       while ((tagMatch = tagRegex.exec(trimmed)) !== null) {
+        if (rawData.length >= maxGraphSamples) break;
         const attrStr = tagMatch[1];
         const getAttr = (name: string) => {
             const match = attrStr.match(new RegExp(`${name}=["']([^"']*)["']`, 'i'));
@@ -378,7 +380,9 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       const rcIdx = headers.findIndex(h => h === 'responsecode' || h === 'rc');
 
       if (tsIdx !== -1) {
-        lines.slice(1).forEach(line => {
+        const sampleStride = Math.max(1, Math.ceil((lines.length - 1) / maxGraphSamples));
+        for (let lineIndex = 1; lineIndex < lines.length; lineIndex += sampleStride) {
+          const line = lines[lineIndex];
           const parts = line.split(',');
           let ts = Number(parts[tsIdx]);
           if (ts > 0 && ts < 10000000000) ts = ts * 1000;
@@ -388,7 +392,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
           const l = lbIdx !== -1 ? parts[lbIdx] : "";
           const rc = rcIdx !== -1 ? parts[rcIdx] : "";
           if (!isNaN(ts) && ts > 0) rawData.push({ ts, t, s, v, l, rc });
-        });
+        }
       }
     }
 
@@ -628,6 +632,13 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
   const handleImportGraphFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const maxFileBytes = 15 * 1024 * 1024;
+    const combinedBytes = file.size + (stagedCsvContent?.length || 0) * 2;
+    if (file.size > maxFileBytes || combinedBytes > 25 * 1024 * 1024) {
+      toast.error('Performance input is too large to process safely in the browser. Limit each file to 15 MB and both files together to 25 MB.');
+      e.target.value = '';
+      return;
+    }
     const normalizedFileName = file.name.trim().toLowerCase();
     const isSupportedGraphFile = /\.(jtl|hps)$/.test(normalizedFileName) ||
       file.type.trim().toLowerCase() === 'application/vnd.hp-hps';
@@ -639,12 +650,23 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     setStagedGraphName(file.name.trim());
     const reader = new FileReader();
     reader.onload = (event) => setStagedGraphContent(event.target?.result as string);
+    reader.onerror = () => {
+      toast.error(`Could not read ${file.name}. Please try another file.`);
+      e.target.value = '';
+    };
     reader.readAsText(file);
   };
 
   const handleImportCsvFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const maxFileBytes = 15 * 1024 * 1024;
+    const combinedBytes = file.size + (stagedGraphContent?.length || 0) * 2;
+    if (file.size > maxFileBytes || combinedBytes > 25 * 1024 * 1024) {
+      toast.error('Performance input is too large to process safely in the browser. Limit each file to 15 MB and both files together to 25 MB.');
+      e.target.value = '';
+      return;
+    }
     if (!file.name.toLowerCase().endsWith('.csv')) {
       toast.error("Unsupported file type. Please select a valid .csv file for CSV Reports.");
       e.target.value = '';
@@ -653,6 +675,10 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     setStagedCsvName(file.name);
     const reader = new FileReader();
     reader.onload = (event) => setStagedCsvContent(event.target?.result as string);
+    reader.onerror = () => {
+      toast.error(`Could not read ${file.name}. Please try another file.`);
+      e.target.value = '';
+    };
     reader.readAsText(file);
   };
 

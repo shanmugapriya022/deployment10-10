@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { setupPlaywrightBrowsersPath, findChromiumExecutable, ensurePlaywrightReady, launchPlaywrightBrowser } from "./services/playwrightEnv";
 import express from "express";
 import cors from "cors";
@@ -37,7 +38,9 @@ import multer from "multer";
 import { OAuth2Client } from "google-auth-library";
 import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./services/backupReplicationService";
 import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
-import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS } from "./utils/userApprovalConfig";
+import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
+import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
+import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import {
   LARGE_FILE_CONFIG,
   validateUploadedFile,
@@ -5166,6 +5169,99 @@ async function startServer() {
   }
 
   // UI Testing: Capture Live Application URL Screenshot & Real Elements
+  // Locator inventory for Script Generator: real interactive elements (role,
+  // accessible name, label, test id, id, name, placeholder) from the target
+  // page, so generated locators are built from the actual DOM.
+  app.post("/api/automation/locator-inventory", async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl) return res.status(400).json({ success: false, error: "URL is required" });
+    let targetUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    try {
+      const parsed = new URL(targetUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('unsupported protocol');
+      targetUrl = parsed.toString();
+    } catch {
+      return res.status(400).json({ success: false, error: "Invalid URL" });
+    }
+
+    let browser: Browser | null = null;
+    try {
+      browser = await launchPlaywrightBrowser({ headless: true });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true, locale: 'en-US' });
+      const page = await context.newPage();
+      page.setDefaultTimeout(15000);
+      try {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+        await Promise.race([page.waitForLoadState('networkidle', { timeout: 4000 }), new Promise(r => setTimeout(r, 2500))]);
+      } catch (navErr: any) {
+        console.warn('[LocatorInventory] Navigation notice:', navErr?.message);
+      }
+
+      const elements = await page.evaluate(`(() => {
+        var text = function (el) { return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80); };
+        var implicitRole = function (el) {
+          var tag = el.tagName.toLowerCase();
+          var type = (el.getAttribute('type') || '').toLowerCase();
+          if (tag === 'button' || (tag === 'input' && ['submit', 'button', 'reset'].indexOf(type) >= 0)) return 'button';
+          if (tag === 'a' && el.hasAttribute('href')) return 'link';
+          if (tag === 'select') return 'combobox';
+          if (tag === 'textarea') return 'textbox';
+          if (tag === 'input') {
+            if (type === 'checkbox') return 'checkbox';
+            if (type === 'radio') return 'radio';
+            if (['email', 'text', 'search', 'tel', 'url', 'password', 'number', ''].indexOf(type) >= 0) return type === 'search' ? 'searchbox' : 'textbox';
+          }
+          if (/^h[1-6]$/.test(tag)) return 'heading';
+          return '';
+        };
+        var labelFor = function (el) {
+          if (el.labels && el.labels[0]) return text(el.labels[0]);
+          var by = el.getAttribute('aria-labelledby');
+          if (by) { var ref = document.getElementById(by.split(' ')[0]); if (ref) return text(ref); }
+          return '';
+        };
+        var visible = function (el) {
+          var r = el.getBoundingClientRect();
+          var s = window.getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+        };
+        var nodes = Array.from(document.querySelectorAll('a[href], button, input:not([type=hidden]), select, textarea, [role], [data-testid], [data-test], [data-qa], h1, h2, h3, label'));
+        var out = [];
+        var seen = new Set();
+        for (var i = 0; i < nodes.length && out.length < 150; i++) {
+          var el = nodes[i];
+          if (!visible(el)) continue;
+          var role = el.getAttribute('role') || implicitRole(el);
+          var name = el.getAttribute('aria-label') || labelFor(el) || (el.tagName === 'INPUT' ? (el.getAttribute('value') || '') : text(el));
+          var item = {
+            tag: el.tagName.toLowerCase(),
+            role: role || undefined,
+            name: name || undefined,
+            label: labelFor(el) || undefined,
+            testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-qa') || undefined,
+            id: el.id && !/^\\d|[0-9a-f]{8,}|:r\\d/.test(el.id) ? el.id : undefined,
+            nameAttr: el.getAttribute('name') || undefined,
+            placeholder: el.getAttribute('placeholder') || undefined,
+            type: el.getAttribute('type') || undefined,
+            href: el.tagName === 'A' ? (el.getAttribute('href') || undefined) : undefined
+          };
+          var key = JSON.stringify(item);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(item);
+        }
+        return { title: document.title, url: location.href, elements: out };
+      })()`) as any;
+
+      res.json({ success: true, pageTitle: elements?.title || '', finalUrl: elements?.url || targetUrl, elements: Array.isArray(elements?.elements) ? elements.elements : [] });
+    } catch (error: any) {
+      console.warn('[LocatorInventory] Capture failed:', error?.message || error);
+      res.status(200).json({ success: false, error: error?.message || 'Could not capture page elements', elements: [] });
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+    }
+  });
+
   app.post("/api/capture-url-ui", async (req, res) => {
     const { url: rawUrl, viewport } = req.body || {};
     if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
@@ -11174,54 +11270,35 @@ async function startServer() {
     }
   });
 
-  const approvalAdminEmails = (process.env.USER_APPROVAL_ADMIN_EMAILS || DEFAULT_USER_APPROVAL_ADMINS.join(','))
-    .split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
+  const approvalAdminEmails = [...new Set([
+    ...DEFAULT_USER_APPROVAL_ADMINS,
+    ...(process.env.USER_APPROVAL_ADMIN_EMAILS || '').split(','),
+    process.env.AUTOMATIQ_A_ADMIN_EMAIL || ''
+  ].map(value => value.trim().toLowerCase()).filter(Boolean))];
   const companyEmailDomains = (process.env.APPROVED_COMPANY_EMAIL_DOMAINS || DEFAULT_COMPANY_EMAIL_DOMAINS.join(','))
     .split(',').map(value => value.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
-  const publicAppUrl = String(process.env.AUTOMATIQ_PUBLIC_URL || process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
+  const publicAppUrl = String(process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
   const signupRateLimit = new Map<string, { count: number; resetAt: number }>();
   const registrationStatusRateLimit = new Map<string, { count: number; resetAt: number }>();
   const loginNoticeLastSentAt = new Map<string, number>();
   const registrationRequestIdFor = (email: string) => crypto.createHash('sha256').update(email).digest('hex');
   const isCompanyEmail = (email: string) => {
-    const domain = email.split('@')[1]?.toLowerCase() || '';
-    const validDomain = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain);
-    const matchesConfiguredAllowlist = companyEmailDomains.length === 0 || companyEmailDomains.includes(domain);
-    return Boolean(validDomain && !PERSONAL_EMAIL_DOMAINS.has(domain) && matchesConfiguredAllowlist);
+    return isCorporateEmailAddress(email, companyEmailDomains);
   };
-  const escapeEmailHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] || char));
   const sendApprovalRequestEmail = async (requestId: string, email: string, name: string, companyName: string, requestedAt: string) => {
-    const safeName = escapeEmailHtml(name);
-    const safeEmail = escapeEmailHtml(email);
-    const safeCompany = escapeEmailHtml(companyName || 'Not provided');
-    const safeRequestedAt = escapeEmailHtml(requestedAt);
     const approveUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=approve#user_approvals`;
     const rejectUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=reject#user_approvals`;
-    await sendAutomatiqaEmail({
-      to: approvalAdminEmails,
-      subject: `AutomatiQA account approval requested: ${name}`,
-      text: `${name} (${email}) requested an AutomatiQA account. Company: ${companyName || 'Not provided'}. Requested: ${requestedAt}. Sign in to review: ${publicAppUrl}/#user_approvals`,
-      html: `<h2>AutomatiQA registration request</h2><p><strong>Name:</strong> ${safeName}<br/><strong>Company email:</strong> ${safeEmail}<br/><strong>Company:</strong> ${safeCompany}<br/><strong>Registration date:</strong> ${safeRequestedAt}</p><p>Sign in with an authorized admin account before approving or rejecting.</p><p><a href="${escapeEmailHtml(approveUrl)}" style="display:inline-block;padding:12px 18px;background:#009b78;color:#fff;text-decoration:none;border-radius:8px">Approve Account</a> &nbsp; <a href="${escapeEmailHtml(rejectUrl)}" style="display:inline-block;padding:12px 18px;background:#b42318;color:#fff;text-decoration:none;border-radius:8px">Reject Account</a></p>`
-    });
+    const template = registrationApprovalRequestEmail({ name, email, companyName, requestedAt }, approveUrl, rejectUrl);
+    await sendAutomatiqaEmail({ to: approvalAdminEmails, ...template });
   };
   const sendApprovalConfirmationEmail = async (email: string, name: string) => {
-    const safeName = escapeEmailHtml(name);
-    await sendAutomatiqaEmail({
-      to: email,
-      subject: 'Your AutomatiQA Account Has Been Approved!',
-      text: `Hello ${name},\nYour AutomatiQA account registration has been successfully approved by the administrator.\nYou can now sign in to AutomatiQA using your registered company email address.\nSign in: ${publicAppUrl}/\nWelcome to AutomatiQA!`,
-      html: `<p>Hello ${safeName},</p><p>Your AutomatiQA account registration has been successfully approved by the administrator.</p><p>You can now sign in to AutomatiQA using your registered company email address.</p><p><a href="${escapeEmailHtml(publicAppUrl)}/" style="display:inline-block;padding:12px 18px;background:#00bfae;color:#07111d;text-decoration:none;border-radius:8px;font-weight:bold">Sign In to AutomatiQA</a></p><p>Welcome to AutomatiQA!</p>`
-    });
+    const activationLink = await adminAuth.generatePasswordResetLink(email, { url: `${publicAppUrl}/`, handleCodeInApp: false });
+    const template = accountActivationEmail(name, activationLink);
+    await sendAutomatiqaEmail({ to: email, ...template });
   };
   const sendApprovalRejectionEmail = async (email: string, name: string, reason: string) => {
-    const safeName = escapeEmailHtml(name);
-    const safeReason = escapeEmailHtml(reason);
-    await sendAutomatiqaEmail({
-      to: email,
-      subject: 'Update on your AutomatiQA account registration',
-      text: `Hello ${name}, your AutomatiQA account registration was not approved. Please contact the AutomatiQA administrator if you need more information.${reason ? ` Reason: ${reason}` : ''}`,
-      html: `<p>Hello ${safeName},</p><p>Your AutomatiQA account registration was not approved. Please contact the AutomatiQA administrator if you need more information.</p>${reason ? `<p><strong>Reason:</strong> ${safeReason}</p>` : ''}`
-    });
+    const template = accountRejectionEmail(name, reason);
+    await sendAutomatiqaEmail({ to: email, ...template });
   };
   const recordApprovalAudit = async (event: Record<string, any>) => {
     if (!adminDb) throw new Error('Registration audit storage is unavailable.');
@@ -11246,7 +11323,6 @@ async function startServer() {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const name = String(req.body?.name || '').trim().slice(0, 100);
     const companyName = String(req.body?.companyName || '').trim().slice(0, 120);
-    const password = String(req.body?.password || '');
     const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
     const now = Date.now();
     const attempts = signupRateLimit.get(ip);
@@ -11266,14 +11342,14 @@ async function startServer() {
           ? `Use your organization's email domain (${companyEmailDomains.map(domain => `@${domain}`).join(', ')}).`
           : 'Enter a valid company email address.' });
     }
-    if (name.length < 2 || password.length < 6 || password.length > 128) {
-      return res.status(400).json({ success: false, error: 'Enter your name and a password between 6 and 128 characters.' });
+    if (name.length < 2) {
+      return res.status(400).json({ success: false, error: 'Enter your full name.' });
     }
     if (!adminDb || !adminAuth) {
       return res.status(503).json({ success: false, error: 'Registration is temporarily unavailable.' });
     }
     if (!isAutomatiqaEmailDeliveryConfigured()) {
-      return res.status(503).json({ success: false, error: 'Registration email delivery is not configured. Please configure the approved email provider before accepting registrations.' });
+      return res.status(503).json({ success: false, error: 'Registration email delivery is not configured. Please configure Gmail SMTP before accepting registrations.' });
     }
 
     const requestId = registrationRequestIdFor(email);
@@ -11296,7 +11372,7 @@ async function startServer() {
         if (lookupError?.code !== 'auth/user-not-found') throw lookupError;
       }
 
-      const authUser = await adminAuth.createUser({ email, password, displayName: name, disabled: true, emailVerified: false });
+      const authUser = await adminAuth.createUser({ email, displayName: name, disabled: true, emailVerified: false });
       createdAuthUid = authUser.uid;
       const timestamp = new Date().toISOString();
       await userRef.set({
@@ -11577,12 +11653,9 @@ async function startServer() {
         return res.status(403).json({ success: false, error: 'Only approved users can generate login notifications.' });
       }
       const timestamp = new Date().toISOString();
-      await sendAutomatiqaEmail({
-        to: approvalAdminEmails,
-        subject: `AutomatiQA sign-in: ${email}`,
-        text: `${email} signed in to AutomatiQA at ${timestamp}.`,
-        html: `<p><strong>${escapeEmailHtml(email)}</strong> signed in to AutomatiQA at ${escapeEmailHtml(timestamp)}.</p>`
-      });
+      const profile = profileSnap.data() || {};
+      const template = adminLoginNotificationEmail(String(profile.name || email.split('@')[0]), email, timestamp);
+      await sendAutomatiqaEmail({ to: approvalAdminEmails, ...template });
       loginNoticeLastSentAt.set(email, now);
       return res.json({ success: true });
     } catch (error: any) {
@@ -11673,6 +11746,8 @@ function getFeatureDisplayNameServer(functionName: string, args?: any[]): string
     case 'refineAutomationScript':
     case 'appendToAutomationScript':
     case 'enhanceRecordedScript':
+    case 'planScriptMigration':
+    case 'convertScriptMigrationBatch':
       return 'Automation - script generator';
     case 'generateMobileTestCasesFromBRD':
     case 'generateMobileTestCases':
@@ -11771,10 +11846,10 @@ function calculateCreditsConsumedServer(
   // Recorded playback runs are charged once per session, including data-driven batches.
   if (f.includes('playback')) return 50;
 
-  // 1. AI User Stories Generation: Trial (5 / 20), Paid (5 / 10)
+  // 1. AI User Stories Generation: Trial and Paid (5 / 20)
   if (f.includes('user_stories') || f.includes('user_story') || f.includes('user stor') || f.includes('story') || f.includes('stories')) {
     if (isExport) {
-      return planType === 'Paid' ? 10 : 20;
+      return 20;
     }
     return 5;
   }
@@ -13140,9 +13215,18 @@ async function recordTokenLogServer(params: {
   });
 
   // Project-Level Credit Plan endpoints
-  app.get("/api/credits/all-project-plans", (req, res) => {
-    const plans = loadProjectPlansServer();
-    res.json({ success: true, plans });
+  app.get("/api/credits/all-project-plans", async (req, res) => {
+    try {
+      if (adminDb && Date.now() > adminDbQuotaExhaustedUntil) {
+        const snapshot = await adminDb.collection('project_plans').get();
+        const plans = snapshot.docs.map((entry: any) => ({ ...entry.data(), projectId: entry.data().projectId || entry.id, __storageDocumentId: entry.id }));
+        return res.json({ success: true, plans });
+      }
+      return res.json({ success: true, plans: loadProjectPlansServer() });
+    } catch (error: any) {
+      console.warn('[credits/all-project-plans] Firestore read failed:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Shared project credit plans are temporarily unavailable.' });
+    }
   });
 
   app.get("/api/credits/project-plan/:projectId", (req, res) => {
@@ -13150,180 +13234,97 @@ async function recordTokenLogServer(params: {
     res.json({ success: true, plan });
   });
 
-  app.post("/api/credits/project-plan/:projectId/renew", async (req, res) => {
-    const { projectId } = req.params;
-    const { adminEmail, projectName } = req.body;
-    const plans = loadProjectPlansServer();
-    const plan = getOrInitProjectPlanServer(projectId, projectName);
+  const authorizeProjectPlanMutation = async (req: express.Request, res: express.Response): Promise<string | null> => {
+    const verified = await verifyFirebaseTokenHeader(req);
+    if (!verified.authenticated || !verified.userEmail) {
+      res.status(401).json({ success: false, error: verified.error || 'Sign in is required to change project credits.' });
+      return null;
+    }
+    if (!adminDb) {
+      res.status(503).json({ success: false, error: 'Project credit storage is unavailable.' });
+      return null;
+    }
+    const profile = await adminDb.collection('users').doc(verified.userEmail).get();
+    const role = String(profile.data()?.role || '').toLowerCase().trim();
+    const isAdmin = role === 'admin' || role === 'super admin' || role === 'super_admin' ||
+      ['shanmugapriya@qaoncloud.com', 'vinuta@qaoncloud.com', 'gomathy@qaoncloud.com'].includes(verified.userEmail);
+    if (!isAdmin) {
+      res.status(403).json({ success: false, error: 'Only Admins and Super Admins can change project credits.' });
+      return null;
+    }
+    return verified.userEmail;
+  };
+
+  const persistRenewedProjectPlan = async (plan: ProjectPlanRecord, requestedProjectId: string, action: 'renew' | 'switch' | 'approve'): Promise<void> => {
+    if (!adminDb) throw new Error('Shared project credit storage is unavailable.');
+    const ids = new Set([plan.projectId, requestedProjectId].filter(id => !!id && !id.includes('/')));
+    if (!ids.size) throw new Error('Project ID is missing.');
+    const altId = plan.projectName ? 'proj-' + plan.projectName.toLowerCase().replace(/[^a-z0-9]/g, '-') : '';
+    if (altId && !altId.includes('/')) ids.add(altId);
+    const batch = adminDb.batch();
+    for (const id of ids) batch.set(adminDb.collection('project_plans').doc(id), { ...plan, projectId: id }, { merge: true });
+    batch.set(adminDb.collection('project_plan_audit').doc(), {
+      projectId: plan.projectId, projectName: plan.projectName, action,
+      renewedBy: plan.lastRenewedBy, renewedAt: plan.lastRenewedAt, allocatedCredits: plan.allocatedCredits
+    });
+    await batch.commit();
+    const currentPlans = loadProjectPlansServer();
+    const updatedPlans = currentPlans.filter(existing => existing.projectId !== plan.projectId && existing.projectId !== requestedProjectId &&
+      (!plan.projectName || existing.projectName?.toLowerCase() !== plan.projectName.toLowerCase()));
+    updatedPlans.unshift(plan);
+    saveProjectPlansServer(updatedPlans);
+  };
+
+  const makeRenewedPlan = (plan: ProjectPlanRecord, planType: 'Trial' | 'Paid', adminEmail: string, requestApproved: boolean): ProjectPlanRecord => {
     const now = Date.now();
-    const endTimestamp = now + (plan.validityDays * 24 * 60 * 60 * 1000);
-
-    const targetCredits = plan.allocatedCredits || (plan.planType === 'Paid' ? 1000 : 100);
-    const updated: ProjectPlanRecord = {
-      ...plan,
-      allocatedCredits: targetCredits,
-      totalCredits: targetCredits,
-      remainingCredits: targetCredits,
-      consumedCredits: 0,
-      cycleStartTimestamp: now,
-      subscriptionStartDate: now,
-      cycleStartDateFormatted: formatToISTServer(now),
-      cycleEndTimestamp: endTimestamp,
-      subscriptionExpiryDate: endTimestamp,
-      cycleEndDateFormatted: formatToISTServer(endTimestamp),
-      status: 'active',
-      subscriptionStatus: 'active',
-      subscriptionRequestStatus: 'none',
-      lastRenewedAt: now,
-      lastRenewedBy: adminEmail || 'Admin'
+    const validityDays = planType === 'Paid' ? 30 : 7;
+    const credits = planType === 'Paid' ? 1000 : 100;
+    const endTimestamp = now + validityDays * 24 * 60 * 60 * 1000;
+    return {
+      ...plan, planType, creditPlan: planType.toLowerCase() as any,
+      allocatedCredits: credits, totalCredits: credits, remainingCredits: credits, consumedCredits: 0, validityDays,
+      cycleStartTimestamp: now, subscriptionStartDate: now, cycleStartDateFormatted: formatToISTServer(now),
+      cycleEndTimestamp: endTimestamp, subscriptionExpiryDate: endTimestamp, cycleEndDateFormatted: formatToISTServer(endTimestamp),
+      status: 'active', subscriptionStatus: 'active', subscriptionRequestStatus: requestApproved ? 'approved' : 'none',
+      lastRenewedAt: now, lastRenewedBy: adminEmail
     };
+  };
 
-    const targetIdLower = (plan.projectId || projectId || '').toLowerCase().trim();
-    const targetNameLower = (plan.projectName || projectName || '').toLowerCase().trim();
-    const targetNameClean = targetNameLower.replace(/[^a-z0-9]/g, '');
-
-    let matched = false;
-    const updatedPlans = plans.map(p => {
-      const pIdLower = (p.projectId || '').toLowerCase().trim();
-      const pNameLower = (p.projectName || '').toLowerCase().trim();
-      const pNameClean = pNameLower.replace(/[^a-z0-9]/g, '');
-      if (
-        (targetIdLower && pIdLower === targetIdLower) ||
-        (targetNameLower && pNameLower === targetNameLower) ||
-        (targetNameClean && pNameClean && pNameClean === targetNameClean)
-      ) {
-        matched = true;
-        return updated;
-      }
-      return p;
-    });
-
-    if (!matched) {
-      updatedPlans.push(updated);
-    }
-
-    // Deduplicate placing updated first so it wins
-    const seenIds = new Set<string>();
-    const seenNames = new Set<string>();
-    const finalPlans: ProjectPlanRecord[] = [];
-    const sortedPlans = [updated, ...updatedPlans.filter(p => p !== updated)];
-    for (const p of sortedPlans) {
-      const idKey = (p.projectId || '').toLowerCase().trim();
-      const nameKey = (p.projectName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-      if (idKey && seenIds.has(idKey)) continue;
-      if (nameKey && seenNames.has(nameKey)) continue;
-      if (idKey) seenIds.add(idKey);
-      if (nameKey) seenNames.add(nameKey);
-      finalPlans.push(p);
-    }
-    saveProjectPlansServer(finalPlans);
-
-    await updateSubscriptionRequestStatusServer(projectId, 'approved', adminEmail || 'Admin', undefined, plan.projectName);
-
-    // Sync to Firestore
+  app.post("/api/credits/project-plan/:projectId/renew", async (req, res) => {
     try {
-      if (adminDb) {
-        adminDb.collection('project_plans').doc(updated.projectId).set(updated, { merge: true }).catch(() => {});
-      } else if (db) {
-        setDoc(doc(db, 'project_plans', updated.projectId), updated, { merge: true }).catch(() => {});
-      }
-    } catch (e) {}
-
-    res.json({
-      success: true,
-      plan: updated,
-      message: `Credit cycle for project ${plan.projectName} renewed. Fresh pool of ${plan.allocatedCredits} credits initialized.`
-    });
+      const projectId = req.params.projectId;
+      const adminEmail = await authorizeProjectPlanMutation(req, res);
+      if (!adminEmail) return;
+      await syncProjectPlanFromFirestore(projectId, req.body?.projectName);
+      const current = getOrInitProjectPlanServer(projectId, req.body?.projectName);
+      const planType = current.planType === 'Trial' ? 'Trial' : 'Paid';
+      const updated = makeRenewedPlan(current, planType, adminEmail, false);
+      await persistRenewedProjectPlan(updated, projectId, 'renew');
+      await updateSubscriptionRequestStatusServer(projectId, 'approved', adminEmail, undefined, current.projectName);
+      return res.json({ success: true, plan: updated, message: 'Credit cycle for ' + current.projectName + ' renewed.' });
+    } catch (error: any) {
+      console.error('[credits/project-plan/renew] Failed to persist shared plan:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Credits could not be saved to the shared project database. No renewal was applied.' });
+    }
   });
 
   app.post("/api/credits/project-plan/:projectId/switch", async (req, res) => {
-    const { projectId } = req.params;
-    const { planType, adminEmail, projectName } = req.body;
-    if (planType !== 'Trial' && planType !== 'Paid') {
-      return res.status(400).json({ error: "Invalid planType. Must be 'Trial' or 'Paid'" });
-    }
-
-    const plans = loadProjectPlansServer();
-    const plan = getOrInitProjectPlanServer(projectId, projectName);
-    const now = Date.now();
-
-    const allocatedCredits = planType === 'Paid' ? 1000 : 100;
-    const validityDays = planType === 'Paid' ? 30 : 7;
-    const endTimestamp = now + (validityDays * 24 * 60 * 60 * 1000);
-
-    const updated: ProjectPlanRecord = {
-      ...plan,
-      planType,
-      creditPlan: planType.toLowerCase() as any,
-      allocatedCredits,
-      totalCredits: allocatedCredits,
-      remainingCredits: allocatedCredits,
-      consumedCredits: 0,
-      validityDays,
-      cycleStartTimestamp: now,
-      subscriptionStartDate: now,
-      cycleStartDateFormatted: formatToISTServer(now),
-      cycleEndTimestamp: endTimestamp,
-      subscriptionExpiryDate: endTimestamp,
-      cycleEndDateFormatted: formatToISTServer(endTimestamp),
-      status: 'active',
-      subscriptionStatus: 'active',
-      subscriptionRequestStatus: 'none',
-      lastRenewedAt: now,
-      lastRenewedBy: adminEmail || 'Admin'
-    };
-
-    const targetIdLower = (plan.projectId || projectId || '').toLowerCase().trim();
-    const targetNameLower = (plan.projectName || projectName || '').toLowerCase().trim();
-
-    let matched = false;
-    const updatedPlans = plans.map(p => {
-      const pIdLower = (p.projectId || '').toLowerCase().trim();
-      const pNameLower = (p.projectName || '').toLowerCase().trim();
-      if (
-        (targetIdLower && pIdLower === targetIdLower) ||
-        (targetNameLower && pNameLower === targetNameLower) ||
-        (targetIdLower && pNameLower === targetIdLower)
-      ) {
-        matched = true;
-        return updated;
-      }
-      return p;
-    });
-
-    if (!matched) {
-      updatedPlans.push(updated);
-    }
-
-    // Deduplicate placing updated first
-    const seen = new Set<string>();
-    const finalPlans: ProjectPlanRecord[] = [];
-    const sortedPlans = [updated, ...updatedPlans.filter(p => p !== updated)];
-    for (const p of sortedPlans) {
-      const key = (p.projectId || p.projectName || '').toLowerCase().trim();
-      if (!seen.has(key)) {
-        seen.add(key);
-        finalPlans.push(p);
-      }
-    }
-    saveProjectPlansServer(finalPlans);
-
-    await updateSubscriptionRequestStatusServer(projectId, 'approved', adminEmail || 'Admin', undefined, plan.projectName);
-
-    // Sync to Firestore
     try {
-      if (adminDb) {
-        adminDb.collection('project_plans').doc(updated.projectId).set(updated, { merge: true }).catch(() => {});
-      } else if (db) {
-        setDoc(doc(db, 'project_plans', updated.projectId), updated, { merge: true }).catch(() => {});
-      }
-    } catch (e) {}
-
-    res.json({
-      success: true,
-      plan: updated,
-      message: `Project ${plan.projectName} switched to ${planType} plan (${allocatedCredits} credits, ${validityDays} days).`
-    });
+      const projectId = req.params.projectId;
+      const adminEmail = await authorizeProjectPlanMutation(req, res);
+      if (!adminEmail) return;
+      const { planType, projectName, requestId } = req.body || {};
+      if (planType !== 'Trial' && planType !== 'Paid') return res.status(400).json({ success: false, error: "Invalid planType. Must be 'Trial' or 'Paid'." });
+      await syncProjectPlanFromFirestore(projectId, projectName);
+      const current = getOrInitProjectPlanServer(projectId, projectName);
+      const updated = makeRenewedPlan(current, planType, adminEmail, true);
+      await persistRenewedProjectPlan(updated, projectId, 'switch');
+      await updateSubscriptionRequestStatusServer(requestId || projectId, 'approved', adminEmail, undefined, current.projectName);
+      return res.json({ success: true, plan: updated, message: 'Project ' + current.projectName + ' switched to ' + planType + ' plan.' });
+    } catch (error: any) {
+      console.error('[credits/project-plan/switch] Failed to persist shared plan:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Credits could not be saved to the shared project database. No plan change was applied.' });
+    }
   });
 
   // Project-Level Credit Check Permission endpoint
@@ -13575,99 +13576,20 @@ async function recordTokenLogServer(params: {
 
   // Project-Level Subscription Approve endpoint
   app.post("/api/credits/project-plan/:projectId/approve-subscription", async (req, res) => {
-    const { projectId } = req.params;
-    const { adminEmail, adminName, projectName } = req.body;
-    const plans = loadProjectPlansServer();
-    const plan = getOrInitProjectPlanServer(projectId, projectName);
-    const now = Date.now();
-    const endTimestamp = now + (30 * 24 * 60 * 60 * 1000);
-
-    plan.planType = 'Paid';
-    plan.creditPlan = 'paid';
-    plan.allocatedCredits = 1000;
-    plan.totalCredits = 1000;
-    plan.consumedCredits = 0;
-    plan.remainingCredits = 1000;
-    plan.validityDays = 30;
-    plan.cycleStartTimestamp = now;
-    plan.subscriptionStartDate = now;
-    plan.cycleStartDateFormatted = formatToISTServer(now);
-    plan.cycleEndTimestamp = endTimestamp;
-    plan.subscriptionExpiryDate = endTimestamp;
-    plan.cycleEndDateFormatted = formatToISTServer(endTimestamp);
-    plan.status = 'active';
-    plan.subscriptionStatus = 'active';
-    plan.subscriptionRequestStatus = 'approved';
-    plan.lastRenewedAt = now;
-    plan.lastRenewedBy = adminEmail || adminName || 'Super Admin';
-
-    const targetIdLower = (plan.projectId || projectId || '').toLowerCase().trim();
-    const targetNameLower = (plan.projectName || projectName || '').toLowerCase().trim();
-
-    let matched = false;
-    const updatedPlans = plans.map(p => {
-      const pIdLower = (p.projectId || '').toLowerCase().trim();
-      const pNameLower = (p.projectName || '').toLowerCase().trim();
-      if (
-        (targetIdLower && pIdLower === targetIdLower) ||
-        (targetNameLower && pNameLower === targetNameLower) ||
-        (targetIdLower && pNameLower === targetIdLower) ||
-        (targetNameLower && pIdLower === targetNameLower)
-      ) {
-        matched = true;
-        return plan;
-      }
-      return p;
-    });
-
-    if (!matched) {
-      updatedPlans.push(plan);
-    }
-
-    const seen = new Set<string>();
-    const finalPlans: ProjectPlanRecord[] = [];
-    for (const p of updatedPlans) {
-      const key = (p.projectId || p.projectName || '').toLowerCase().trim();
-      if (!seen.has(key)) {
-        seen.add(key);
-        finalPlans.push(p);
-      }
-    }
-
-    saveProjectPlansServer(finalPlans);
-
-    await updateSubscriptionRequestStatusServer(plan.projectId, 'approved', adminEmail || 'Super Admin');
-    if (projectId && projectId !== plan.projectId) {
-      await updateSubscriptionRequestStatusServer(projectId, 'approved', adminEmail || 'Super Admin');
-    }
-
     try {
-      const altId = plan.projectName ? `proj-${plan.projectName.toLowerCase().replace(/[^a-z0-9]/g, '-')}` : null;
-      if (db) {
-        await setDoc(doc(db, 'project_plans', plan.projectId), plan, { merge: true }).catch(() => {});
-        if (projectId && projectId !== plan.projectId) {
-          await setDoc(doc(db, 'project_plans', projectId), plan, { merge: true }).catch(() => {});
-        }
-        if (altId && altId !== plan.projectId) {
-          await setDoc(doc(db, 'project_plans', altId), { ...plan, projectId: altId }, { merge: true }).catch(() => {});
-        }
-      }
-      if (adminDb && Date.now() > adminDbQuotaExhaustedUntil) {
-        adminDb.collection('project_plans').doc(plan.projectId).set(plan, { merge: true }).catch(() => {});
-        if (projectId && projectId !== plan.projectId) {
-          adminDb.collection('project_plans').doc(projectId).set(plan, { merge: true }).catch(() => {});
-        }
-        if (altId && altId !== plan.projectId) {
-          adminDb.collection('project_plans').doc(altId).set({ ...plan, projectId: altId }, { merge: true }).catch(() => {});
-        }
-      }
-    } catch (e) {}
-
-    res.json({
-      success: true,
-      message: "Subscription request approved. Project upgraded to Paid plan with 1,000 credits and 30 days validity.",
-      plan
-    });
+      const projectId = req.params.projectId;
+      const adminEmail = await authorizeProjectPlanMutation(req, res);
+      if (!adminEmail) return;
+      await syncProjectPlanFromFirestore(projectId, req.body?.projectName);
+      const current = getOrInitProjectPlanServer(projectId, req.body?.projectName);
+      const plan = makeRenewedPlan(current, 'Paid', adminEmail, true);
+      await persistRenewedProjectPlan(plan, projectId, 'approve');
+      await updateSubscriptionRequestStatusServer(projectId, 'approved', adminEmail, undefined, current.projectName);
+      return res.json({ success: true, message: 'Subscription approved. Project now has 1,000 credits and 30 days validity.', plan });
+    } catch (error: any) {
+      console.error('[credits/project-plan/approve-subscription] Failed to persist shared plan:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Credits could not be saved to the shared project database.' });
+    }
   });
 
   // Project-Level Subscription Reject endpoint
@@ -13867,6 +13789,7 @@ async function recordTokenLogServer(params: {
       let executionTimeMs = 0;
 
       const nonCacheableFunctions = new Set([
+        'generateTestCasesFromScenario',
         'performUITesting',
         'performFigmaDesignReview',
         'compareAppAndFigmaUI',
@@ -13879,7 +13802,9 @@ async function recordTokenLogServer(params: {
         'generateScenarios',
         'generateAutomationScript',
         'refineAutomationScript',
-        'appendToAutomationScript'
+        'appendToAutomationScript',
+        'planScriptMigration',
+        'convertScriptMigrationBatch'
       ]);
       const isUncacheable = nonCacheableFunctions.has(functionName);
 
@@ -14324,10 +14249,51 @@ async function recordTokenLogServer(params: {
     });
   });
 
+  // Analyze Refine Instructions into a binding generation specification.
+  // This is a short preparatory call: it checks that the project may use AI
+  // test case generation but does not deduct credits (generation does).
+  app.post("/api/ai/testcases/analyze-instructions", async (req, res) => {
+    try {
+      const instructions = typeof req.body?.instructions === 'string' ? req.body.instructions.trim() : '';
+      const inputSummary = req.body?.inputSummary && typeof req.body.inputSummary === 'object' ? req.body.inputSummary : {};
+      if (!instructions) {
+        return res.status(400).json({ success: false, error: "Enter instructions to analyze." });
+      }
+      if (instructions.length > 5000) {
+        return res.status(400).json({ success: false, error: "Instructions must be 5000 characters or fewer." });
+      }
+
+      const projectId = typeof inputSummary.projectId === 'string' ? inputSummary.projectId : '';
+      const projectName = typeof inputSummary.projectName === 'string' ? inputSummary.projectName : '';
+      if (projectId || projectName) {
+        await syncProjectPlanFromFirestore(projectId || projectName, projectName).catch(() => {});
+        const creditCheck = checkProjectCreditsServer(projectId || projectName, 'AI Test Cases generation', 'AI_ANALYSIS', projectName);
+        if (!creditCheck.allowed) {
+          return res.status(403).json({ success: false, error: creditCheck.error, code: creditCheck.code });
+        }
+      }
+
+      const analysis = await geminiService.analyzeTestCaseInstructions(instructions, {
+        documentName: typeof inputSummary.documentName === 'string' ? inputSummary.documentName.slice(0, 200) : undefined,
+        screenshotCount: Number(inputSummary.screenshotCount) || 0,
+        hasVideo: Boolean(inputSummary.hasVideo),
+        appUrl: typeof inputSummary.appUrl === 'string' ? inputSummary.appUrl.slice(0, 500) : undefined,
+        scenarioTitle: typeof inputSummary.scenarioTitle === 'string' ? inputSummary.scenarioTitle.slice(0, 300) : undefined
+      });
+      res.json({ success: true, analysis });
+    } catch (error: any) {
+      console.warn('[AnalyzeInstructions] notice:', error?.message || error);
+      res.status(500).json({ success: false, error: error?.message || 'Instruction analysis failed. Please retry.' });
+    }
+  });
+
   // 2. Start Large File Test Case Generation Job
   app.post(["/api/ai/testcases/start-job", "/api/testcases/start-job"], async (req, res) => {
     try {
       const { projectId, projectName, userId, fileId, fileName, loginContext, aiInstructions, idempotencyKey } = req.body;
+      const instructionAnalysis = req.body.instructionAnalysis && typeof req.body.instructionAnalysis === 'object'
+        ? sanitizeInstructionAnalysis(req.body.instructionAnalysis, req.body.instructionAnalysis.sourceText || aiInstructions || '')
+        : null;
       const deferCreditDeduction = Boolean(req.body.deferCreditDeduction);
       const creditFeatureName = req.body.creditFeatureName === 'AI Test Scenario generation'
         ? 'AI Test Scenario generation'
@@ -14424,10 +14390,11 @@ async function recordTokenLogServer(params: {
       executeLargeFileTestCaseJob(adminDb, parentJob.jobId, chunks, {
         loginContext,
         aiInstructions,
+        instructionAnalysis,
         onCompleteCreditDeduction: async (completedJob) => {
           if (deferCreditDeduction) return;
           try {
-            await deductProjectCreditsServer({
+            const deductResult = await deductProjectCreditsServer({
               projectIdOrName: projectId || "default_project",
               featureName: completedJob.creditFeatureName || "AI Test Cases generation",
               actionType: "AI_ANALYSIS",
@@ -14438,8 +14405,13 @@ async function recordTokenLogServer(params: {
               tier: "High",
               fallbackProjectName: projectName
             });
+            // Returned to the browser via job-status so the header balance updates.
+            return deductResult?.success
+              ? { logRecord: deductResult.logRecord, plan: deductResult.plan }
+              : undefined;
           } catch (creditErr: any) {
             console.warn("[LargeFileService] Credit deduction error notice:", creditErr?.message || creditErr);
+            return undefined;
           }
         }
       }).catch(execErr => {
@@ -14483,7 +14455,8 @@ async function recordTokenLogServer(params: {
         failedChunks: jobData.failedChunks || 0,
         scenarios: jobData.mergedScenarios || [],
         error: jobData.errorMessage,
-        errorCode: jobData.errorCode
+        errorCode: jobData.errorCode,
+        creditResult: jobData.status === "COMPLETED" ? (jobData as any).creditResult : undefined
       });
     } catch (err: any) {
       console.error(`[Server AI] Error checking job status ${jobId}:`, err);

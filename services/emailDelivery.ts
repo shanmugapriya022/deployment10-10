@@ -1,56 +1,67 @@
+import nodemailer, { type SendMailOptions, type Transporter } from 'nodemailer';
+
 export interface AutomatiqaEmail {
   to: string | string[];
   subject: string;
   text: string;
-  html?: string;
+  html: string;
+}
+
+export interface SmtpConfiguration {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  fromName: string;
 }
 
 export interface EmailDeliveryResult {
-  delivered: boolean;
-  mode: 'resend';
-  providerId?: string;
+  delivered: true;
+  messageId?: string;
 }
 
-const provider = () => String(process.env.AUTOMATIQ_EMAIL_PROVIDER || '').trim().toLowerCase();
+export const readSmtpConfiguration = (env: NodeJS.ProcessEnv = process.env): SmtpConfiguration => ({
+  host: String(env.SMTP_HOST || 'smtp.gmail.com').trim(),
+  port: Number(env.SMTP_PORT || 587),
+  user: String(env.SMTP_USER || '').trim(),
+  password: String(env.SMTP_PASS || ''),
+  fromName: String(env.AUTOMATIQ_EMAIL_FROM_NAME || 'AutomatiQA').replace(/[\r\n<>]/g, '').trim()
+});
 
-export const isAutomatiqaEmailDeliveryConfigured = (): boolean => {
-  const activeProvider = provider();
-  return activeProvider === 'resend' && Boolean(
-    process.env.RESEND_API_KEY?.trim() && process.env.AUTOMATIQ_EMAIL_FROM_ADDRESS?.trim()
-  );
-};
+export const isAutomatiqaEmailDeliveryConfigured = (config = readSmtpConfiguration()): boolean =>
+  Boolean(config.host && [465, 587].includes(config.port) && config.user && config.password && config.fromName);
 
-export async function sendAutomatiqaEmail(email: AutomatiqaEmail): Promise<EmailDeliveryResult> {
-  const activeProvider = provider();
-  const to = Array.isArray(email.to) ? email.to : [email.to];
-
-  const apiKey = process.env.RESEND_API_KEY?.trim();
-  const fromAddress = process.env.AUTOMATIQ_EMAIL_FROM_ADDRESS?.trim();
-  if (activeProvider !== 'resend' || !apiKey || !fromAddress) {
-    throw new Error('Email delivery is not configured. Set AUTOMATIQ_EMAIL_PROVIDER=resend, RESEND_API_KEY, and AUTOMATIQ_EMAIL_FROM_ADDRESS.');
+export function createAutomatiqaEmailSender(
+  config: SmtpConfiguration,
+  transportFactory: typeof nodemailer.createTransport = nodemailer.createTransport
+): (email: AutomatiqaEmail) => Promise<EmailDeliveryResult> {
+  if (!isAutomatiqaEmailDeliveryConfigured(config)) {
+    throw new Error('SMTP email delivery is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASS.');
   }
 
-  const displayName = String(process.env.AUTOMATIQ_EMAIL_FROM_NAME || 'qaoncloudautomatiqa').replace(/[\r\n<>]/g, '').trim();
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      from: `${displayName} <${fromAddress}>`,
-      to,
+  const transporter = transportFactory({
+    host: config.host,
+    port: config.port,
+    secure: config.port === 465,
+    ...(config.port === 587 ? { requireTLS: true } : {}),
+    auth: { user: config.user, pass: config.password }
+  });
+  const from = `"${config.fromName}" <${config.user}>`;
+
+  return async (email: AutomatiqaEmail) => {
+    const options: SendMailOptions = {
+      from,
+      to: email.to,
       subject: email.subject,
       text: email.text,
-      ...(email.html ? { html: email.html } : {})
-    })
-  });
+      html: email.html
+    };
+    const result = await (transporter as Transporter).sendMail(options);
+    return { delivered: true, messageId: result.messageId };
+  };
+}
 
-  const responseBody = await response.json().catch(() => ({} as any));
-  if (!response.ok) {
-    console.error('[AutomatiQA Email] Provider rejected a message:', response.status, responseBody?.message || responseBody?.name || 'unknown error');
-    throw new Error(`Email provider request failed with status ${response.status}.`);
-  }
-
-  return { delivered: true, mode: 'resend', providerId: String(responseBody?.id || '') || undefined };
+export async function sendAutomatiqaEmail(email: AutomatiqaEmail): Promise<EmailDeliveryResult> {
+  const sender = createAutomatiqaEmailSender(readSmtpConfiguration());
+  return sender(email);
 }

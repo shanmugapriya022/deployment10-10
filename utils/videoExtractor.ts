@@ -75,7 +75,7 @@ export const extractVideoFrames = async (
     : optionsOrProgress?.onProgress;
   const maxFramesLimit = typeof optionsOrProgress === 'object' && optionsOrProgress?.maxFrames 
     ? optionsOrProgress.maxFrames 
-    : 16;
+    : 32;
 
   if (onProgress) onProgress('Initializing video analysis...');
 

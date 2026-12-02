@@ -11,6 +11,7 @@ import { User as UserType, UserRole } from '../types';
 import { parseApiResponse } from '../services/apiUtils';
 import { clearStaleAuthSession, logAuthDiagnostic } from '../services/authService';
 import { signOut } from 'firebase/auth';
+import seededUsers from '../services/seededUsers';
 import { AutomatiqaLogo } from './AutomatiqaLogo';
 import { getWorkspaceEmailError } from '../utils/userApprovalConfig';
 
@@ -28,12 +29,10 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const [resetLink, setResetLink] = useState('');
 
   const [showPassword, setShowPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [email, setEmail] = useState('');
   const workspaceEmailError = view === 'signup' ? getWorkspaceEmailError(email) : '';
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [name, setName] = useState('');
   const [companyName, setCompanyName] = useState('');
 
@@ -43,11 +42,9 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setResetLink('');
     setEmail('');
     setPassword('');
-    setConfirmPassword('');
     setName('');
     setCompanyName('');
     setShowPassword(false);
-    setShowConfirmPassword(false);
   };
 
   const switchView = (newView: AuthView) => {
@@ -61,19 +58,17 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     const normalizedEmail = email.trim().toLowerCase();
     if (!normalizedEmail) { setError('Email address is required.'); return; }
     if (getWorkspaceEmailError(normalizedEmail)) { setError(''); return; }
-    if (password !== confirmPassword) { setError('Passwords do not match.'); return; }
-    if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
     setIsLoading(true);
     try {
       const response = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: normalizedEmail, password, name: name.trim(), companyName: companyName.trim() })
+        body: JSON.stringify({ email: normalizedEmail, name: name.trim(), companyName: companyName.trim() })
       });
       const result = await parseApiResponse<{ message?: string; emailDeliveryStatus?: string }>(response);
       if (!result.ok) throw new Error(result.error || 'Registration could not be completed.');
       setIsLoading(false);
-      setSuccessMsg('Registration received. Your account is disabled until an AutomatiQA admin approves it.');
+      setSuccessMsg('Registration received. After admin approval, you will receive a secure link to set your password and activate your account.');
       setTimeout(() => { switchView('login'); setEmail(normalizedEmail); }, 4000);
     } catch (err: any) {
       if (err.code) {
@@ -524,62 +519,9 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
                 {workspaceEmailError && <p id="signup-email-error" role="alert" className="text-xs font-semibold text-rose-600 pl-1">{workspaceEmailError}</p>}
               </div>
 
-              {/* Password Input */}
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="signup-password" className={labelClass}>Set Password</label>
-                <div className="relative">
-                  <Lock className={iconClass} size={16} />
-                  <input 
-                    id="signup-password"
-                    name="password"
-                    type={showPassword ? 'text' : 'password'} 
-                    required 
-                    tabIndex={0}
-                    autoComplete="new-password"
-                    value={password || ''} 
-                    onChange={e => setPassword(e.target.value)} 
-                    className="w-full pl-12 pr-12 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm" 
-                    placeholder="••••••••" 
-                  />
-                  <button 
-                    type="button" 
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowPassword(!showPassword)} 
-                    className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 transition-all cursor-pointer p-1"
-                  >
-                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
+              <div className="rounded-xl border border-teal-100 bg-teal-50 px-4 py-3 text-sm text-teal-800">
+                Set your password using the secure link sent to your company email after an admin approves your request.
               </div>
-
-              {/* Verify Password Input */}
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="signup-confirm-password" className={labelClass}>Verify Password</label>
-                <div className="relative">
-                  <ShieldCheck className={iconClass} size={16} />
-                  <input 
-                    id="signup-confirm-password"
-                    name="confirmPassword"
-                    type={showConfirmPassword ? 'text' : 'password'} 
-                    required 
-                    tabIndex={0}
-                    autoComplete="new-password"
-                    value={confirmPassword || ''} 
-                    onChange={e => setConfirmPassword(e.target.value)} 
-                    className="w-full pl-12 pr-12 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm" 
-                    placeholder="••••••••" 
-                  />
-                  <button 
-                    type="button" 
-                    aria-label={showConfirmPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowConfirmPassword(!showConfirmPassword)} 
-                    className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 transition-all cursor-pointer p-1"
-                  >
-                    {showConfirmPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </div>
-
             </div>
 
             {/* Lower dark navy section */}

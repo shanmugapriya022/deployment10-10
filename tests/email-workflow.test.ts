@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_COMPANY_EMAIL_DOMAINS,
+  isCorporateEmailAddress
+} from '../utils/userApprovalConfig.ts';
+import {
+  accountActivationEmail,
+  accountRejectionEmail,
+  adminLoginNotificationEmail,
+  registrationApprovalRequestEmail
+} from '../services/emailTemplates.ts';
+import {
+  createAutomatiqaEmailSender,
+  isAutomatiqaEmailDeliveryConfigured,
+  readSmtpConfiguration,
+  type SmtpConfiguration
+} from '../services/emailDelivery.ts';
+
+test('registration accepts valid corporate domains and blocks personal providers', () => {
+  assert.equal(isCorporateEmailAddress('qa.person@company.com'), true);
+  assert.equal(isCorporateEmailAddress('qa.person@organization.in'), true);
+  assert.equal(isCorporateEmailAddress('qa.person@gmail.com'), false);
+  assert.equal(isCorporateEmailAddress('qa.person@rediffmail.com'), false);
+  assert.equal(isCorporateEmailAddress('qa.person@not-a-domain'), false);
+  assert.equal(isCorporateEmailAddress('qa.person@company.com', ['qaoncloud.com']), false);
+  assert.deepEqual(DEFAULT_COMPANY_EMAIL_DOMAINS, []);
+});
+
+test('email templates provide distinct subjects, dynamic content, HTML and text alternatives', () => {
+  const request = registrationApprovalRequestEmail(
+    { name: 'A <B>', email: 'a@company.com', companyName: 'Example & Co', requestedAt: '2026-11-30T10:00:00Z' },
+    'https://app.example/approve', 'https://app.example/reject'
+  );
+  assert.match(request.html, /A &lt;B&gt;/);
+  assert.match(request.html, /Example &amp; Co/);
+  assert.match(request.html, /Approve Account/);
+  assert.match(request.text, /Registration time/);
+
+  const activation = accountActivationEmail('Taylor', 'https://firebase.example/action?oobCode=one-time');
+  assert.match(activation.html, /Set Password &amp; Sign In/);
+  assert.match(activation.text, /one-time/);
+  assert.notEqual(activation.subject, request.subject);
+
+  const rejection = accountRejectionEmail('Taylor', '<policy reason>');
+  assert.match(rejection.html, /&lt;policy reason&gt;/);
+  assert.match(rejection.text, /policy reason/);
+
+  const login = adminLoginNotificationEmail('Taylor', 'taylor@company.com', '2026-11-30T10:00:00Z');
+  assert.match(login.html, /taylor@company.com/);
+  assert.match(login.text, /2026-11-30/);
+});
+
+test('SMTP sender refuses missing credentials and sends text plus HTML using SMTP auth', async () => {
+  const missing = readSmtpConfiguration({ SMTP_HOST: 'smtp.gmail.com', SMTP_PORT: '587' } as NodeJS.ProcessEnv);
+  assert.equal(isAutomatiqaEmailDeliveryConfigured(missing), false);
+  assert.throws(() => createAutomatiqaEmailSender(missing), /SMTP email delivery is not configured/);
+
+  const config: SmtpConfiguration = {
+    host: 'smtp.gmail.com', port: 587, user: 'sender@company.com', password: 'test-secret', fromName: 'AutomatiQA'
+  };
+  let transportOptions: any;
+  let messageOptions: any;
+  const sender = createAutomatiqaEmailSender(config, ((options: any) => {
+    transportOptions = options;
+    return { sendMail: async (message: any) => { messageOptions = message; return { messageId: 'test-message' }; } } as any;
+  }) as any);
+  const result = await sender({ to: 'admin@company.com', subject: 'Test', text: 'Plain fallback', html: '<p>HTML</p>' });
+  assert.equal(transportOptions.host, 'smtp.gmail.com');
+  assert.equal(transportOptions.port, 587);
+  assert.equal(transportOptions.secure, false);
+  assert.equal(transportOptions.requireTLS, true);
+  assert.equal(transportOptions.auth.pass, 'test-secret');
+  assert.equal(messageOptions.to, 'admin@company.com');
+  assert.equal(messageOptions.text, 'Plain fallback');
+  assert.equal(messageOptions.html, '<p>HTML</p>');
+  assert.deepEqual(result, { delivered: true, messageId: 'test-message' });
+});

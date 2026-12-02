@@ -1,0 +1,406 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeftRight, X, Upload, Folder, FileCode, Loader2, CheckCircle2, AlertTriangle, ChevronDown, ChevronRight, Info
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { AutomationScript } from '../types';
+import { parseScriptIntoFiles } from '../services/codeGenerators/multiFrameworkScriptGenerator';
+import { runScriptMigration, MigrationResult, MigrationProgress } from '../services/scriptMigrationService';
+import {
+  MigrationFile,
+  MIGRATION_LANGUAGES,
+  MIGRATION_SOURCES,
+  MIGRATION_TARGETS,
+  isSameStack,
+  languagesForTarget,
+} from '../utils/scriptMigration';
+
+interface ScriptMigrationModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  /** Repository scripts (saved and draft) that can be migrated. */
+  scripts: AutomationScript[];
+  /** Checks credits before any AI work. Returns false to abort. */
+  onBeforeMigrate: () => Promise<boolean>;
+  /** Charges credits once the migration succeeded. Returns false if the charge failed. */
+  onChargeMigration: () => Promise<boolean>;
+  /** Receives the migrated suite as a draft script. */
+  onMigrated: (draft: AutomationScript, result: MigrationResult, openSave: boolean) => void;
+  buildDraft: (input: {
+    result: MigrationResult;
+    sourceScript: AutomationScript | null;
+    sourceLabel: string;
+    source: { tool: string; language: string };
+    target: { tool: string; language: string };
+  }) => AutomationScript;
+}
+
+const IGNORED_PATH = /(^|\/)(node_modules|\.git|dist|build|target|bin|obj|__pycache__|\.venv|venv)\//i;
+const BINARY_FILE = /\.(png|jpe?g|gif|webp|bmp|ico|zip|jar|class|exe|dll|pdf|mp4|mov|woff2?|ttf)$/i;
+
+const guessLanguage = (paths: string[]): string => {
+  const counts: Record<string, number> = {};
+  const byExt: Record<string, string> = { java: 'Java', py: 'Python', ts: 'TypeScript', js: 'JavaScript', cs: 'C#' };
+  paths.forEach(path => {
+    const lang = byExt[(path.split('.').pop() || '').toLowerCase()];
+    if (lang) counts[lang] = (counts[lang] || 0) + 1;
+  });
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Java';
+};
+
+/** Files of a repository script, split into individual files when stored as one document. */
+const getScriptFiles = (script: AutomationScript): MigrationFile[] => {
+  if (Array.isArray(script.files) && script.files.length > 0) {
+    return script.files.map(file => ({ path: file.path, content: file.content }));
+  }
+  const parsed = parseScriptIntoFiles(script.content || '', script.tool, script.language);
+  if (parsed.length > 0) return parsed.map(file => ({ path: file.path, content: file.content }));
+  const ext = script.language === 'Python' ? 'py' : script.language === 'Java' ? 'java' : script.language === 'C#' ? 'cs' : script.language === 'JavaScript' ? 'js' : 'ts';
+  const safe = (script.title || 'script').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return script.content?.trim() ? [{ path: `${safe}.${ext}`, content: script.content }] : [];
+};
+
+const normalizeSourceTool = (tool: string): string => {
+  const match = MIGRATION_SOURCES.find(option => option.toLowerCase() === String(tool || '').toLowerCase());
+  return match || (String(tool || '').toLowerCase().includes('bdd') ? `${String(tool).split(' ')[0]} (BDD/Cucumber)` : tool) || 'Selenium';
+};
+
+export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
+  isOpen, onClose, scripts, onBeforeMigrate, onChargeMigration, onMigrated, buildDraft
+}) => {
+  const [sourceMode, setSourceMode] = useState<'repository' | 'upload'>('repository');
+  const [selectedScriptId, setSelectedScriptId] = useState('');
+  const [uploadedFiles, setUploadedFiles] = useState<MigrationFile[]>([]);
+  const [uploadLabel, setUploadLabel] = useState('');
+  const [sourceTool, setSourceTool] = useState('Selenium');
+  const [sourceLanguage, setSourceLanguage] = useState('Java');
+  const [targetTool, setTargetTool] = useState('Playwright');
+  const [targetLanguage, setTargetLanguage] = useState('TypeScript');
+  const [instructions, setInstructions] = useState('');
+  const [isMigrating, setIsMigrating] = useState(false);
+  const [progress, setProgress] = useState<MigrationProgress | null>(null);
+  const [result, setResult] = useState<MigrationResult | null>(null);
+  const [draft, setDraft] = useState<AutomationScript | null>(null);
+  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const migrationLockRef = useRef(false);
+
+  // Web UI suites only: mobile (Appium) and API suites have no web-framework equivalent.
+  const migratableScripts = useMemo(() => scripts.filter(script =>
+    script.platform !== 'mobile' &&
+    !/appium|restassured/i.test(String(script.tool || '')) &&
+    ((script.files && script.files.length > 0) || String(script.content || '').trim())
+  ), [scripts]);
+
+  const selectedScript = migratableScripts.find(script => script.id === selectedScriptId) || null;
+  const sourceFiles: MigrationFile[] = useMemo(() => (
+    sourceMode === 'repository' ? (selectedScript ? getScriptFiles(selectedScript) : []) : uploadedFiles
+  ), [sourceMode, selectedScript, uploadedFiles]);
+
+  const sameStack = isSameStack({ tool: sourceTool, language: sourceLanguage }, { tool: targetTool, language: targetLanguage });
+  const canMigrate = sourceFiles.length > 0 && !sameStack && !isMigrating;
+
+  if (!isOpen) return null;
+
+  const resetResult = () => { setResult(null); setDraft(null); setExpandedFile(null); };
+
+  const handleSelectScript = (id: string) => {
+    setSelectedScriptId(id);
+    resetResult();
+    const script = migratableScripts.find(item => item.id === id);
+    if (script) {
+      setSourceTool(normalizeSourceTool(String(script.framework || script.tool || 'Selenium')));
+      setSourceLanguage(String(script.language || 'Java'));
+    }
+  };
+
+  const readFiles = async (fileList: FileList | null, isFolder: boolean) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).filter(file => {
+      const rel = ((file as any).webkitRelativePath || file.name).replace(/\\/g, '/');
+      if (IGNORED_PATH.test(`/${rel}`) || BINARY_FILE.test(file.name)) return false;
+      // Hidden files are skipped except environment templates the suite reads.
+      return !file.name.startsWith('.') || file.name === '.env' || file.name === '.env.example';
+    });
+    const read = await Promise.all(files.map(file => new Promise<MigrationFile | null>(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const rel = ((file as any).webkitRelativePath || file.name).replace(/\\/g, '/');
+        const path = isFolder && rel.includes('/') ? rel.split('/').slice(1).join('/') : rel;
+        const content = String(reader.result || '');
+        resolve(content.trim() ? { path, content } : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsText(file);
+    })));
+    const valid = read.filter((file): file is MigrationFile => Boolean(file));
+    if (valid.length === 0) {
+      toast.error('No readable script files found.');
+      return;
+    }
+    const first = (fileList[0] as any).webkitRelativePath || '';
+    setUploadedFiles(valid);
+    setUploadLabel(isFolder && first.includes('/') ? first.split('/')[0] : valid.length === 1 ? valid[0].path : `${valid.length} files`);
+    setSourceLanguage(guessLanguage(valid.map(file => file.path)));
+    resetResult();
+  };
+
+  const handleTargetTool = (tool: string) => {
+    setTargetTool(tool);
+    const languages = languagesForTarget(tool);
+    if (!languages.includes(targetLanguage)) setTargetLanguage(languages[0]);
+    resetResult();
+  };
+
+  const handleMigrate = async () => {
+    if (!canMigrate || migrationLockRef.current) return;
+    migrationLockRef.current = true;
+    setIsMigrating(true);
+    resetResult();
+    try {
+      if (!(await onBeforeMigrate())) return;
+      const source = { tool: sourceTool, language: sourceLanguage };
+      const target = { tool: targetTool, language: targetLanguage };
+      const migration = await runScriptMigration({
+        sourceFiles,
+        source,
+        target,
+        instructions: instructions.trim() || undefined,
+        onProgress: setProgress,
+      });
+      if (!(await onChargeMigration())) {
+        throw new Error('Unable to deduct credits for script migration.');
+      }
+      const sourceLabel = sourceMode === 'repository' ? (selectedScript?.title || 'Script') : (uploadLabel || 'Uploaded scripts');
+      const newDraft = buildDraft({ result: migration, sourceScript: sourceMode === 'repository' ? selectedScript : null, sourceLabel, source: migration.plan.detectedSource, target });
+      setResult(migration);
+      setDraft(newDraft);
+      onMigrated(newDraft, migration, false);
+      if (migration.missingTests.length > 0 || migration.missingFiles.length > 0) {
+        toast.warning('Migration finished with gaps. Review the report before saving.');
+      } else {
+        toast.success(`Migrated to ${targetTool} (${targetLanguage}). All ${migration.plan.tests.length} test(s) preserved.`);
+      }
+    } catch (err: any) {
+      toast.error(`Migration failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsMigrating(false);
+      setProgress(null);
+      migrationLockRef.current = false;
+    }
+  };
+
+  const handleClose = () => {
+    if (isMigrating) return;
+    resetResult();
+    onClose();
+  };
+
+  const preserved = result ? result.plan.tests.length - result.missingTests.length : 0;
+  const selectClass = 'w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-violet-400 disabled:opacity-60';
+
+  return (
+    <div className="fixed inset-0 z-[120] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="script-migration-title">
+      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-violet-50 border border-violet-200 flex items-center justify-center text-violet-600">
+              <ArrowLeftRight size={18} />
+            </div>
+            <div>
+              <h2 id="script-migration-title" className="text-sm font-black uppercase tracking-wider text-slate-900">Script Migration</h2>
+              <p className="text-[11px] text-slate-500 font-medium">Convert an automation suite to another framework while keeping its tests and flow.</p>
+            </div>
+          </div>
+          <button type="button" onClick={handleClose} disabled={isMigrating} className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer disabled:opacity-40" aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="px-6 py-5 space-y-5 overflow-y-auto">
+          {/* Source */}
+          <section className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] font-black uppercase tracking-wider text-slate-600">1. Source script</h3>
+              <div className="flex bg-slate-100 rounded-lg p-0.5 text-[10px] font-black uppercase">
+                {(['repository', 'upload'] as const).map(mode => (
+                  <button key={mode} type="button" disabled={isMigrating}
+                    onClick={() => { setSourceMode(mode); resetResult(); }}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer ${sourceMode === mode ? 'bg-white text-violet-700 shadow-2xs' : 'text-slate-500'}`}>
+                    {mode === 'repository' ? 'From repository' : 'Upload files'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {sourceMode === 'repository' ? (
+              <select value={selectedScriptId} onChange={e => handleSelectScript(e.target.value)} disabled={isMigrating} className={selectClass}>
+                <option value="">{migratableScripts.length ? 'Select a script to migrate...' : 'No web automation scripts in the repository'}</option>
+                {migratableScripts.map(script => (
+                  <option key={script.id} value={script.id}>
+                    {script.title || 'Untitled script'} — {script.framework || script.tool} / {script.language}{script.folderName ? ` (${script.folderName})` : ''}{script.isSaved === false ? ' [draft]' : ''}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" disabled={isMigrating} onClick={() => fileInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
+                  <Upload size={13} /> Files
+                </button>
+                <button type="button" disabled={isMigrating} onClick={() => folderInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
+                  <Folder size={13} /> Folder
+                </button>
+                <span className="text-[11px] text-slate-500 font-medium">{uploadLabel ? `${uploadLabel} • ${uploadedFiles.length} file(s)` : 'No files selected'}</span>
+                <input ref={fileInputRef} type="file" multiple className="hidden"
+                  onChange={e => { void readFiles(e.target.files, false); e.target.value = ''; }} />
+                <input ref={folderInputRef} type="file" multiple className="hidden"
+                  // @ts-ignore non-standard directory selection attributes
+                  webkitdirectory="true" directory="true"
+                  onChange={e => { void readFiles(e.target.files, true); e.target.value = ''; }} />
+              </div>
+            )}
+
+            {sourceFiles.length > 0 && (
+              <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                <FileCode size={12} /> {sourceFiles.length} source file(s): {sourceFiles.slice(0, 4).map(file => file.path).join(', ')}{sourceFiles.length > 4 ? ` +${sourceFiles.length - 4} more` : ''}
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Source framework</span>
+                <select value={sourceTool} onChange={e => { setSourceTool(e.target.value); resetResult(); }} disabled={isMigrating} className={selectClass}>
+                  {Array.from(new Set([sourceTool, ...MIGRATION_SOURCES])).map(tool => <option key={tool} value={tool}>{tool}</option>)}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Source language</span>
+                <select value={sourceLanguage} onChange={e => { setSourceLanguage(e.target.value); resetResult(); }} disabled={isMigrating} className={selectClass}>
+                  {Array.from(new Set([sourceLanguage, ...MIGRATION_LANGUAGES])).map(lang => <option key={lang} value={lang}>{lang}</option>)}
+                </select>
+              </label>
+            </div>
+          </section>
+
+          {/* Target */}
+          <section className="space-y-2.5">
+            <h3 className="text-[11px] font-black uppercase tracking-wider text-slate-600">2. Target framework</h3>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Framework</span>
+                <select value={targetTool} onChange={e => handleTargetTool(e.target.value)} disabled={isMigrating} className={selectClass}>
+                  {MIGRATION_TARGETS.map(target => <option key={target.tool} value={target.tool}>{target.tool}</option>)}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Language</span>
+                <select value={targetLanguage} onChange={e => { setTargetLanguage(e.target.value); resetResult(); }} disabled={isMigrating} className={selectClass}>
+                  {languagesForTarget(targetTool).map(lang => <option key={lang} value={lang}>{lang}</option>)}
+                </select>
+              </label>
+            </div>
+            {sameStack && (
+              <p className="text-[11px] font-bold text-amber-700 flex items-center gap-1.5"><AlertTriangle size={12} /> Source and target are the same. Choose a different target framework or language.</p>
+            )}
+            <label className="block space-y-1">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Migration instructions (optional)</span>
+              <textarea value={instructions} maxLength={1000} rows={2} disabled={isMigrating}
+                onChange={e => setInstructions(e.target.value)}
+                placeholder="e.g. 'Keep the Page Object Model', 'Use data-testid locators where the source uses ids'"
+                className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-violet-400 resize-none" />
+            </label>
+          </section>
+
+          {isMigrating && (
+            <div className="p-3 bg-violet-50 border border-violet-200 rounded-xl text-xs font-bold text-violet-800 flex items-center gap-2">
+              <Loader2 size={14} className="animate-spin" />
+              <span>{progress?.stage || 'Starting migration...'}</span>
+            </div>
+          )}
+
+          {/* Result */}
+          {result && (
+            <section className="space-y-3 border-t border-slate-100 pt-4">
+              <div className="flex flex-wrap items-center gap-2">
+                {result.missingTests.length === 0 && result.missingFiles.length === 0 ? (
+                  <span className="px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-[11px] font-black flex items-center gap-1.5">
+                    <CheckCircle2 size={13} /> Test flow preserved: {preserved}/{result.plan.tests.length} tests
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg text-[11px] font-black flex items-center gap-1.5">
+                    <AlertTriangle size={13} /> {preserved}/{result.plan.tests.length} tests preserved
+                  </span>
+                )}
+                <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg text-[11px] font-bold">{result.files.length} file(s) generated</span>
+                <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg text-[11px] font-bold">
+                  {result.plan.detectedSource.tool} ({result.plan.detectedSource.language}) → {targetTool} ({targetLanguage})
+                </span>
+              </div>
+              {(result.plan.detectedSource.tool.toLowerCase() !== sourceTool.toLowerCase() || result.plan.detectedSource.language.toLowerCase() !== sourceLanguage.toLowerCase()) && (
+                <p className="text-[11px] text-slate-600 flex items-start gap-1.5"><Info size={12} className="mt-0.5 shrink-0" /> The source code was detected as {result.plan.detectedSource.tool} ({result.plan.detectedSource.language}) and was converted from that.</p>
+              )}
+              {result.plan.summary && <p className="text-xs text-slate-700 leading-relaxed">{result.plan.summary}</p>}
+
+              {[
+                { title: 'Missing tests (not found in the migrated suite)', items: result.missingTests.map(test => `${test.sourceTitle} (${test.sourcePath})`), tone: 'text-rose-700' },
+                { title: 'Planned files not produced', items: result.missingFiles, tone: 'text-rose-700' },
+                { title: 'Source files not migrated', items: result.unmappedSources, tone: 'text-rose-700' },
+                { title: 'Not migrated 1:1 (review these)', items: Array.from(new Set([...result.unsupported, ...result.plan.risks])), tone: 'text-amber-700' },
+                { title: 'Key API conversions', items: result.plan.apiMappings, tone: 'text-slate-600' },
+              ].filter(group => group.items.length > 0).map(group => (
+                <div key={group.title}>
+                  <h4 className="text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">{group.title}</h4>
+                  <ul className={`list-disc list-inside text-[11px] space-y-0.5 ${group.tone}`}>
+                    {group.items.slice(0, 20).map((item, index) => <li key={index}>{item}</li>)}
+                  </ul>
+                </div>
+              ))}
+
+              <div>
+                <h4 className="text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">Migrated files</h4>
+                <div className="border border-slate-200 rounded-xl divide-y divide-slate-100">
+                  {result.files.map(file => (
+                    <div key={file.path}>
+                      <button type="button" onClick={() => setExpandedFile(expandedFile === file.path ? null : file.path)}
+                        className="w-full px-3 py-2 flex items-center gap-2 text-left text-[11px] font-mono font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">
+                        {expandedFile === file.path ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        {file.path}
+                      </button>
+                      {expandedFile === file.path && (
+                        <pre className="px-3 pb-3 text-[11px] leading-relaxed text-slate-800 bg-slate-50 overflow-x-auto max-h-72">{file.content}</pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+
+        <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-between gap-3">
+          <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
+            {result ? 'Added to the repository as a draft' : 'Charged once when the migration completes'}
+          </p>
+          <div className="flex gap-2">
+            <button type="button" onClick={handleClose} disabled={isMigrating} className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-black uppercase text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50">
+              {result ? 'Close' : 'Cancel'}
+            </button>
+            {result && draft ? (
+              <button type="button" onClick={() => { onMigrated(draft, result, true); resetResult(); onClose(); }}
+                className="px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-black uppercase flex items-center gap-1.5 cursor-pointer">
+                <CheckCircle2 size={14} /> Save to repository
+              </button>
+            ) : (
+              <button type="button" onClick={handleMigrate} disabled={!canMigrate}
+                className="px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-black uppercase flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+                {isMigrating ? <Loader2 size={14} className="animate-spin" /> : <ArrowLeftRight size={14} />}
+                {isMigrating ? 'Migrating...' : 'Migrate script'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

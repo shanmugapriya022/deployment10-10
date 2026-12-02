@@ -29,6 +29,7 @@ import {
   renameFolderInFirestore
 } from "./folderPersistenceService";
 import { filterDeletedScriptFiles, queueProjectBackupWrite, syncFolderReferences } from "./storageBackupService";
+import { saveAutomationScriptPayloads } from "./scriptPayloadStore";
 
 export {
   saveFolderToFirestore,
@@ -1679,6 +1680,16 @@ export const updateProjectFirestore = async (projectId: string, data: any, optio
       await saveScenariosToFirestore(projectId, completeScenarios, finalizedData.deletedItemIds || []);
       // Scenario records live in their own collection to avoid project-document size limits.
       finalizedData.scenarios = [];
+
+      // Full automation script code is stored outside the size-limited project
+      // document so a trimmed project copy can always be restored on any device.
+      if (Array.isArray(finalizedData.automationScripts) && finalizedData.automationScripts.length > 0) {
+        try {
+          await saveAutomationScriptPayloads(projectId, finalizedData.automationScripts, finalizedData.deletedItemIds || []);
+        } catch (payloadErr: any) {
+          console.warn('[ScriptPayloads] Could not store full script payloads:', payloadErr?.message || payloadErr);
+        }
+      }
       
       // Retain userStories in parent document and keep count synchronized
       if (finalizedData.userStories) {
@@ -1808,6 +1819,22 @@ export const updateProjectFirestore = async (projectId: string, data: any, optio
                   stepsCount: (f.steps || []).length
                 })),
                 apiWorkspaces: compactApiWorkspaces,
+                // API Testing scenarios are stored separately from the general
+                // scenarios collection. Preserve their display-critical fields
+                // during emergency project-document recovery as well.
+                apiScenarios: (finalizedData.apiScenarios || []).slice(0, 300).map((scenario: any) => ({
+                  id: scenario.id,
+                  scenarioId: scenario.scenarioId,
+                  title: typeof scenario.title === 'string' ? scenario.title.slice(0, 250) : '',
+                  type: scenario.type,
+                  description: typeof scenario.description === 'string' ? scenario.description.slice(0, 500) : '',
+                  expectedResults: typeof scenario.expectedResults === 'string' ? scenario.expectedResults.slice(0, 500) : '',
+                  moduleName: scenario.moduleName || 'API Testing',
+                  isApproved: scenario.isApproved,
+                  isApiScenario: true,
+                  appUrl: scenario.appUrl,
+                  createdAt: scenario.createdAt
+                })),
                 apiTestSuites: (finalizedData.apiTestSuites || []).map((suite: any) => ({
                   id: suite.id,
                   name: suite.name,

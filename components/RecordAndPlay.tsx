@@ -471,6 +471,8 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
   }, [project.id]);
 
   const [currentSteps, setCurrentSteps] = useState<RecordedStep[]>([]);
+  const [draggedStepId, setDraggedStepId] = useState<string | null>(null);
+  const [dragOverStepId, setDragOverStepId] = useState<string | null>(null);
   const [flowName, setFlowName] = useState('New Recording Flow');
   const [flowDescription, setFlowDescription] = useState('');
   const [refineInstructions, setRefineInstructions] = useState('');
@@ -856,10 +858,12 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
   const [editingStep, setEditingStep] = useState<RecordedStep | null>(null);
   const [newStepData, setNewStepData] = useState<{
     action: RecordedStep['action'];
+    assertionType: NonNullable<RecordedStep['assertionType']>;
     locator: string;
     value: string;
   }>({
     action: 'click',
+    assertionType: 'visible',
     locator: '',
     value: ''
   });
@@ -945,6 +949,30 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
   const [activePanel, setActivePanel] = useState<'steps' | 'script' | 'console'>('steps');
   const [mobileDisplayMode, setMobileDisplayMode] = useState<'real_emulator' | 'mirror'>('real_emulator');
   const [consoleLogs, setConsoleLogs] = useState<{type: string, message: string, timestamp: number, url: string}[]>([]);
+  const liveRecorderIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const appendConsoleLog = (entry: { type: string; message: string; timestamp?: number; url?: string }) => {
+    const timestamp = Number(entry.timestamp) || Date.now();
+    const normalizedMessage = String(entry.message || '').trim();
+    if (!normalizedMessage) return;
+    setConsoleLogs(prev => {
+      // The proxy page forwards logs with postMessage and the host also observes
+      // the same iframe console directly as a fallback. Avoid displaying the
+      // same event twice when both transports work.
+      const alreadyCaptured = prev.some(log =>
+        log.type === entry.type &&
+        log.message === normalizedMessage &&
+        log.url === String(entry.url || 'Browser') &&
+        Math.abs(log.timestamp - timestamp) < 750
+      );
+      if (alreadyCaptured) return prev;
+      return [...prev, {
+        type: String(entry.type || 'info'),
+        message: normalizedMessage,
+        timestamp,
+        url: String(entry.url || 'Browser')
+      }].slice(-500);
+    });
+  };
   const [enableDevTools, setEnableDevTools] = useState(true);
   const [tempRecordingName, setTempRecordingName] = useState('New Recording Flow');
   const [selectedBrowser, setSelectedBrowser] = useState<'Chrome' | 'Firefox' | 'Edge'>('Chrome');
@@ -3059,6 +3087,58 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     ]);
   };
 
+  const attachLiveIframeConsoleCapture = () => {
+    const frameWindow = liveRecorderIframeRef.current?.contentWindow as (Window & Record<string, any>) | null;
+    if (!frameWindow) return;
+
+    try {
+      const activeSession = sessionIdRef.current || '';
+      if (frameWindow.__automatiqaHostConsoleSession === activeSession) return;
+      frameWindow.__automatiqaHostConsoleSession = activeSession;
+      const iframeUrl = frameWindow.location.href;
+      const childConsole = frameWindow.console;
+      if (!childConsole) return;
+
+      (['log', 'info', 'debug', 'trace', 'warn', 'error'] as const).forEach(level => {
+        const original = childConsole[level];
+        if (typeof original !== 'function') return;
+        childConsole[level] = (...args: any[]) => {
+          const message = args.map(arg => {
+            if (arg instanceof Error) return arg.stack || `${arg.name}: ${arg.message}`;
+            if (typeof arg === 'string') return arg;
+            try { return JSON.stringify(arg); } catch { return String(arg); }
+          }).join(' ');
+          appendConsoleLog({ type: level === 'log' ? 'info' : level, message, timestamp: Date.now(), url: iframeUrl });
+          return original.apply(childConsole, args);
+        };
+      });
+
+      frameWindow.addEventListener('error', event => {
+        const errorEvent = event as ErrorEvent;
+        appendConsoleLog({
+          type: 'error',
+          message: errorEvent.message || 'Browser script error',
+          timestamp: Date.now(),
+          url: iframeUrl
+        });
+      });
+      frameWindow.addEventListener('unhandledrejection', event => {
+        const rejection = event as PromiseRejectionEvent;
+        const reason = rejection.reason;
+        appendConsoleLog({
+          type: 'error',
+          message: `Unhandled promise rejection: ${reason instanceof Error ? reason.message : String(reason)}`,
+          timestamp: Date.now(),
+          url: iframeUrl
+        });
+      });
+    } catch (error) {
+      // Cross-origin navigation or a browser security policy can prevent direct
+      // iframe access; the injected proxy script's postMessage bridge remains active.
+      console.debug('[RecordAndPlay] Direct iframe console bridge unavailable:', error);
+    }
+  };
+
   const activeScreenRef = useRef<string>('MainPage');
 
   const deriveScreenName = (url?: string, title?: string): string => {
@@ -3585,12 +3665,12 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         const log = e.data?.log;
         if (!log || typeof log.message !== 'string') return;
         if (log.sessionId && sessionIdRef.current && log.sessionId !== sessionIdRef.current) return;
-        setConsoleLogs(prev => [...prev, {
-          type: String(log.type || 'info'),
+        appendConsoleLog({
+          type: String(log.type || 'info') === 'log' ? 'info' : String(log.type || 'info'),
           message: log.message,
           timestamp: Number(log.timestamp) || Date.now(),
           url: String(log.url || e.origin || 'Browser')
-        }].slice(-500));
+        });
       }
     };
     window.addEventListener('message', handleMessage);
@@ -4497,7 +4577,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
 
   const handleOpenAddStepModal = (index?: number) => {
     setEditingStep(null);
-    setNewStepData({ action: 'click', locator: '', value: '' });
+    setNewStepData({ action: 'click', assertionType: 'visible', locator: '', value: '' });
     if (typeof index === 'number') {
       setInsertStepIndex(index);
     } else {
@@ -4525,7 +4605,41 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     });
   };
 
+  const handleReorderStep = (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId || searchQuery.trim()) return;
+
+    setCurrentSteps(prev => {
+      const visiblePlatform = prev.filter(step => (step.platform || 'web') === platform);
+      const sourceIndex = visiblePlatform.findIndex(step => step.id === sourceId);
+      const targetIndex = visiblePlatform.findIndex(step => step.id === targetId);
+      if (sourceIndex < 0 || targetIndex < 0) return prev;
+
+      const reorderedPlatform = [...visiblePlatform];
+      const [movedStep] = reorderedPlatform.splice(sourceIndex, 1);
+      const insertionIndex = reorderedPlatform.findIndex(step => step.id === targetId);
+      if (!movedStep || insertionIndex < 0) return prev;
+      reorderedPlatform.splice(insertionIndex, 0, movedStep);
+
+      let platformIndex = 0;
+      return prev.map(step => (step.platform || 'web') === platform
+        ? reorderedPlatform[platformIndex++]
+        : step
+      );
+    });
+  };
+
   const handleManualAddStep = () => {
+    const assertionType = newStepData.assertionType || 'visible';
+    if (newStepData.action === 'assertion') {
+      if (assertionType !== 'url' && !newStepData.locator.trim()) {
+        toast.error('Enter a locator for this assertion');
+        return;
+      }
+      if (['text', 'class', 'url'].includes(assertionType) && !newStepData.value.trim()) {
+        toast.error(`Enter the expected ${assertionType === 'url' ? 'URL' : assertionType}`);
+        return;
+      }
+    }
     const locator: UniversalLocator = {
       primary: { 
         type: 'css', 
@@ -4538,6 +4652,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     const newStep: RecordedStep = {
       id: Math.random().toString(36).substr(2, 9),
       action: newStepData.action,
+      ...(newStepData.action === 'assertion' ? { assertionType } : {}),
       locator,
       value: newStepData.value,
       screen: 'MainPage',
@@ -4557,7 +4672,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     }
 
     setIsAddStepModalOpen(false);
-    setNewStepData({ action: 'click', locator: '', value: '' });
+    setNewStepData({ action: 'click', assertionType: 'visible', locator: '', value: '' });
     toast.success('Manual step added');
   };
 
@@ -4622,6 +4737,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     setEditingStep(step);
     setNewStepData({
       action: (step.action || 'click') as any,
+      assertionType: step.assertionType || 'visible',
       locator: step.locator?.primary?.value || step.elementName || '',
       value: step.value || ''
     });
@@ -4631,11 +4747,24 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
   const handleUpdateStep = () => {
     if (!editingStep) return;
 
+    const assertionType = newStepData.assertionType || 'visible';
+    if (newStepData.action === 'assertion') {
+      if (assertionType !== 'url' && !newStepData.locator.trim()) {
+        toast.error('Enter a locator for this assertion');
+        return;
+      }
+      if (['text', 'class', 'url'].includes(assertionType) && !newStepData.value.trim()) {
+        toast.error(`Enter the expected ${assertionType === 'url' ? 'URL' : assertionType}`);
+        return;
+      }
+    }
+
     const updatedSteps = currentSteps.map(s => {
       if (s.id === editingStep.id) {
         return {
           ...s,
           action: newStepData.action,
+          assertionType: newStepData.action === 'assertion' ? assertionType : undefined,
           locator: {
             ...s.locator,
             primary: {
@@ -4665,7 +4794,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     setPlaybackFailureInfo(null);
     setIsAddStepModalOpen(false);
     setEditingStep(null);
-    setNewStepData({ action: 'click', locator: '', value: '' });
+    setNewStepData({ action: 'click', assertionType: 'visible', locator: '', value: '' });
     toast.success('Step updated and script saved');
   };
 
@@ -6051,13 +6180,14 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
       }
       if (action === 'assertion') {
         const assertionType = step.assertionType || 'visible';
-        if (assertionType === 'url') return `  // Assert current URL\n  expect(await driver.getUrl()).toBe("${String(step.value || '')}");`;
+        const expected = JSON.stringify(String(step.value || ''));
+        if (assertionType === 'url') return `  // Assert current URL\n  expect(await driver.getUrl()).toBe(${expected});`;
         const assertionCode = assertionType === 'hidden'
           ? 'expect(await el.isDisplayed()).toBe(false);'
           : assertionType === 'text'
-          ? `expect(await el.getText()).toBe("${String(step.value || '')}");`
+          ? `expect(await el.getText()).toBe(${expected});`
           : assertionType === 'class'
-          ? `expect(await el.getAttribute('class')).toContain("${String(step.value || '')}");`
+          ? `expect(await el.getAttribute('class')).toContain(${expected});`
           : 'expect(await el.isDisplayed()).toBe(true);';
         return `  // Assert ${safeElementName || locVal}\n  const el = await driver.elementByXPath("${locVal}");\n  ${assertionCode}`;
       }
@@ -6068,6 +6198,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     const locVal = String(primary?.value || '');
     const locExpr = structured ? toPlaywrightScript(structured) : (pw || (locVal ? `page.locator('${locVal.replace(/'/g, "\\'")}')` : `page.locator('body')`));
     const safeVal = String(step.value || '').replace(/'/g, "\\'");
+    const expectedValue = JSON.stringify(String(step.value || ''));
 
     if (action === 'navigate') {
       const navUrl = step.value || step.url || targetUrl || 'https://app.example.com';
@@ -6119,12 +6250,13 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     if (action === 'assertion') {
       const assertionType = step.assertionType || 'visible';
       if (assertionType === 'hidden') return `  await expect(${locExpr}).not.toBeVisible();`;
-      if (assertionType === 'text') return `  await expect(${locExpr}).toHaveText('${safeVal}');`;
+      if (assertionType === 'text') return `  await expect(${locExpr}).toHaveText(${expectedValue});`;
       if (assertionType === 'class') {
         const classPattern = safeVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return `  await expect(${locExpr}).toHaveClass(new RegExp('(?:^|\\\\s)${classPattern}(?:\\\\s|$)'));`;
+        const classTokenPattern = `(?:^|\\s)${classPattern}(?:\\s|$)`;
+        return `  await expect(${locExpr}).toHaveClass(new RegExp(${JSON.stringify(classTokenPattern)}));`;
       }
-      if (assertionType === 'url') return `  await expect(page).toHaveURL('${safeVal}');`;
+      if (assertionType === 'url') return `  await expect(page).toHaveURL(${expectedValue});`;
       return `  await expect(${locExpr}).toBeVisible();`;
     }
     return `  // Action: ${action} on ${locVal || ''}`;
@@ -8381,7 +8513,9 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                 <div className="flex-1 bg-white relative">
                   <iframe 
                     id="qa-recorder-live-iframe"
+                    ref={liveRecorderIframeRef}
                     src={targetUrl ? `/api/proxy?url=${encodeURIComponent(targetUrl)}${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}` : undefined}
+                    onLoad={attachLiveIframeConsoleCapture}
                     className="w-full h-full border-none"
                     title="Recorder Iframe"
                     allow="clipboard-read; clipboard-write; autoplay; fullscreen"
@@ -8488,16 +8622,51 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                     {filteredSteps.map((step, index) => (
                       <motion.div 
                         key={step.id || `step-${index}`} 
+                        onDragOver={(event) => {
+                          if (!draggedStepId || searchQuery.trim()) return;
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = 'move';
+                          setDragOverStepId(step.id);
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          const sourceId = event.dataTransfer.getData('text/plain') || draggedStepId;
+                          if (sourceId) handleReorderStep(sourceId, step.id);
+                          setDraggedStepId(null);
+                          setDragOverStepId(null);
+                        }}
                         initial={{ opacity: 0, y: 10 }}
-                        animate={{ opacity: 1, y: 0 }}
+                        animate={{ opacity: draggedStepId === step.id ? 0.45 : step.skipped ? 0.5 : 1, y: 0 }}
                         exit={{ opacity: 0, scale: 0.95 }}
-                        className={`p-4 bg-slate-900 border border-slate-800 rounded-xl hover:border-indigo-500/50 transition-all group flex flex-col gap-3 ${step.skipped ? 'opacity-50 grayscale' : ''}`}
+                        className={`p-4 bg-slate-900 border rounded-xl hover:border-indigo-500/50 transition-all group flex flex-col gap-3 ${dragOverStepId === step.id ? 'border-indigo-400 ring-2 ring-indigo-500/30' : 'border-slate-800'} ${step.skipped ? 'opacity-50 grayscale' : ''}`}
                       >
                         <div className="flex items-start justify-between">
                           <div className="flex items-center gap-3">
                             <div className="w-6 h-6 bg-indigo-600/20 text-indigo-400 rounded flex items-center justify-center text-[10px] font-black border border-indigo-500/20">
                               {index + 1}
                             </div>
+                            <button
+                              type="button"
+                              draggable={!searchQuery.trim() && Boolean(step.id)}
+                              onDragStart={(event) => {
+                                if (searchQuery.trim() || !step.id) {
+                                  event.preventDefault();
+                                  return;
+                                }
+                                event.dataTransfer.effectAllowed = 'move';
+                                event.dataTransfer.setData('text/plain', step.id);
+                                setDraggedStepId(step.id);
+                              }}
+                              onDragEnd={() => {
+                                setDraggedStepId(null);
+                                setDragOverStepId(null);
+                              }}
+                              className={`p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-indigo-500/10 ${searchQuery.trim() ? 'cursor-not-allowed opacity-40' : 'cursor-grab active:cursor-grabbing'}`}
+                              title={searchQuery.trim() ? 'Clear the step filter before reordering' : 'Drag to reorder this step'}
+                              aria-label={`Drag to reorder step ${index + 1}`}
+                            >
+                              <GripVertical size={16} />
+                            </button>
                             <div className={`p-1.5 rounded-lg border ${
                               step.action === 'click' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' :
                               step.action === 'fill' ? 'bg-blue-500/10 text-blue-400 border-blue-500/20' :
@@ -8640,9 +8809,6 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                             >
                               <Trash2 size={14} />
                             </button>
-                            <div className="p-1.5 text-slate-600 hover:text-slate-400 transition-colors" title={`Step ${index + 1}`}>
-                              <GripVertical size={14} />
-                            </div>
                           </div>
                         </div>
 
@@ -10422,19 +10588,48 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                     value={newStepData.locator || ''}
                     onChange={(e) => setNewStepData({ ...newStepData, locator: e.target.value })}
                     className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold outline-none focus:ring-4 ring-indigo-50/10 transition-all"
-                    placeholder="e.g., #login-button or //button[text()='Login']"
+                    disabled={newStepData.action === 'assertion' && newStepData.assertionType === 'url'}
+                    placeholder={newStepData.action === 'assertion' && newStepData.assertionType === 'url' ? 'Not needed for URL assertions' : "e.g., #login-button or //button[text()='Login']"}
                   />
                 </div>
 
-                {(newStepData.action === 'fill' || newStepData.action === 'assertion' || newStepData.action === 'navigate') && (
+                {newStepData.action === 'assertion' && (
                   <div>
-                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">Value</label>
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">Assertion</label>
+                    <select
+                      value={newStepData.assertionType || 'visible'}
+                      onChange={(e) => setNewStepData({ ...newStepData, assertionType: e.target.value as NonNullable<RecordedStep['assertionType']> })}
+                      className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold outline-none focus:ring-4 ring-indigo-50/10 transition-all appearance-none"
+                    >
+                      <option value="visible">Visible / displayed (isDisplayed, toBeVisible)</option>
+                      <option value="hidden">Not visible (toBeHidden)</option>
+                      <option value="text">Text matches (toHaveText)</option>
+                      <option value="class">Has class (toHaveClass)</option>
+                      <option value="url">URL matches (toHaveURL)</option>
+                    </select>
+                    <p className="mt-2 ml-2 text-[11px] text-slate-500">
+                      {newStepData.assertionType === 'url'
+                        ? 'Checks the current page URL.'
+                        : newStepData.assertionType === 'visible' || newStepData.assertionType === 'hidden'
+                        ? 'Checks element visibility and waits for the expected state during playback.'
+                        : `Checks the element's expected ${newStepData.assertionType === 'text' ? 'text' : 'CSS class'} during playback.`}
+                    </p>
+                  </div>
+                )}
+
+                {(newStepData.action === 'fill' || newStepData.action === 'navigate' || (newStepData.action === 'assertion' && ['text', 'class', 'url'].includes(newStepData.assertionType))) && (
+                  <div>
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">
+                      {newStepData.action === 'assertion'
+                        ? newStepData.assertionType === 'url' ? 'Expected URL' : `Expected ${newStepData.assertionType === 'text' ? 'Text' : 'Class'}`
+                        : 'Value'}
+                    </label>
                     <input 
                       type="text"
                       value={newStepData.value || ''}
                       onChange={(e) => setNewStepData({ ...newStepData, value: e.target.value })}
                       className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold outline-none focus:ring-4 ring-indigo-50/10 transition-all"
-                      placeholder={newStepData.action === 'navigate' ? 'https://example.com' : 'Enter value...'}
+                      placeholder={newStepData.action === 'navigate' || (newStepData.action === 'assertion' && newStepData.assertionType === 'url') ? 'https://example.com' : 'Enter expected value...'}
                     />
                   </div>
                 )}

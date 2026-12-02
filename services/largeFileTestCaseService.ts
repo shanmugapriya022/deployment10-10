@@ -8,6 +8,7 @@ import { worksheetToCsv } from "../utils/spreadsheetUtils";
 import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import { centralRateController, aiJobManager, classifyGeminiError, getGeminiClient, AI_CONFIG, logAIOperation } from "./centralGeminiService";
 import { logger } from "./appLogger";
+import { InstructionAnalysis, buildInstructionDirectiveText } from "../utils/instructionAnalysis";
 
 export interface LargeFileConfig {
   MAX_UPLOAD_SIZE: number;
@@ -71,6 +72,7 @@ export interface ParentTestCaseJob {
   createdAt: string;
   updatedAt: string;
   mergedScenarios?: any[];
+  creditResult?: { logRecord?: any; plan?: any };
 }
 
 export interface ChildTestCaseChunk {
@@ -554,7 +556,8 @@ async function processSingleChunkWithRetry(
   jobId: string,
   chunk: DocumentChunk,
   loginContext?: string,
-  aiInstructions?: string
+  aiInstructions?: string,
+  instructionAnalysis?: InstructionAnalysis | null
 ): Promise<any[]> {
   const chunkId = `chunk_${chunk.chunkIndex}`;
   const chunkDocRef = adminDb?.collection("ai_testcase_jobs").doc(jobId).collection("chunks").doc(chunkId);
@@ -595,11 +598,17 @@ SOURCE-OF-TRUTH REQUIREMENTS:
 - Keep coverage limited to the document: no duplicate, boilerplate, speculative, or unrelated tests. Prefer the minimum complete set, not an arbitrary fixed number.
 - This is section ${chunk.chunkIndex + 1} of ${chunk.totalChunks}. Analyze all of its content, not just its opening paragraphs. Do not omit requirements because they appear near the end.
 
-${aiInstructions ? `========================================
+${instructionAnalysis ? `${buildInstructionDirectiveText(instructionAnalysis)}
+${instructionAnalysis.requestedCount ? `The requested count applies to the WHOLE document, which is split into ${chunk.totalChunks} section(s). From this section return at most ${instructionAnalysis.requestedCount} of the most relevant test cases; the final set is selected after all sections are processed.\n` : ""}${instructionAnalysis.fieldsSpecified ? `FIELD OUTPUT: every test case object MUST include a "fields" object containing exactly these keys and nothing else: ${instructionAnalysis.fields.map(field => `"${field.key}" (${field.valueType === "list" ? "array of strings" : "string"}: ${field.meaning || field.label})`).join(", ")}. Keep "title" filled for traceability; only the "fields" object is shown to the user.\n` : ""}
+` : aiInstructions ? `========================================
 CRITICAL SPECIFIC QA INSTRUCTIONS / REFINE DIRECTIVES:
 ========================================
 ${aiInstructions}
-MANDATORY: You MUST strictly adhere to and incorporate all SPECIFIC QA INSTRUCTIONS / REFINE DIRECTIVES above into the generated scenarios and test cases.
+MANDATORY INSTRUCTION PRIORITY:
+- Treat these instructions as binding for this generation, including requested scope, count, test types, exclusions, and format.
+- They override generic coverage defaults in this prompt wherever they differ. Do not add categories or cases the user explicitly excluded.
+- Keep generated cases grounded in the source document and directly relevant to the requested scope; do not invent unsupported product behavior.
+You MUST strictly adhere to and incorporate all SPECIFIC QA INSTRUCTIONS / REFINE DIRECTIVES above into the generated scenarios and test cases.
 ========================================
 
 ` : ""}${chunk.fullChunkText}
@@ -777,7 +786,8 @@ export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: s
           steps: Array.isArray(tc.steps) ? tc.steps : [tc.steps || "Execute verification step"],
           expectedResult: tc.expectedResult || sc.expectedResults || "Success confirmation",
           status: "Draft",
-          type: sc.type || "Functional"
+          type: sc.type || "Functional",
+          ...(tc.fields && typeof tc.fields === "object" ? { fields: tc.fields } : {})
         }))
       : [
           {
@@ -826,8 +836,10 @@ export async function executeLargeFileTestCaseJob(
   options: {
     loginContext?: string;
     aiInstructions?: string;
+    instructionAnalysis?: InstructionAnalysis | null;
     onProgress?: (progress: { completed: number; total: number; stage: string }) => void;
-    onCompleteCreditDeduction?: (parentJob: ParentTestCaseJob) => Promise<void>;
+    // May return { logRecord, plan } so the client can refresh its balance.
+    onCompleteCreditDeduction?: (parentJob: ParentTestCaseJob) => Promise<any>;
   } = {}
 ): Promise<any[]> {
   const totalChunks = chunks.length;
@@ -870,7 +882,8 @@ export async function executeLargeFileTestCaseJob(
           jobId,
           chunk,
           options.loginContext,
-          options.aiInstructions
+          options.aiInstructions,
+          options.instructionAnalysis
         );
         allChunkResults.push(chunkScenarios);
         completedCount++;
@@ -916,14 +929,16 @@ export async function executeLargeFileTestCaseJob(
     // Deduct project credit ONCE upon successful completion (idempotent)
     try {
       const parentData = await getJobRecord(adminDb, jobId);
+      let creditResult: any = undefined;
       if (parentData && !parentData.creditDeducted && options.onCompleteCreditDeduction) {
-        await options.onCompleteCreditDeduction(parentData as ParentTestCaseJob);
+        creditResult = await options.onCompleteCreditDeduction(parentData as ParentTestCaseJob);
       }
       await updateJobState({
         status: "COMPLETED",
         completedChunks: completedCount,
         failedChunks: failedCount,
         creditDeducted: true,
+        ...(creditResult ? { creditResult } : {}),
         stage: "Test cases generated successfully.",
         mergedScenarios
       });

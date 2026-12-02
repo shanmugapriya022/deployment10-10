@@ -51,9 +51,15 @@ import {
   Plus,
   GitBranch,
   Send,
-  CheckCircle
+  CheckCircle,
+  ArrowLeftRight
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { ScriptMigrationModal } from './ScriptMigrationModal';
+import type { MigrationResult } from '../services/scriptMigrationService';
+import { buildSuiteMarkdown } from '../utils/scriptMigration';
+import { loadAutomationScriptPayloads, restoreScriptPayloads } from '../services/scriptPayloadStore';
+import type { ScriptPayload } from '../utils/scriptPayload';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import {
@@ -1438,16 +1444,29 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
   }, [project.scenarios]);
 
   // Saved automation scripts
+  // Full script code stored outside the size-limited project document. Applied
+  // here as well as at app load, so a later project refresh carrying a trimmed
+  // copy can never reach the repository view, copy, download or execution.
+  const [scriptPayloads, setScriptPayloads] = useState<Map<string, ScriptPayload>>(() => new Map());
+  useEffect(() => {
+    let cancelled = false;
+    loadAutomationScriptPayloads(project.id)
+      .then(payloads => { if (!cancelled) setScriptPayloads(payloads); })
+      .catch(err => console.warn('[ScriptGenerator] Script payload load notice:', err));
+    return () => { cancelled = true; };
+  }, [project.id]);
+
   const savedScripts = useMemo(() => {
     const deletedIds = getDeletedIds(project.id);
-    return (project.automationScripts || []).filter(s => {
+    const visible = (project.automationScripts || []).filter(s => {
       // Exclude scripts originating from Record & Play or Video Flows
       if (s.source === 'record_play' || s.source === 'upload_video' || Boolean(s.videoFlowId)) return false;
       // Only exclude if the script itself was explicitly deleted in Script Generator
       if (deletedIds.has(s.id) || deletedIds.has(s.id.toLowerCase())) return false;
       return true;
     });
-  }, [project.automationScripts]);
+    return restoreScriptPayloads(visible, scriptPayloads);
+  }, [project.automationScripts, scriptPayloads]);
 
   // All scripts in repository (both unsaved generated drafts and saved scripts)
   const allArtifacts = useMemo(() => {
@@ -1468,6 +1487,89 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
     return [...validUnsaved, ...validSaved];
   }, [unsavedScripts, savedScripts]);
+
+  // ---------------------------------------------------------------------------
+  // Script Migration (convert a suite from one framework to another)
+  // ---------------------------------------------------------------------------
+  const [isMigrationOpen, setIsMigrationOpen] = useState(false);
+
+  // Migration is one user action: check before any AI work, charge once after
+  // the whole plan + conversion + verification completes (AI calls skip charging).
+  const handleMigrationCreditCheck = async () => {
+    const permission = await canPerformAction(project.id, 'automation_script_generation', 'analysis', project.name);
+    if (!permission.allowed) {
+      toast.error(permission.reason || 'Project credits exhausted. Please subscribe to continue.');
+      return false;
+    }
+    return true;
+  };
+
+  const handleMigrationCharge = async () => {
+    const creditResult = await deductProjectCredits(
+      project.id,
+      'automation_script_generation',
+      'analysis',
+      { name: user.name, email: user.email },
+      { projectName: project.name, details: 'Script Migration' }
+    );
+    if (!creditResult.success) toast.error(creditResult.error || 'Unable to deduct credits for script migration.');
+    return Boolean(creditResult.success);
+  };
+
+  const buildMigratedDraft = ({ result, sourceScript, sourceLabel, source, target }: {
+    result: MigrationResult;
+    sourceScript: AutomationScript | null;
+    sourceLabel: string;
+    source: { tool: string; language: string };
+    target: { tool: string; language: string };
+  }): AutomationScript => ({
+    id: `migrated-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: `${sourceLabel} (${target.tool} ${target.language})`,
+    description: `Migrated from ${source.tool} (${source.language}) to ${target.tool} (${target.language}). ${result.plan.summary}`.trim(),
+    tool: target.tool,
+    framework: target.tool,
+    language: target.language,
+    content: buildSuiteMarkdown(result.files),
+    files: result.files,
+    createdAt: new Date().toISOString(),
+    // Keep traceability to the original test cases and target application.
+    testCaseIds: sourceScript?.testCaseIds,
+    testCaseTitles: sourceScript?.testCaseTitles,
+    testCases: sourceScript?.testCases,
+    appUrl: sourceScript?.appUrl,
+    isApproved: false,
+    source: 'script_generator',
+    platform: 'web',
+    folderId: sourceScript?.folderId || 'migrated-scripts',
+    folderName: sourceScript?.folderName || 'Migrated Scripts',
+    isSaved: false,
+    isImported: Boolean(sourceScript?.isImported),
+    migratedFrom: { scriptId: sourceScript?.id, title: sourceLabel, tool: source.tool, language: source.language },
+    migrationReport: {
+      summary: result.plan.summary,
+      sourceTestCount: result.plan.tests.length,
+      preservedTestCount: result.plan.tests.length - result.missingTests.length,
+      missingTests: result.missingTests.map(test => test.sourceTitle),
+      unsupported: Array.from(new Set([...result.unsupported, ...result.plan.risks])),
+      migratedAt: new Date().toISOString()
+    }
+  });
+
+  const handleMigrated = (draft: AutomationScript, _result: MigrationResult, openSave: boolean) => {
+    // Add the paid result as a draft immediately so closing the dialog never loses it.
+    setUnsavedScripts(prev => (prev.some(script => script.id === draft.id) ? prev : [draft, ...prev]));
+    if (!openSave) {
+      void logActivity(user.email, user.name, `Migrated script "${draft.migratedFrom?.title}" from ${draft.migratedFrom?.tool} to ${draft.tool} ${draft.language} (Pending Save)`, project.id, project.name);
+      return;
+    }
+    setSelectedRepositoryFolder('ALL');
+    setArtifactFilter('');
+    setActiveTab(draft.isImported ? 'imported' : 'scripts');
+    handleOpenSaveModal(draft);
+    setTimeout(() => {
+      document.getElementById('automation-repository-section')?.scrollIntoView({ behavior: 'smooth' });
+    }, 100);
+  };
 
   const mergeableScripts = useMemo(() => {
     const scriptsById = new Map(allArtifacts.map(script => [script.id, script]));
@@ -2837,6 +2939,24 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
         return;
       }
 
+      // Capture the target page's real interactive elements so locators are
+      // built from the actual DOM. Non-fatal: generation continues without it.
+      if (targetUrl && targetUrl.trim() && toolToUse !== 'Appium') {
+        try {
+          const inventoryRes = await fetch('/api/automation/locator-inventory', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: targetUrl.trim() })
+          });
+          const inventory = await inventoryRes.json();
+          if (inventory?.success && Array.isArray(inventory.elements) && inventory.elements.length > 0) {
+            contextPayload.locatorInventory = inventory.elements;
+          }
+        } catch (inventoryErr) {
+          console.warn('[ScriptGenerator] Locator inventory capture notice:', inventoryErr);
+        }
+      }
+
       const generatedCode = await generateAutomationScript(
         enrichedTargetCases,
         { tool: toolToUse, language: selectedLanguage },
@@ -3227,14 +3347,44 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       // Filter against any previously deleted file paths
       const existingFiles: AutomationScriptFile[] = filterDeletedScriptFiles(rawExistingFiles, priorDeletedPaths);
 
+      // Honor explicit file-scoped requests such as "update only one .env file".
+      // Pick the active matching file, then the root .env, then the first match.
+      const promptLower = prompt.toLowerCase();
+      const onlyScopeRequested = /\bonly\b/i.test(prompt);
+      const normalizeScriptPath = (filePath: string) => filePath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      const promptMentionedFiles = onlyScopeRequested
+        ? existingFiles.filter(file => {
+            const normalizedPath = normalizeScriptPath(file.path);
+            const baseName = normalizedPath.split('/').pop() || normalizedPath;
+            return promptLower.includes(normalizedPath) || promptLower.includes(baseName);
+          })
+        : [];
+      const asksForOneFile = /\b(?:one|single|1)\b/i.test(prompt);
+      let scopedFiles = promptMentionedFiles;
+      if (asksForOneFile && scopedFiles.length > 1) {
+        const activePath = normalizeScriptPath(activeScriptFile[scriptId] || '');
+        const selected = scopedFiles.find(file => normalizeScriptPath(file.path) === activePath)
+          || scopedFiles.find(file => normalizeScriptPath(file.path) === '.env')
+          || scopedFiles[0];
+        scopedFiles = selected ? [selected] : [];
+      }
+      const isFileScopeRestricted = scopedFiles.length > 0;
+      const scopedPathKeys = new Set(scopedFiles.map(file => normalizeScriptPath(file.path)));
+
+      if (onlyScopeRequested && /(?:^|[^\w])\.env(?:$|[^\w])/.test(promptLower) && scopedFiles.length === 0) {
+        throw new Error('The generated suite has no existing .env file to refine. No files were changed.');
+      }
+
       // 2. Prepare intelligent content for AI refinement
       // If the suite has many files (e.g. 135 files), avoid sending a 100,000+ char raw payload
       // Send manifest + relevant files so Gemini can accurately refine without truncation
       let contentToSend = '';
       if (existingFiles.length > 0) {
-        if (existingFiles.length > 15) {
-          const promptLower = prompt.toLowerCase();
-          const manifestList = existingFiles.map(f => `- ${f.path}`).join('\n');
+        const manifestList = existingFiles.map(f => `- ${f.path}`).join('\n');
+        if (isFileScopeRestricted) {
+          contentToSend = `PROJECT MANIFEST (${existingFiles.length} files; preserve all files except the explicitly scoped target):\n${manifestList}\n\n` +
+            `ONLY FILE(S) IN SCOPE:\n${scopedFiles.map(f => `### \`${f.path}\`\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n')}`;
+        } else if (existingFiles.length > 15) {
           
           // Find most relevant files for this prompt
           const relevantFiles = existingFiles.filter(f => {
@@ -3266,17 +3416,39 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
       if (refinedCode) {
         // 3. Detect any files that were requested to be removed or confirmed as deleted
-        const detectedDeletions = detectRemovedFilesFromRefinement(prompt, refinedCode, existingFiles);
+        const detectedDeletions = detectRemovedFilesFromRefinement(prompt, refinedCode, existingFiles)
+          .filter(filePath => !isFileScopeRestricted || scopedPathKeys.has(normalizeScriptPath(filePath)));
         const allDeletedFilePaths = Array.from(new Set([
           ...priorDeletedPaths,
           ...detectedDeletions
         ]));
 
         // 4. Parse newly refined files from AI response and filter out any deleted files
+        const parsedRefinementFiles = parseScriptIntoFiles(refinedCode, script.tool, script.language);
+        if (isFileScopeRestricted) {
+          const responseLines = refinedCode.split(/\r?\n/);
+          const hasExplicitFileSection = scopedFiles.some(file => responseLines.some((line, index) => {
+            const headerPath = line.trim()
+              .replace(/^#{1,6}\s*/, '')
+              .replace(/^\*\*\s*/, '')
+              .replace(/\*\*\s*$/, '')
+              .replace(/^File\s*:?\s*/i, '')
+              .replace(/[`"']/g, '')
+              .trim();
+            return normalizeScriptPath(headerPath) === normalizeScriptPath(file.path) &&
+              responseLines.slice(index + 1, index + 3).some(nextLine => nextLine.trim().startsWith('```'));
+          }));
+          if (!hasExplicitFileSection) {
+            throw new Error(`The AI did not return an explicitly labeled file for the requested scope (${scopedFiles.map(file => file.path).join(', ')}). No files were changed.`);
+          }
+        }
         const newlyRefinedFiles = filterDeletedScriptFiles(
-          parseScriptIntoFiles(refinedCode, script.tool, script.language),
+          parsedRefinementFiles.filter(file => !isFileScopeRestricted || scopedPathKeys.has(normalizeScriptPath(file.path))),
           allDeletedFilePaths
         );
+        if (isFileScopeRestricted && newlyRefinedFiles.length === 0) {
+          throw new Error(`The AI returned no changes for the requested file scope (${scopedFiles.map(file => file.path).join(', ')}). No files were changed.`);
+        }
 
         // 5. Extract explanation / summary of refined changes from text before code fences
         let summaryText = '';
@@ -5838,6 +6010,25 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
           <button
             type="button"
+            onClick={() => setIsMigrationOpen(true)}
+            className="px-4 py-2.5 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer shadow-2xs"
+            title="Convert a script from one framework to another (e.g. Selenium or Cypress to Playwright)"
+          >
+            <ArrowLeftRight size={14} className="text-violet-600" />
+            SCRIPT MIGRATION
+          </button>
+          <ScriptMigrationModal
+            isOpen={isMigrationOpen}
+            onClose={() => setIsMigrationOpen(false)}
+            scripts={allArtifacts}
+            onBeforeMigrate={handleMigrationCreditCheck}
+            onChargeMigration={handleMigrationCharge}
+            onMigrated={handleMigrated}
+            buildDraft={buildMigratedDraft}
+          />
+
+          <button
+            type="button"
             onClick={handleGenerateScript}
             disabled={isGenerating}
             className="px-5 py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-black rounded-xl text-xs uppercase tracking-wider transition-all shadow-md flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -6190,6 +6381,14 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
                         {isDraft && (
                           <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-300">
                             Draft • Unsaved
+                          </span>
+                        )}
+                        {script.contentIncomplete && (
+                          <span
+                            className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-rose-50 text-rose-700 border border-rose-200"
+                            title="Part of this script's code was lost by an older storage version and could not be recovered. Regenerate or re-import it before running."
+                          >
+                            Incomplete code • Regenerate
                           </span>
                         )}
                         {script.isImported && (

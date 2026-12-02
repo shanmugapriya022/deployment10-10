@@ -22,6 +22,16 @@ export const getWorkspaceEmailError = (value: string): string => {
   return '';
 };
 
+export const isCorporateEmailAddress = (value: string, allowedDomains: string[] = DEFAULT_COMPANY_EMAIL_DOMAINS): boolean => {
+  const email = String(value || '').trim().toLowerCase();
+  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) return false;
+  const domain = email.slice(email.lastIndexOf('@') + 1);
+  const validDomain = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain);
+  const normalizedAllowlist = allowedDomains.map(item => item.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
+  return validDomain && !PERSONAL_EMAIL_DOMAINS.has(domain) &&
+    (normalizedAllowlist.length === 0 || normalizedAllowlist.includes(domain));
+};
+
 export const DEFAULT_USER_APPROVAL_ADMINS = [
   'sowbarnya@qaoncloud.com',
   'shanmugapriya@qaoncloud.com'

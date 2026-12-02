@@ -39,7 +39,7 @@ import { logActivity } from '../services/activityService';
 import { addDeletedIds, getDeletedIds } from '../services/projectService';
 import { formatAcceptanceCriteria } from '../services/apiUtils';
 import { JiraUserStoryExportModal } from './JiraUserStoryExportModal';
-import { generateUserStoriesFromDoc, generateFallbackUserStories, isNonFunctionalMetadataTitle, ensureCompleteUserStory } from '../geminiService';
+import { generateUserStoriesFromDoc, extractRequestedUserStoryCount, isNonFunctionalMetadataTitle } from '../geminiService';
 import { parseDocumentFile } from '../utils/docParser';
 import { ScreenshotUploader, ScreenshotFile } from './ScreenshotUploader';
 import { ScreenshotGallery } from './ScreenshotGallery';
@@ -647,36 +647,17 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
         }
       }
 
-      // If storiesToProcess is empty, generate contextual requirement-derived stories
-      if (!Array.isArray(storiesToProcess) || storiesToProcess.length === 0) {
-        storiesToProcess = generateFallbackUserStories(
-          selectedFile?.name,
-          extractedDocText,
-          additionalContext,
-          screenshots
-        );
-      } else if (storiesToProcess.length === 1 && (screenshots.length > 0 || selectedFile || (extractedDocText && extractedDocText.length > 30))) {
-        // When user creates stories with Refine Instructions alongside a BRD or screenshots,
-        // ensure the screenshot/BRD content is NEVER ignored and multiple relevant stories are generated.
-        const fallbackStories = generateFallbackUserStories(
-          selectedFile?.name,
-          extractedDocText,
-          additionalContext,
-          screenshots
-        );
-        if (Array.isArray(fallbackStories) && fallbackStories.length > 1) {
-          const existingSummaryLower = (storiesToProcess[0]?.summary || '').toLowerCase();
-          const extraStories = fallbackStories.filter((fs: any) => {
-            const fsLower = (fs?.summary || '').toLowerCase();
-            return fsLower && !existingSummaryLower.includes(fsLower) && !fsLower.includes(existingSummaryLower);
-          });
-          if (extraStories.length > 0) {
-            storiesToProcess = [...storiesToProcess, ...extraStories];
-          } else {
-            storiesToProcess = fallbackStories;
-          }
-        }
+      storiesToProcess = storiesToProcess.filter((story: any) =>
+        Boolean(String(story?.summary || story?.title || '').trim()) &&
+        Boolean(String(story?.description || story?.userStory || '').trim()) &&
+        Boolean(String(story?.acceptanceCriteria || story?.acceptance_criteria || '').trim())
+      );
+      if (storiesToProcess.length === 0) {
+        throw new Error('The AI did not return complete, input-grounded user stories. Review the requirements and retry.');
       }
+
+      const requestedStoryCount = extractRequestedUserStoryCount(additionalContext);
+      if (requestedStoryCount) storiesToProcess = storiesToProcess.slice(0, requestedStoryCount);
 
       if (Array.isArray(storiesToProcess) && storiesToProcess.length > 0) {
         // 1. Create primary input document story
@@ -716,16 +697,14 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
 
         // 2. Map generated stories
         const generatedStories: UserStory[] = storiesToProcess.map((story: any, idx: number) => {
-          const completed = ensureCompleteUserStory({
-            summary: story.summary || story.title || 'User Story Summary',
-            description: story.description || story.userStory || story.summary || '',
-            acceptanceCriteria: story.acceptanceCriteria || story.acceptance_criteria || ''
-          });
+          const summary = String(story.summary || story.title).trim();
+          const description = String(story.description || story.userStory).trim();
+          const acceptanceCriteria = formatAcceptanceCriteria(String(story.acceptanceCriteria || story.acceptance_criteria).trim());
 
           // If stories match a specific screenshot by index or name, associate relevant screenshot
-          let matchedScreenshot = screenshots.length > 0 ? screenshots[idx % screenshots.length] : undefined;
-          if (screenshots.length > 0 && completed.summary) {
-            const summaryLower = completed.summary.toLowerCase();
+          let matchedScreenshot: ScreenshotFile | undefined;
+          if (screenshots.length > 0 && summary) {
+            const summaryLower = summary.toLowerCase();
             const found = screenshots.find(s => {
               const nameClean = s.name.replace(/\.[a-zA-Z0-9]+$/, '').toLowerCase();
               return nameClean.length > 2 && summaryLower.includes(nameClean);
@@ -733,16 +712,16 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
             if (found) matchedScreenshot = found;
           }
 
-          const matchedUrls = matchedScreenshot 
+          const matchedUrls = matchedScreenshot
             ? [matchedScreenshot.previewUrl || (matchedScreenshot.data?.startsWith('data:') || matchedScreenshot.data?.startsWith('http') ? matchedScreenshot.data : `data:${matchedScreenshot.mimeType || 'image/png'};base64,${matchedScreenshot.data}`)]
-            : (screenshots.length > 0 ? [screenshotUrls[idx % screenshotUrls.length]] : undefined);
+            : (screenshots.length > 0 ? screenshotUrls : undefined);
 
           return {
             id: `US-${Date.now()}-${idx + 1}`,
             storyId: `US-00${idx + 1}`,
-            summary: completed.summary,
-            description: completed.description,
-            acceptanceCriteria: completed.acceptanceCriteria,
+            summary,
+            description,
+            acceptanceCriteria,
             createdAt: new Date().toISOString(),
             screenshots: matchedScreenshot ? [matchedScreenshot] : (screenshots.length > 0 ? [...screenshots] : undefined),
             attachments: matchedUrls || (screenshots.length > 0 ? screenshotUrls : undefined)

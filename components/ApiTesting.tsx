@@ -14,7 +14,7 @@ import { generateUniqueFolderId } from '../utils/idGenerator';
 interface ApiTestingProps {
   project: Project;
   user: User;
-  onUpdateProject: (p: Project) => void;
+  onUpdateProject: (p: Project) => void | Promise<void>;
 }
 
 type ActionType = 'create-collection' | 'create-folder' | 'create-request' | 'rename-workspace' | 'rename-collection' | 'rename-folder' | 'rename-request';
@@ -1400,21 +1400,26 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
         apiScenarios: [...newTestScenarios, ...existingApiScenarios]
       };
 
-      onUpdateProject(fullUpdatedProject);
+      // Wait for the project persistence path before reporting success. The
+      // scenarios are also backed up locally below, but an unawaited Firestore
+      // write could otherwise be overtaken by a later project snapshot.
+      await onUpdateProject(fullUpdatedProject);
 
       try {
         localStorage.setItem(`automatiqa_project_backup_${latestProj.id}`, JSON.stringify(fullUpdatedProject));
       } catch (e) {}
 
       if (typeof fetch !== 'undefined') {
-        fetch(`/api/projects/backup/${latestProj.id}`, {
+        await fetch(`/api/projects/backup/${latestProj.id}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: latestProj.id,
             ...fullUpdatedProject
           })
-        }).catch(() => {});
+        }).catch((backupErr) => {
+          console.warn('[API Testing] Durable backup sync notice:', backupErr);
+        });
       }
 
       setHasGeneratedAiScenarios(true);

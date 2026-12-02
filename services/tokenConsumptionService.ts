@@ -1,6 +1,6 @@
 import { TokenLog, FeaturePricingRate, Project, User, UserRole, PlanType, ProjectPlan, ProjectCreditSummary, ProjectMemberCreditContribution } from '../types';
 import { collection, doc, onSnapshot, query, orderBy, getDocs } from 'firebase/firestore';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 import { syncSetDoc, syncDeleteDoc } from './firestoreSync';
 import { getActiveUserSubscription, getUserCycleStartTimestamp } from './subscriptionService';
 import { CreditActionType, getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits } from './creditService';
@@ -2210,12 +2210,12 @@ export const subscribeToProjectPlans = (callback?: (plans: ProjectPlan[]) => voi
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) {
           const d = docSnap.data() as any;
-          fsPlans.push({ ...d, projectId: d.projectId || docSnap.id });
+          fsPlans.push({ ...d, projectId: d.projectId || docSnap.id, __storageDocumentId: docSnap.id } as ProjectPlan);
         }
       });
 
       if (fsPlans.length > 0) {
-        fsPlans.forEach(p => {
+        chooseCanonicalProjectPlans(fsPlans).forEach(p => {
           syncAndUpdateCachedPlans(p, p.projectId, p.projectName, true);
         });
         if (callback) callback(cachedProjectPlans);
@@ -2229,6 +2229,57 @@ export const subscribeToProjectPlans = (callback?: (plans: ProjectPlan[]) => voi
     console.warn('[tokenConsumptionService] Failed to attach project_plans listener:', err);
     return () => {};
   }
+};
+
+const projectPlanCycle = (plan: ProjectPlan): number => Math.max(plan.lastRenewedAt || 0, plan.cycleStartTimestamp || 0);
+
+const projectPlanType = (plan: ProjectPlan): PlanType => {
+  const type = String(plan.planType || plan.creditPlan || '').toLowerCase();
+  return type === 'paid' || (!type && (plan.allocatedCredits || plan.totalCredits || 0) >= 1000) ? 'Paid' : 'Trial';
+};
+
+const projectPlanStoragePriority = (plan: ProjectPlan): number => {
+  const storageId = String((plan as any).__storageDocumentId || '').toLowerCase();
+  const projectId = String(plan.projectId || '').toLowerCase();
+  if (!storageId) return 0;
+  if (storageId === projectId && !projectId.startsWith('proj-')) return 3;
+  if (storageId === projectId) return 2;
+  return 1;
+};
+
+/** Choose one stable plan when legacy alias documents disagree for the same cycle. */
+const chooseCanonicalProjectPlans = (plans: ProjectPlan[]): ProjectPlan[] => {
+  const selected = new Map<string, ProjectPlan>();
+  for (const candidate of plans) {
+    const name = String(candidate.projectName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+    const id = String(candidate.projectId || '').toLowerCase().trim().replace(/^proj-/, '');
+    const identity = name ? `name:${name}` : `id:${id}`;
+    const existing = selected.get(identity);
+    if (!existing) {
+      selected.set(identity, candidate);
+      continue;
+    }
+    const candidateCycle = projectPlanCycle(candidate);
+    const existingCycle = projectPlanCycle(existing);
+    if (candidateCycle > existingCycle) {
+      selected.set(identity, candidate);
+      continue;
+    }
+    if (candidateCycle < existingCycle) continue;
+
+    const candidatePriority = projectPlanStoragePriority(candidate);
+    const existingPriority = projectPlanStoragePriority(existing);
+    if (candidatePriority > existingPriority) {
+      selected.set(identity, candidate);
+      continue;
+    }
+    if (candidatePriority === existingPriority) {
+      const candidateId = String((candidate as any).__storageDocumentId || candidate.projectId || '').toLowerCase();
+      const existingId = String((existing as any).__storageDocumentId || existing.projectId || '').toLowerCase();
+      if (candidateId < existingId) selected.set(identity, candidate);
+    }
+  }
+  return Array.from(selected.values());
 };
 
 /**
@@ -2258,7 +2309,7 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
       if (!snap.empty) {
         snap.forEach(d => {
           if (d.exists()) {
-            firestorePlans.push({ ...(d.data() as any), projectId: d.data().projectId || d.id });
+            firestorePlans.push({ ...(d.data() as any), projectId: d.data().projectId || d.id, __storageDocumentId: d.id } as ProjectPlan);
           }
         });
       }
@@ -2288,7 +2339,7 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
       (p.projectName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '')
     ].filter(Boolean);
 
-    const pTime = Math.max(p.lastRenewedAt || 0, p.cycleStartTimestamp || 0);
+    const pTime = projectPlanCycle(p);
 
     for (const k of keys) {
       const existing = combinedMap.get(k);
@@ -2296,9 +2347,14 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
         combinedMap.set(k, p);
       } else {
         const existingTime = Math.max(existing.lastRenewedAt || 0, existing.cycleStartTimestamp || 0);
-        // Sources are read local -> server -> Firestore. For an equal cycle the
-        // later source wins plan metadata; never infer Paid from an old pool size.
-        const preferred = pTime >= existingTime ? p : existing;
+        // Prefer the canonical project-ID document when legacy ID/name aliases
+        // contain conflicting Paid/Trial values for the same cycle.
+        const isConflictingCycle = pTime === existingTime && projectPlanType(p) !== projectPlanType(existing);
+        const preferred = isConflictingCycle
+          ? (projectPlanStoragePriority(p) > projectPlanStoragePriority(existing) ? p
+            : projectPlanStoragePriority(p) < projectPlanStoragePriority(existing) ? existing
+              : String((p as any).__storageDocumentId || p.projectId || '').toLowerCase() < String((existing as any).__storageDocumentId || existing.projectId || '').toLowerCase() ? p : existing)
+          : (pTime >= existingTime ? p : existing);
         const preferredType = resolvePlanType(preferred);
         const allocated = preferredType === 'Paid' ? 1000 : 100;
         const consumed = Math.min(allocated, pTime === existingTime
@@ -2351,12 +2407,17 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
       continue;
     }
 
-    const candidateCycle = Math.max(candidate.cycleStartTimestamp || 0, candidate.lastRenewedAt || 0);
-    const existingCycle = Math.max(existing.cycleStartTimestamp || 0, existing.lastRenewedAt || 0);
+    const candidateCycle = projectPlanCycle(candidate);
+    const existingCycle = projectPlanCycle(existing);
     if (candidateCycle > existingCycle) {
       plansByIdentity.set(identity, candidate);
     } else if (candidateCycle >= existingCycle) {
-      const preferred = candidateCycle === existingCycle ? candidate : existing;
+      const conflictingCycle = candidateCycle === existingCycle && projectPlanType(candidate) !== projectPlanType(existing);
+      const preferred = conflictingCycle
+        ? (projectPlanStoragePriority(candidate) > projectPlanStoragePriority(existing) ? candidate
+          : projectPlanStoragePriority(candidate) < projectPlanStoragePriority(existing) ? existing
+            : String((candidate as any).__storageDocumentId || candidate.projectId || '').toLowerCase() < String((existing as any).__storageDocumentId || existing.projectId || '').toLowerCase() ? candidate : existing)
+        : (candidateCycle === existingCycle ? candidate : existing);
       const preferredType = resolvePlanType(preferred);
       const allocated = preferredType === 'Paid' ? 1000 : 100;
       const consumed = Math.min(allocated, candidateCycle === existingCycle
@@ -2826,8 +2887,9 @@ export const syncAndUpdateCachedPlans = (
       // A plan switch always starts a new cycle. Ignore older snapshots, and
       // keep the already cached value if conflicting records claim the same
       // cycle, rather than allowing listener order to flip the visible plan.
+      const sameCycleTypeConflict = incomingCycle === existingCycle && existingType && incomingType && existingType !== incomingType;
       if (incomingCycle < existingCycle ||
-          (incomingCycle === existingCycle && existingType && incomingType && existingType !== incomingType)) {
+          (sameCycleTypeConflict && projectPlanStoragePriority(newPlan) <= projectPlanStoragePriority(p))) {
         return p;
       }
 
@@ -2953,213 +3015,66 @@ export const approveSubscriptionRequestsForProject = async (
   }
 };
 
+const postProjectPlanMutation = async (
+  projectId: string,
+  action: 'renew' | 'switch',
+  body: Record<string, unknown>
+): Promise<ProjectPlan> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Please sign in again before changing project credits.');
+  const idToken = await currentUser.getIdToken();
+  const res = await fetch(`/api/credits/project-plan/${encodeURIComponent(projectId)}/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success || !data.plan) {
+    throw new Error(data.error || data.message || `Could not ${action} the project credit plan.`);
+  }
+  return data.plan as ProjectPlan;
+};
+
 export const renewProjectPlanCycle = async (
   projectId: string,
-  adminEmail?: string,
+  _adminEmail?: string,
   projectName?: string
 ): Promise<ProjectPlan> => {
-  const now = Date.now();
-  const currentPlan = getProjectPlanSync(projectId, projectName);
-  const planType = currentPlan.planType || 'Paid';
-  const config = PLAN_CONFIGS[planType] || PLAN_CONFIGS.Paid;
-  const endTimestamp = now + (config.validityDays * 24 * 60 * 60 * 1000);
-
-  const localUpdated: ProjectPlan = {
-    ...currentPlan,
-    projectId: currentPlan.projectId || projectId,
-    projectName: currentPlan.projectName || projectName || 'Project',
-    planType,
-    creditPlan: planType.toLowerCase() as any,
-    allocatedCredits: config.totalCredits,
-    totalCredits: config.totalCredits,
-    remainingCredits: config.totalCredits,
-    consumedCredits: 0,
-    validityDays: config.validityDays,
-    cycleStartTimestamp: now,
-    subscriptionStartDate: now,
-    cycleStartDateFormatted: formatToIST(now),
-    cycleEndTimestamp: endTimestamp,
-    subscriptionExpiryDate: endTimestamp,
-    cycleEndDateFormatted: formatToIST(endTimestamp),
-    status: 'active',
-    subscriptionStatus: 'active',
-    subscriptionRequestStatus: 'none',
-    lastRenewedAt: now,
-    lastRenewedBy: adminEmail || 'Admin'
-  };
-
-  // 1. Synchronously update local cache so UI resets immediately
-  syncAndUpdateCachedPlans(localUpdated, projectId, projectName);
-  approveSubscriptionRequestsForProject(projectId, projectName, adminEmail || 'Admin', undefined, config.totalCredits, config.validityDays);
-
+  const plan = await postProjectPlanMutation(projectId, 'renew', { projectName });
+  syncAndUpdateCachedPlans(plan, projectId, projectName, true);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('token-consumption-updated', { detail: { projectId, projectReset: true } }));
-    window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: localUpdated }));
   }
-
-  // 2. Call backend endpoint asynchronously
-  try {
-    const res = await fetch(`/api/credits/project-plan/${encodeURIComponent(projectId)}/renew`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminEmail, projectName })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, projectName);
-        return data.plan;
-      }
-    }
-  } catch (err) {
-    console.warn('[tokenConsumptionService] Backend renew failed, using local update:', err);
-  }
-
-  return localUpdated;
+  return plan;
 };
 
 export const switchProjectPlan = async (
   projectId: string,
   newPlanType: PlanType,
-  adminEmail?: string,
+  _adminEmail?: string,
   projectName?: string
 ): Promise<ProjectPlan> => {
-  const config = PLAN_CONFIGS[newPlanType] || PLAN_CONFIGS.Paid;
-  const now = Date.now();
-  const endTimestamp = now + (config.validityDays * 24 * 60 * 60 * 1000);
-  const currentPlan = getProjectPlanSync(projectId, projectName);
-
-  const localUpdated: ProjectPlan = {
-    ...currentPlan,
-    projectId: currentPlan.projectId || projectId,
-    projectName: currentPlan.projectName || projectName || 'Project',
-    planType: newPlanType,
-    creditPlan: newPlanType.toLowerCase() as any,
-    allocatedCredits: config.totalCredits,
-    totalCredits: config.totalCredits,
-    remainingCredits: config.totalCredits,
-    consumedCredits: 0,
-    validityDays: config.validityDays,
-    cycleStartTimestamp: now,
-    subscriptionStartDate: now,
-    cycleStartDateFormatted: formatToIST(now),
-    cycleEndTimestamp: endTimestamp,
-    subscriptionExpiryDate: endTimestamp,
-    cycleEndDateFormatted: formatToIST(endTimestamp),
-    status: 'active',
-    subscriptionStatus: 'active',
-    subscriptionRequestStatus: 'none',
-    lastRenewedAt: now,
-    lastRenewedBy: adminEmail || 'Admin'
-  };
-
-  syncAndUpdateCachedPlans(localUpdated, projectId, projectName);
-  approveSubscriptionRequestsForProject(projectId, projectName, adminEmail || 'Admin', undefined, config.totalCredits, config.validityDays);
-
+  const plan = await postProjectPlanMutation(projectId, 'switch', { planType: newPlanType, projectName });
+  syncAndUpdateCachedPlans(plan, projectId, projectName, true);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('token-consumption-updated', { detail: { projectId, projectReset: true } }));
-    window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: localUpdated }));
   }
-
-  try {
-    const res = await fetch(`/api/credits/project-plan/${encodeURIComponent(projectId)}/switch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ planType: newPlanType, adminEmail, projectName })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, projectName);
-        return data.plan;
-      }
-    }
-  } catch (err: any) {
-    console.warn('[tokenConsumptionService] Backend switch plan failed, using local update:', err);
-  }
-
-  return localUpdated;
+  return plan;
 };
 
 export const reEnableProjectPlanBySuperAdmin = async (
   projectId: string,
   projectName?: string,
-  adminEmail: string = 'automatiqa@qaoncloud.com',
+  _adminEmail: string = 'automatiqa@qaoncloud.com',
   planType: PlanType = 'Paid',
   requestId?: string
 ): Promise<ProjectPlan> => {
-  const config = PLAN_CONFIGS[planType] || PLAN_CONFIGS.Paid;
-  const now = Date.now();
-  const endTimestamp = now + (config.validityDays * 24 * 60 * 60 * 1000);
-  const currentPlan = getProjectPlanSync(projectId, projectName);
-
-  const localUpdated: ProjectPlan = {
-    ...currentPlan,
-    projectId: currentPlan.projectId || projectId,
-    projectName: currentPlan.projectName || projectName || 'Project',
-    planType,
-    creditPlan: planType.toLowerCase() as any,
-    allocatedCredits: config.totalCredits,
-    totalCredits: config.totalCredits,
-    remainingCredits: config.totalCredits,
-    consumedCredits: 0,
-    validityDays: config.validityDays,
-    cycleStartTimestamp: now,
-    subscriptionStartDate: now,
-    cycleStartDateFormatted: formatToIST(now),
-    cycleEndTimestamp: endTimestamp,
-    subscriptionExpiryDate: endTimestamp,
-    cycleEndDateFormatted: formatToIST(endTimestamp),
-    status: 'active',
-    subscriptionStatus: 'active',
-    subscriptionRequestStatus: 'none',
-    lastRenewedAt: now,
-    lastRenewedBy: adminEmail || 'Super Admin'
-  };
-
-  // 1. Sync locally FIRST for zero latency
-  syncAndUpdateCachedPlans(localUpdated, projectId, projectName);
-  approveSubscriptionRequestsForProject(projectId, projectName, adminEmail, requestId, config.totalCredits, config.validityDays);
-
+  const plan = await postProjectPlanMutation(projectId, 'switch', { planType, projectName, requestId });
+  syncAndUpdateCachedPlans(plan, projectId, projectName, true);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('token-consumption-updated', { detail: { projectId, projectReset: true } }));
-    window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: localUpdated }));
   }
-
-  // 2. Call backend endpoints
-  try {
-    const res = await fetch(`/api/credits/project-plan/${encodeURIComponent(projectId)}/approve-subscription`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminEmail, adminName: 'Super Admin', projectName })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, projectName);
-      }
-    }
-  } catch (err) {
-    console.warn('[tokenConsumptionService] Backend approve-subscription warning:', err);
-  }
-
-  try {
-    const res = await fetch(`/api/credits/project-plan/${encodeURIComponent(projectId)}/switch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ planType, adminEmail, projectName })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, projectName);
-      }
-    }
-  } catch (err) {
-    console.warn('[tokenConsumptionService] Backend switch plan warning:', err);
-  }
-
-  return localUpdated;
+  return plan;
 };
 
 

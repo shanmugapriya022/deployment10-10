@@ -7,6 +7,23 @@ import JSZip from "jszip";
 import { sanitizeJmxScript } from "./utils/jmxSanitizer";
 import { generateMultiFrameworkProject, validateProjectFilesLanguage, ensureCompleteProjectFiles, parseScriptIntoFiles } from "./services/codeGenerators/multiFrameworkScriptGenerator";
 import { formatProjectFiles } from "./services/codeFormatter";
+import {
+  InstructionAnalysis,
+  STANDARD_TEST_CASE_FIELDS,
+  sanitizeInstructionAnalysis,
+  buildInstructionDirectiveText,
+  mapFieldValuesToTestCase,
+  getFieldValuesSignature
+} from "./utils/instructionAnalysis";
+import {
+  MigrationFile,
+  MigrationStack,
+  MigrationPlan,
+  sanitizeMigrationPlan,
+  totalSourceChars,
+  normalizePath as normalizeMigrationPath
+} from "./utils/scriptMigration";
+import { SuiteFile, validateGeneratedSuite, formatSuiteIssues, isTestFile } from "./utils/scriptSuiteValidator";
 
 // Server-side Gemini API client initialization
 const isBrowser = typeof window !== 'undefined';
@@ -292,6 +309,10 @@ const sanitizeContextForPrompt = (ctx: any): any => {
       timestamp: vf.timestamp || `00:${idx * 2}`
     }));
   }
+  // Script-generation payloads that are rendered in their own prompt sections.
+  delete clone.sharedFrameworkFiles;
+  delete clone.locatorInventory;
+  delete clone.repairIssues;
   return clone;
 };
 
@@ -299,6 +320,9 @@ const sanitizeContextForPrompt = (ctx: any): any => {
 const inFlightRequests = new Map<string, Promise<any>>();
 
 const NON_CACHEABLE_FUNCTIONS = new Set([
+  // Test generation depends on live screenshot/document context. Reusing an
+  // old short suite (for example, a four-case result) hides fresh coverage.
+  'generateTestCasesFromScenario',
   'performUITesting',
   'performFigmaDesignReview',
   'compareAppAndFigmaUI',
@@ -311,7 +335,10 @@ const NON_CACHEABLE_FUNCTIONS = new Set([
   'generateScenarios',
   'generateAutomationScript',
   'refineAutomationScript',
-  'appendToAutomationScript'
+  'appendToAutomationScript',
+  // A re-run migration must produce a fresh conversion, never a cached one.
+  'planScriptMigration',
+  'convertScriptMigrationBatch'
 ]);
 
 async function clientProxy(functionName: string, args: any[]): Promise<any> {
@@ -421,6 +448,8 @@ async function clientProxy(functionName: string, args: any[]): Promise<any> {
         skipCreditLogging:
           (functionName === 'generateAutomationScript' && Boolean(args?.[2]?.skipCreditLogging)) ||
           (functionName === 'generateScenariosFromInput' && Boolean(args?.[2]?.skipCreditLogging)) ||
+          // Script Migration charges once for the whole migration (plan + batches).
+          ((functionName === 'planScriptMigration' || functionName === 'convertScriptMigrationBatch') && Boolean(args?.[0]?.skipCreditLogging)) ||
           (functionName === 'generateFlowAutomationProject' && args?.[0]?.platform === 'mobile'),
         planType: currentProjPlan?.planType || 'Paid',
         clientPlanHint: currentProjPlan?.planType || 'Paid'
@@ -640,8 +669,10 @@ const FALLBACK_MODEL = process.env.FALLBACK_MODEL_1 || 'gemini-3.1-flash-lite';
 // spinning for several minutes. Feature generators can return their local
 // resilient fallback when this deadline is reached.
 const MODEL_CALL_TIMEOUT_MS = Math.max(30000, Number(process.env.GEMINI_MODEL_CALL_TIMEOUT_MS) || 90000);
+// Complete automation suites (and their repairs) produce much longer outputs.
+const SCRIPT_MODEL_CALL_TIMEOUT_MS = Math.max(MODEL_CALL_TIMEOUT_MS, 240000);
 
-const withRetry = async (fn: (modelName: string) => Promise<any>, maxRetries = 2): Promise<any> => {
+const withRetry = async (fn: (modelName: string) => Promise<any>, maxRetries = 2, timeoutMs: number = MODEL_CALL_TIMEOUT_MS): Promise<any> => {
   let selectedModel = PRIMARY_MODEL;
   let lastError: any = null;
 
@@ -653,10 +684,10 @@ const withRetry = async (fn: (modelName: string) => Promise<any>, maxRetries = 2
           fn(selectedModel),
           new Promise<never>((_, reject) => {
             timeoutId = setTimeout(() => {
-              const timeoutError: any = new Error(`Gemini model request exceeded ${Math.round(MODEL_CALL_TIMEOUT_MS / 1000)} seconds`);
+              const timeoutError: any = new Error(`Gemini model request exceeded ${Math.round(timeoutMs / 1000)} seconds`);
               timeoutError.code = 'GEMINI_MODEL_TIMEOUT';
               reject(timeoutError);
-            }, MODEL_CALL_TIMEOUT_MS);
+            }, timeoutMs);
           })
         ]);
       } finally {
@@ -2853,11 +2884,58 @@ export function decomposeVideoTestCases(
     return [];
   }
 
-  // Preserve the model's actual cases. Never invent placeholder steps, expected
-  // results, test data, or per-frame cases to fill gaps in the video analysis.
-  return cases
+  // If the model has put an entire recorded journey into one test case, split
+  // its actual action steps into focused cases. Keep preceding steps as setup,
+  // retain the original end-to-end case, and anchor each result to its frame.
+  const normalizedCases = cases
     .map((tc: any, i: number) => normalizeTestCaseShape(tc, i, { videoEvidence: true }))
-    .filter((tc: any) => tc.title && tc.steps.length > 0 && tc.expectedResult)
+    .filter((tc: any) => tc.title && tc.steps.length > 0 && tc.expectedResult);
+
+  if (normalizedCases.length === 1) {
+    const sourceCase = normalizedCases[0];
+    const isActionStep = (step: string) => /\b(?:navigate|click|tap|press|type|enter|fill|select|choose|toggle|check|uncheck|upload|download|submit|search|filter|open|close|expand|collapse|scroll|drag|drop|switch|add|remove|delete|save|confirm|cancel|sign\s?in|log\s?in|sign\s?out|logout|hover|focus|increment|decrement|pick|set)\b/i.test(step);
+    const actionIndexes = sourceCase.steps
+      .map((step: string, index: number) => isActionStep(step) ? index : -1)
+      .filter((index: number) => index >= 0);
+
+    if (actionIndexes.length > 1) {
+      const actionCases = actionIndexes.map((stepIndex: number, actionIndex: number) => {
+        let segmentEnd = stepIndex;
+        while (segmentEnd + 1 < sourceCase.steps.length && !isActionStep(sourceCase.steps[segmentEnd + 1])) {
+          segmentEnd++;
+        }
+        const actionText = sourceCase.steps[stepIndex]
+          .replace(/^\s*(?:\d+\.|step\s*\d+:?)\s*/i, '')
+          .replace(/\[?Frame\s*\d+(?:\s*(?:@|at)\s*[0-9:]+)?\]?:?/gi, '')
+          .trim();
+        const frameMatch = sourceCase.steps[stepIndex].match(/\[?Frame\s*(\d+)(?:\s*(?:@|at)\s*([0-9:]+))?\]?/i);
+        const frame = frameMatch
+          ? `Frame ${frameMatch[1]}${frameMatch[2] ? ` @ ${frameMatch[2]}` : ''}`
+          : '';
+
+        return {
+          title: `Verify recorded action: ${actionText.slice(0, 110)}`,
+          steps: sourceCase.steps.slice(0, segmentEnd + 1),
+          expectedResult: frame
+            ? `After the recorded action, the application reaches the UI state shown in ${frame}.`
+            : sourceCase.expectedResult,
+          testType: sourceCase.testType || 'Functional',
+          testIntent: sourceCase.testIntent || 'Positive',
+          priority: actionIndex === 0 || actionIndex === actionIndexes.length - 1 ? 'High' : (sourceCase.priority || 'Medium'),
+          testDataSets: Array.isArray(sourceCase.testDataSets) ? sourceCase.testDataSets : []
+        };
+      });
+
+      return [...actionCases, sourceCase]
+        .map((tc: any, i: number) => normalizeTestCaseShape(tc, i, { videoEvidence: true }))
+        .filter((tc: any) => tc.title && tc.steps.length > 0 && tc.expectedResult)
+        .map((tc: any, i: number) => ({ ...tc, testCaseId: `TC-VID-${String(i + 1).padStart(2, '0')}` }));
+    }
+  }
+
+  // Preserve model cases as-is when they are already decomposed. Never invent
+  // placeholder steps, expected results, test data, or unrelated per-frame cases.
+  return normalizedCases
     .map((tc: any, i: number) => ({ ...tc, testCaseId: `TC-VID-${String(i + 1).padStart(2, '0')}` }));
 }
 
@@ -3076,6 +3154,7 @@ export function normalizeAndDeduplicateScenarios(scenarios: any[], maxPerStory: 
 export const generateScenariosFromInput = async (description: string, inputType: 'text' | 'url' | 'doc' | 'image', options: any = {}): Promise<any[]> => {
   const requestedCount = extractRequestedScenarioCount(options?.aiInstructions, description);
   const isSingleStoryBatchItem = Boolean(options?.isMultiStoryPerItem || options?.userStoryNumber);
+  const hasRefineInstructions = Boolean(String(options?.aiInstructions || options?.refineInstructions || '').trim());
 
   if (isBrowser) {
     try {
@@ -3104,6 +3183,7 @@ export const generateScenariosFromInput = async (description: string, inputType:
         throw err;
       }
 
+      if (hasRefineInstructions) throw err;
       const fallback = generateFallbackScenarios(description, options);
       if (fallback.length > 0) {
         const normalized = ensureAllScenarioCategories(fallback, description);
@@ -3141,7 +3221,11 @@ CRITICAL SPECIFIC REFINE INSTRUCTIONS & DIRECTIVES:
 ========================================
 ${refineDirectives}
 ========================================
-MANDATORY: You MUST strictly adapt and customize ALL generated scenarios to accurately reflect and incorporate the REFINE INSTRUCTIONS & DIRECTIVES above!
+MANDATORY INSTRUCTION PRIORITY:
+- Treat each refine instruction as binding for this generation, including requested scope, count, categories, exclusions, and format.
+- These instructions override generic defaults below wherever they differ. Do not add categories or scenarios that the user explicitly excluded.
+- Keep all output grounded in the source requirements and supplied UI evidence; do not invent unsupported product behavior.
+You MUST strictly adapt and customize ALL generated scenarios to accurately reflect and incorporate the REFINE INSTRUCTIONS & DIRECTIVES above!
 ========================================
 
 ` : ''}CRITICAL MANDATES FOR ACCURATE & RELEVANT SCENARIOS:
@@ -3165,8 +3249,8 @@ Analyze the provided input and identify:
 - Actions, Inputs, Outputs, Buttons, Links, Form fields
 - Validation rules, error conditions & boundary thresholds
 
-STEP 2 — REQUIRED SCENARIO COVERAGE
-Generate scenarios spanning the following categories:
+STEP 2 — SCENARIO COVERAGE
+- When no narrower scope is requested, consider these relevant categories:
 - Positive: Valid happy-path user workflows and primary business functions.
 - Negative: Invalid inputs, blank required fields, incorrect data formats, unauthorized actions, and error feedback states.
 - Edge: Boundary value thresholds, special character payloads, max length limits, zero values, and duplicate submissions.
@@ -3280,6 +3364,9 @@ Return JSON containing a list of test scenarios. Each scenario object must conta
     return deduplicated;
   } catch (err: any) {
     console.warn("[geminiService] Server generateScenariosFromInput API call notice, using resilient scenario generator:", err?.message || err);
+    if (hasRefineInstructions) {
+      throw new Error(formatGeminiError(err) || "Could not apply the requested refine instructions. Please retry generation.");
+    }
     const fallback = generateFallbackScenarios(description, options);
     if (fallback.length > 0) {
       const normalized = ensureAllScenarioCategories(fallback, description);
@@ -3293,7 +3380,137 @@ Return JSON containing a list of test scenarios. Each scenario object must conta
   }
 };
 
+/**
+ * Analyzes free-form Refine Instructions into a binding test-case generation
+ * specification. Interpretation is done entirely by the model, so any wording
+ * or language is supported; the result is validated by
+ * sanitizeInstructionAnalysis before it is used.
+ */
+export const analyzeTestCaseInstructions = async (
+  instructions: string,
+  inputSummary: {
+    documentName?: string;
+    screenshotCount?: number;
+    hasVideo?: boolean;
+    appUrl?: string;
+    scenarioTitle?: string;
+    projectId?: string;
+    projectName?: string;
+  } = {}
+): Promise<InstructionAnalysis> => {
+  const text = String(instructions || '').trim();
+  if (!text) throw new Error('Enter instructions to analyze.');
+
+  if (isBrowser) {
+    const response = await fetch('/api/ai/testcases/analyze-instructions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instructions: text, inputSummary })
+    });
+    let data: any = null;
+    try { data = await response.json(); } catch {}
+    if (!response.ok || !data?.success) {
+      throw new Error(data?.error || `Instruction analysis failed (${response.status}).`);
+    }
+    return sanitizeInstructionAnalysis(data.analysis, text);
+  }
+
+  const availableInputs = [
+    inputSummary.documentName ? `a requirements document ("${inputSummary.documentName}")` : '',
+    inputSummary.screenshotCount ? `${inputSummary.screenshotCount} UI screenshot(s)` : '',
+    inputSummary.hasVideo ? 'a video walkthrough' : '',
+    inputSummary.appUrl ? `an application URL (${inputSummary.appUrl})` : '',
+    inputSummary.scenarioTitle ? `a selected test scenario ("${inputSummary.scenarioTitle}")` : ''
+  ].filter(Boolean);
+
+  const prompt = `You are a senior QA lead. A user typed the instructions below into the "Refine Instructions" box of an AI test case generator. Read them carefully and work out exactly what output they expect. The wording may be informal, abbreviated, misspelled, unordered, or in any language. Interpret meaning, not keywords.
+
+USER INSTRUCTIONS:
+"""
+${text}
+"""
+
+OTHER INPUTS THE USER PROVIDED: ${availableInputs.length ? availableInputs.join(', ') : 'none (the instructions are the only input)'}.
+
+Produce a specification with these properties:
+- understanding: 1-3 plain sentences, addressed to the user, restating what will be generated (scope, fields, count). Be concrete.
+- inputRole: "primary_requirement" when the instructions themselves describe the feature/behaviour to test (always so when there are no other inputs); "refinement" when they mainly shape how the other inputs are turned into test cases.
+- fieldsSpecified: true ONLY if the user states or clearly implies which fields/columns each test case should have (including "only X and Y", "without Z", or an explicit format). Otherwise false.
+- fields: when fieldsSpecified is true, the complete ordered list of fields each test case must contain and nothing else. If the user removes fields from the default set, list the default fields that remain. For each field give:
+  - key: if the field means the same thing as one of these built-in fields, use the built-in key exactly; otherwise invent a short camelCase key.
+${STANDARD_TEST_CASE_FIELDS.map(field => `    * ${field.key}: ${field.meaning}`).join('\n')}
+  - label: the column name as the user would expect to see it (use the user's own term where they gave one).
+  - valueType: "list" for multi-item values (steps, preconditions, data sets), otherwise "text".
+  - meaning: what this field must contain.
+  The default set (used when fields are not specified) is: title, steps, expectedResult, priority, testType, testIntent, testData. When fieldsSpecified is false return an empty fields array.
+- requestedCount: the exact total number of test cases the user asked for. If they give a range, use the upper bound. If no number of test cases is requested, return 0. Do not confuse it with counts of steps, fields, or data sets.
+- focus: the areas, behaviours, test categories or conditions the user wants covered (empty if none stated).
+- exclusions: anything the user said not to include.
+- formatRules: style or formatting requirements for the content (e.g. wording style, language, step format, length). Do not repeat fields or count here.
+- assumptions: any ambiguity you resolved and how; empty if none.
+
+Never add requirements the user did not express. Return only JSON.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      understanding: { type: Type.STRING },
+      inputRole: { type: Type.STRING, enum: ['primary_requirement', 'refinement'] },
+      fieldsSpecified: { type: Type.BOOLEAN },
+      fields: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            key: { type: Type.STRING },
+            label: { type: Type.STRING },
+            valueType: { type: Type.STRING, enum: ['text', 'list'] },
+            meaning: { type: Type.STRING }
+          },
+          required: ['key', 'label', 'valueType']
+        }
+      },
+      requestedCount: { type: Type.INTEGER },
+      focus: { type: Type.ARRAY, items: { type: Type.STRING } },
+      exclusions: { type: Type.ARRAY, items: { type: Type.STRING } },
+      formatRules: { type: Type.ARRAY, items: { type: Type.STRING } },
+      assumptions: { type: Type.ARRAY, items: { type: Type.STRING } }
+    },
+    required: ['understanding', 'inputRole', 'fieldsSpecified', 'fields', 'requestedCount', 'focus', 'exclusions', 'formatRules', 'assumptions']
+  };
+
+  const result = await withRetry((model) => ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: { temperature: 0, responseMimeType: 'application/json', responseSchema }
+  }));
+  let rawText = String(result?.text || '').trim();
+  if (rawText.startsWith('```')) {
+    rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    const match = rawText.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('The AI returned an unreadable instruction analysis. Please retry.');
+    parsed = JSON.parse(match[0]);
+  }
+  const analysis = sanitizeInstructionAnalysis(parsed, text);
+  if (!analysis.understanding) {
+    throw new Error('The AI could not interpret these instructions. Please rephrase and retry.');
+  }
+  return analysis;
+};
+
 export const generateTestCasesFromScenario = async (scenario: any, context: any = {}): Promise<any[]> => {
+  const hasRefineInstructions = Boolean(String(context?.refineInstructions || context?.aiInstructions || '').trim());
+  // A user-confirmed instruction analysis makes generation strict: requested
+  // fields, count and scope are binding and no extra post-processing (video
+  // decomposition, coverage audits) may change the output shape.
+  const instructionAnalysis: InstructionAnalysis | null = context?.instructionAnalysis
+    ? sanitizeInstructionAnalysis(context.instructionAnalysis, context.instructionAnalysis.sourceText || context?.refineInstructions || '')
+    : null;
   if (isBrowser) {
     try {
       const sanitizedContext = { ...context };
@@ -3301,7 +3518,10 @@ export const generateTestCasesFromScenario = async (scenario: any, context: any 
 
       const rawVideoFrames = context?.videoFrames || scenario?.videoFrames || context?.videoData?.frames || [];
       if (Array.isArray(rawVideoFrames) && rawVideoFrames.length > 0) {
-        const sampled = sampleFramesEvenly(rawVideoFrames, 16);
+        // The uploader already bounds video extraction to 32 chronological
+        // frames. Preserve that entire sequence so short recorded actions are
+        // not lost by a second, smaller sampling pass here.
+        const sampled = rawVideoFrames;
         const withTimeout = async (promise: Promise<any>, ms: number = 3000) => {
           let timer: any;
           const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timeout')), ms); });
@@ -3363,16 +3583,20 @@ export const generateTestCasesFromScenario = async (scenario: any, context: any 
 
       const res = await clientProxy('generateTestCasesFromScenario', [sanitizedScenario, sanitizedContext]);
       if (Array.isArray(res) && res.length > 0) {
-        // Deduplicate test cases by normalized title
+        // Deduplicate test cases by normalized title (or by requested field
+        // values when the user chose a custom layout that may omit titles).
         const seenTitles = new Set<string>();
         const uniqueCases = res.filter((tc: any) => {
-          const norm = (tc?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const norm = tc?.outputFields?.length
+            ? getFieldValuesSignature(tc.customFields)
+            : (tc?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
           if (!norm || seenTitles.has(norm)) return false;
           seenTitles.add(norm);
           return true;
         });
 
         if (uniqueCases.length > 0) {
+          if (instructionAnalysis) return uniqueCases;
           const videoFramesToUse = context?.videoFrames || scenario?.videoFrames || context?.videoData?.frames || [];
           const videoFileName = context?.videoFileName || scenario?.videoFileName || context?.videoData?.fileName || '';
           const isVideoFlow = Boolean(
@@ -3389,11 +3613,9 @@ export const generateTestCasesFromScenario = async (scenario: any, context: any 
           return uniqueCases;
         }
       }
-      const fallback = generateFallbackTestCases(scenario, context);
-      if (fallback.length > 0) {
-        return fallback;
-      }
-      throw new Error("AI service did not return test cases for the provided screenshot or scenario.");
+      throw new Error(hasRefineInstructions
+        ? "Could not apply the requested refine instructions. Please retry generation."
+        : "AI did not return test cases for the selected scenario. Please retry generation.");
     } catch (err: any) {
       console.warn("clientProxy generateTestCasesFromScenario notice:", err?.message || err);
       const errMsg = (err?.message || err?.error || String(err)).toLowerCase();
@@ -3412,10 +3634,6 @@ export const generateTestCasesFromScenario = async (scenario: any, context: any 
         throw err;
       }
 
-      const fallback = generateFallbackTestCases(scenario, context);
-      if (fallback.length > 0) {
-        return fallback;
-      }
       throw err;
     }
   }
@@ -3435,7 +3653,7 @@ export const generateTestCasesFromScenario = async (scenario: any, context: any 
   // available to the model. Video frames remain bounded by extraction upstream.
   const allVisualInputs = [...screenshotsToUse, ...videoFramesToUse];
   const maxVisualInputs = videoFramesToUse?.length > 0
-    ? Math.min(24, videoFramesToUse.length + screenshotsToUse.length)
+    ? videoFramesToUse.length + screenshotsToUse.length
     : Math.max(6, screenshotsToUse.length);
   const imageParts = extractImageParts(allVisualInputs, maxVisualInputs);
   const cleanContext = sanitizeContextForPrompt(context);
@@ -3468,11 +3686,17 @@ ${JSON.stringify(cleanScenario)}
 
 Application URL Context: ${context?.url || 'Not provided'}
 Linked Module Context (Inherited Steps): ${context?.selectedModule ? JSON.stringify(context.selectedModule) : 'None'}
-${refineInstructions ? `
+${instructionAnalysis ? `
+${buildInstructionDirectiveText(instructionAnalysis)}
+` : refineInstructions ? `
 ========================================
 REFINE INSTRUCTIONS / CUSTOM DIRECTIVES:
 ========================================
 ${refineInstructions}
+INSTRUCTION PRIORITY:
+- Treat these instructions as binding for this generation: follow requested scope, count, test types, exclusions, and format.
+- They override generic quantity, data-set, and coverage defaults below wherever they differ.
+- Do not add test cases or categories the user explicitly excluded. Keep cases traceable to the selected scenario and supplied requirements.
 ` : ''}
 ${docContent ? `
 ========================================
@@ -3499,10 +3723,12 @@ CRITICAL RULES FOR VIDEO ANALYSIS:
    - Buttons, icons, and links clicked
    - Expected results and visible UI states/validations
 3. DO NOT invent actions or UI elements that are NOT supported by the video or key frames.
-4. DO NOT use a fixed or hardcoded number of test cases. Generate the relevant number of test cases based on the extracted key frames and observed flow.
-5. Every test step MUST be explicitly tagged with its corresponding frame timestamp reference when referencing keyframe visuals: '[Frame X @ MM:SS] ...'.
-6. Never invent actions, results, input values, or test data to fill gaps. If a frame contains no visible user action or data value, do not create a test case for it.
-7. Return only cases supported by the actual frames. Do not use generic 'observe / perform / assert' steps or placeholder expected results.` : ''}
+4. Build a chronological action inventory from ALL supplied frames and timestamps. Identify every distinct user action and resulting UI state transition; distinguish actual interactions from repeated/static frames.
+5. Generate a separate, focused test case for each distinct recorded action or independently verifiable state transition. Do not combine the entire workflow into one test case. Keep setup steps as prerequisites and make the action under test clear.
+6. DO NOT use a fixed or hardcoded number of test cases. Generate enough cases to cover every distinct observed action and relevant resulting state; add one end-to-end case only as additional coverage when useful.
+7. Every test case and test step MUST be linked to the applicable frame number and timestamp: '[Frame X @ MM:SS] ...'. Cover all meaningful frames and actions; never silently skip a later action.
+8. Never invent actions, results, input values, or test data to fill gaps. If a frame contains no visible user action or meaningful state transition, do not create a case just to match its frame number.
+9. Return only cases supported by the actual frames. Do not use generic 'observe / perform / assert' steps or placeholder expected results.` : ''}
 ${screenshotsToUse?.length ? `
 ========================================
 STRICT UI SCREENSHOT ANALYSIS REQUIREMENT:
@@ -3552,13 +3778,16 @@ INTELLIGENT LOGIN LOGIC REQUIREMENTS:
 ========================================
 DATA SET REQUIREMENT:
 ========================================
-- ${isVideoWalkthrough ? 'For video cases, include only actual data values visibly entered or selected in the video; return an empty array when no concrete test data is visible. Never invent placeholder or boundary data.' : 'For EACH test case, produce EXACTLY 3 sets of valid TEST DATA values used directly in the Test Steps.'}
+- ${isVideoWalkthrough ? 'For video cases, include only actual data values visibly entered or selected in the video; return an empty array when no concrete test data is visible. Never invent placeholder or boundary data.' : 'Follow any refine instruction about test data. If none is specified, include only the test data sets needed for the scenario; do not force an arbitrary count.'}
 - When test data sets are returned, each must contain only actual values visible in the video and must be a single concise string.
 
 MANDATORY QUANTITY & ACCURACY DIRECTIVES:
 1. FULL INPUT & SCENARIO COVERAGE:
    - You MUST ensure complete test case coverage for all details provided in the scenario, requirements document, attached screenshots, or video keyframes.
    - DO NOT skip, drop, or merge distinct scenarios, user stories, or acceptance criteria.
+   - Before writing cases, inventory every distinct scenario step, acceptance criterion, user action, control, state transition, and stated validation rule. Generate at least one specific test case for every independently verifiable behavior.
+   - Do not stop after one positive and one negative case. Add relevant alternate, boundary, repeated-action, state-change, validation, recovery, UI-feedback, and navigation cases when supported by this scenario or its evidence.
+   - Keep each case traceable to the exact source step, acceptance criterion, or visible control it verifies; do not invent unsupported behavior to increase the count.
 2. DIRECT RELEVANCE & ACCURACY:
    - Every generated test case MUST be directly relevant to the specific scenario and workflow.
    - Steps, test data, and expected results MUST accurately reflect the scenario requirements rather than boilerplate defaults.
@@ -3570,93 +3799,215 @@ ${isVideoWalkthrough ? `
    - For this video upload scenario, generate test cases based strictly on the extracted key frames and observed flow.
    - Create as many relevant, distinct test cases as are required to accurately cover the entire user flow shown in the key frames.` : `
    - Generate the number of distinct, production-ready test cases required for complete coverage. There is no target or maximum count: do not stop at a customary number. When processing multiple scenarios, ensure every scenario receives dedicated, independent test case coverage.`}
-   - Include Positive (happy path workflows), Negative (validation errors and invalid inputs), and UI/Boundary test cases.
+   - Include all relevant positive, negative, alternate, UI, and boundary cases supported by the scenario and requirements. If refine instructions narrow the scope, follow them.
    - NEVER return generic boilerplate or repeated titles like "Verify happy path execution".
-
+${instructionAnalysis ? `
+FINAL REMINDER: The ANALYZED USER INSTRUCTIONS above are binding and take precedence over every rule in this prompt.${instructionAnalysis.requestedCount ? ` Return exactly ${instructionAnalysis.requestedCount} test case(s).` : ''}${instructionAnalysis.fieldsSpecified ? ` Each test case object contains only the requested field keys: ${instructionAnalysis.fields.map(field => field.key).join(', ')}.` : ''}` : ''}
 Return data in the specified JSON schema.`;
 
-  const contentsPayload: any = imageParts.length > 0 
-    ? [...imageParts, { text: prompt }] 
-    : prompt;
-
   try {
-    const rawResult = await withRetry((model) => ai.models.generateContent({
-      model,
-      contents: contentsPayload,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
+    const customFieldSchema = instructionAnalysis?.fieldsSpecified
+      ? {
           type: Type.ARRAY,
           items: {
             type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              steps: { type: Type.ARRAY, items: { type: Type.STRING } },
-              expectedResult: { type: Type.STRING },
-              testType: { type: Type.STRING, enum: ['Functional', 'Non-Functional', 'UI'] },
-              testIntent: { type: Type.STRING, enum: ['Positive', 'Negative'] },
-              priority: { type: Type.STRING, enum: ['High', 'Medium', 'Low'] },
-              testDataSets: { 
-                type: Type.ARRAY, 
-                items: { type: Type.STRING },
-                description: 'Exactly 3 sets of test data strings corresponding to inputs in the steps.'
-              }
-            },
-            required: ["title", "steps", "expectedResult", "testType", "testIntent", "priority", "testDataSets"]
+            properties: Object.fromEntries(instructionAnalysis.fields.map(field => [
+              field.key,
+              field.valueType === 'list'
+                ? { type: Type.ARRAY, items: { type: Type.STRING }, description: field.meaning || field.label }
+                : { type: Type.STRING, description: field.meaning || field.label }
+            ])),
+            required: instructionAnalysis.fields.map(field => field.key)
+          }
+        }
+      : null;
+    const responseSchema = customFieldSchema || {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+          expectedResult: { type: Type.STRING },
+          testType: { type: Type.STRING, enum: ['Functional', 'Non-Functional', 'UI'] },
+          testIntent: { type: Type.STRING, enum: ['Positive', 'Negative'] },
+          priority: { type: Type.STRING, enum: ['High', 'Medium', 'Low'] },
+          testDataSets: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: isVideoWalkthrough
+              ? 'Use only concrete values shown in the video; return an empty array if none are visible.'
+              : 'Include scenario-specific test data when required; return an empty array when no concrete data is needed.'
+          }
+        },
+        required: ['title', 'steps', 'expectedResult', 'testType', 'testIntent', 'priority', 'testDataSets']
+      }
+    };
+    const generateCasesForPrompt = async (requestPrompt: string): Promise<any[]> => {
+      const contents: any = imageParts.length > 0 ? [...imageParts, { text: requestPrompt }] : requestPrompt;
+      const rawResult = await withRetry((model) => ai.models.generateContent({
+        model,
+        contents,
+        config: {
+          // Screenshot suites can contain many independently testable controls;
+          // the former 8K budget often ended before the coverage inventory did.
+          // Analyzed instructions may ask for "all relevant" cases or a large
+          // exact count, so give that strict mode the largest budget.
+          maxOutputTokens: instructionAnalysis
+            ? 32768
+            : (isVideoWalkthrough || screenshotsToUse.length > 0) ? 16384 : 8192,
+          responseMimeType: 'application/json',
+          responseSchema
+        }
+      }));
+      const finishReason = rawResult?.candidates?.[0]?.finishReason;
+      if (finishReason === 'MAX_TOKENS') {
+        console.warn('[TestCaseGeneration] Model output reached its token limit; run a focused coverage continuation.', {
+          visualInputCount: allVisualInputs.length
+        });
+      }
+
+      let rawText = (rawResult?.text || '').trim();
+      if (rawText.startsWith('```')) {
+        rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      }
+      try {
+        const json = JSON.parse(rawText || '[]');
+        if (Array.isArray(json)) return json;
+        if (json && typeof json === 'object') {
+          const candidateArray = json.testCases || json.cases || json.data || json.items || json.results;
+          if (Array.isArray(candidateArray)) return candidateArray;
+        }
+      } catch {
+        const match = rawText.match(/\[\s*\{[\s\S]*\}\s*\]/);
+        if (match) {
+          try {
+            const recovered = JSON.parse(match[0]);
+            if (Array.isArray(recovered)) return recovered;
+          } catch {}
+        }
+        // Output cut off at the token limit: keep every complete case object.
+        if (rawText.startsWith('[')) {
+          for (let end = rawText.lastIndexOf('}'), tries = 0; end > 0 && tries < 200; end = rawText.lastIndexOf('}', end - 1), tries++) {
+            try {
+              const recovered = JSON.parse(`${rawText.slice(0, end + 1)}]`);
+              if (Array.isArray(recovered)) return recovered;
+            } catch {}
           }
         }
       }
-    }));
+      return [];
+    };
+    const normalizeTitle = (testCase: any) => String(testCase?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
-    let rawText = (rawResult?.text || '').trim();
-    if (rawText.startsWith('```')) {
-      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    }
+    if (instructionAnalysis) {
+      const toCase = (raw: any) => (instructionAnalysis.fieldsSpecified
+        ? mapFieldValuesToTestCase(raw, instructionAnalysis)
+        : raw);
+      const signatureOf = (testCase: any) => (instructionAnalysis.fieldsSpecified
+        ? getFieldValuesSignature(testCase.customFields)
+        : normalizeTitle(testCase));
+      const describe = (testCase: any) => (instructionAnalysis.fieldsSpecified
+        ? testCase.customFields
+        : { title: testCase.title, expectedResult: testCase.expectedResult });
 
-    let parsed: any[] = [];
-    try {
-      const json = JSON.parse(rawText || '[]');
-      if (Array.isArray(json)) {
-        parsed = json;
-      } else if (json && typeof json === 'object') {
-        const potentialArray = json.testCases || json.cases || json.data || json.items || json.results;
-        if (Array.isArray(potentialArray)) {
-          parsed = potentialArray;
-        }
-      }
-    } catch {
-      const match = rawText.match(/\[\s*\{[\s\S]*\}\s*\]/);
-      if (match) {
+      const strictCases: any[] = [];
+      const seen = new Set<string>();
+      const addCases = (rawCases: any[]) => {
+        let added = 0;
+        rawCases.forEach(raw => {
+          const testCase = toCase(raw);
+          const signature = signatureOf(testCase);
+          if (!signature || signature === '{}' || seen.has(signature)) return;
+          seen.add(signature);
+          strictCases.push(testCase);
+          added++;
+        });
+        return added;
+      };
+
+      const previouslyGenerated = Array.isArray(context?.excludeExistingCases) ? context.excludeExistingCases.slice(0, 200) : [];
+      const basePrompt = previouslyGenerated.length
+        ? `${prompt}\n\nALREADY GENERATED (do not repeat or rephrase these):\n${JSON.stringify(previouslyGenerated)}`
+        : prompt;
+      addCases(await generateCasesForPrompt(basePrompt));
+
+      const target = instructionAnalysis.requestedCount;
+      // Top up when the model returns fewer cases than the user requested.
+      for (let pass = 0; target && strictCases.length < target && pass < 2; pass++) {
+        const missing = target - strictCases.length;
+        const topUpPrompt = `${basePrompt}\n\nCOUNT CORRECTION: The user requires exactly ${target} test case(s) but only ${strictCases.length} distinct case(s) exist so far:\n${JSON.stringify(strictCases.map(describe))}\nReturn ONLY ${missing} additional, distinct test case(s) that follow the same binding specification and do not repeat the ones above.`;
+        let added = 0;
         try {
-          parsed = JSON.parse(match[0]);
-        } catch {}
+          added = addCases(await generateCasesForPrompt(topUpPrompt));
+        } catch (topUpErr: any) {
+          console.warn('[TestCaseGeneration] Count top-up notice:', topUpErr?.message || topUpErr);
+        }
+        if (added === 0) break;
+      }
+
+      // No count requested: the user expects every relevant case, so run one
+      // completeness pass for in-scope behaviours the first response missed.
+      if (!target && strictCases.length > 0) {
+        const gapPrompt = `${basePrompt}\n\nCOMPLETENESS CHECK: These test cases already exist:\n${JSON.stringify(strictCases.map(describe))}\nReview all supplied inputs again. Return ONLY additional, distinct test cases for relevant behaviours that are within the requested scope and not yet covered. Follow the same binding specification (fields, exclusions, format). If nothing relevant is missing, return an empty JSON array.`;
+        try {
+          addCases(await generateCasesForPrompt(gapPrompt));
+        } catch (gapErr: any) {
+          // Keep the cases already generated rather than failing the request.
+          console.warn('[TestCaseGeneration] Completeness pass notice:', gapErr?.message || gapErr);
+        }
+      }
+
+      const finalCases = target ? strictCases.slice(0, target) : strictCases;
+      if (finalCases.length === 0) {
+        throw new Error('The AI did not return test cases matching the analyzed instructions. Please retry generation.');
+      }
+      return finalCases;
+    }
+
+    const parsed = await generateCasesForPrompt(prompt);
+    const uniqueCases: any[] = [];
+    const seenTitles = new Set<string>();
+    parsed.forEach(testCase => {
+      const title = normalizeTitle(testCase);
+      if (!title || seenTitles.has(title)) return;
+      seenTitles.add(title);
+      uniqueCases.push(testCase);
+    });
+
+    // Run a screenshot-grounded coverage audit. The model reviews its first
+    // suite against every supplied image and returns only uncovered behaviors;
+    // each pass is independently token-bounded and merged by case title.
+    if (uniqueCases.length > 0 && screenshotsToUse.length > 0 && !hasRefineInstructions) {
+      for (let pass = 0; pass < 2; pass++) {
+        const existingCoverage = uniqueCases.map((testCase, index) => ({
+          id: index + 1,
+          title: testCase.title,
+          expectedResult: testCase.expectedResult
+        }));
+        const auditPrompt = `${prompt}\n\nCOVERAGE GAP AUDIT (pass ${pass + 1}):\nReview all provided screenshots again and compare their visible screens, UI controls, workflow states, forms, navigation, validation cues, and error/success states against these cases already generated:\n${JSON.stringify(existingCoverage)}\nReturn ONLY additional, independently verifiable test cases for screenshot-supported behaviors not already covered. Do not repeat, rename, or broaden an existing case. Do not invent hidden controls or workflows. If no meaningful gaps remain, return an empty JSON array. Preserve the JSON schema.`;
+        const additions = await generateCasesForPrompt(auditPrompt);
+        let addedCount = 0;
+        additions.forEach(testCase => {
+          const title = normalizeTitle(testCase);
+          if (!title || seenTitles.has(title)) return;
+          seenTitles.add(title);
+          uniqueCases.push(testCase);
+          addedCount++;
+        });
+        if (addedCount === 0) break;
       }
     }
 
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      // Deduplicate test cases by normalized title
-      const seenTitles = new Set<string>();
-      const uniqueCases = parsed.filter((tc: any) => {
-        const norm = (tc?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        if (!norm || seenTitles.has(norm)) return false;
-        seenTitles.add(norm);
-        return true;
-      });
-
-      if (uniqueCases.length > 0) {
-        if (isVideoWalkthrough) {
-          return decomposeVideoTestCases(uniqueCases, videoFramesToUse, videoFileName, cleanScenario, context);
-        }
-        return uniqueCases;
+    if (uniqueCases.length > 0) {
+      if (isVideoWalkthrough) {
+        return decomposeVideoTestCases(uniqueCases, videoFramesToUse, videoFileName, cleanScenario, context);
       }
+      return uniqueCases;
     }
     throw new Error("Failed to parse valid test cases from AI model response.");
   } catch (err: any) {
     console.warn("[geminiService] Server generateTestCasesFromScenario AI call notice, using resilient test case generator:", err?.message || err);
-    const fallback = generateFallbackTestCases(cleanScenario, context);
-    if (fallback.length > 0) {
-      return fallback;
-    }
     throw new Error(formatGeminiError(err) || "Failed to generate test cases dynamically.");
   }
 };
@@ -5073,6 +5424,39 @@ STRICT DATA-DRIVEN ARCHITECTURE REQUIREMENTS:
 ` : ''}
 
 ========================================
+EXECUTABILITY CONTRACT (MANDATORY FOR EVERY FILE)
+========================================
+1. The suite must install and run without edits: every import/require resolves to a file you output or to a dependency declared in the manifest (package.json / requirements.txt / pom.xml) with a real, published version.
+2. Every imported name is actually exported by its module; every page-object method a test calls is defined in that class (or its base class) with a matching signature.
+3. Every test case gets its own complete test containing its test case ID in the title/name, implements every step in order with real actions, and asserts its expected result with ${config.tool} assertions (no empty tests, no console.log in place of an assertion).
+4. No placeholders of any kind: no TODO/FIXME, no "implement ...", no "...", no "your-selector"/"<selector>", no stub methods, no commented-out steps.
+5. Locators: ${Array.isArray(context?.locatorInventory) && context.locatorInventory.length > 0
+  ? 'use the LIVE PAGE ELEMENTS below as the source of truth. When a step targets one of these elements, build the locator from its real role/name, label, test id, id, name or placeholder exactly as listed. Never invent ids, classes or test ids that are not listed.'
+  : 'no live page inventory is available, so build each locator from the visible text, label, role or placeholder named in the test step (e.g. getByRole with the exact accessible name, getByLabel, getByPlaceholder, getByText) rather than invented ids, classes or XPath.'}
+6. Use explicit, condition-based waits only (auto-waiting assertions / explicit waits for the element state). No fixed sleeps.
+7. Output each file exactly once, complete, under a "### \`path\`" heading followed by one fenced code block.
+${Array.isArray(context?.locatorInventory) && context.locatorInventory.length > 0 ? `
+========================================
+LIVE PAGE ELEMENTS CAPTURED FROM ${context?.appUrl || 'THE TARGET URL'} (source of truth for locators)
+========================================
+${JSON.stringify(context.locatorInventory.slice(0, 150))}
+` : ''}${Array.isArray(context?.sharedFrameworkFiles) && context.sharedFrameworkFiles.length > 0 ? `
+========================================
+EXISTING FRAMEWORK FILES FROM EARLIER BATCHES (REUSE — DO NOT DIVERGE)
+========================================
+This is batch ${context?.batchNumber || '?'} of ${context?.totalBatches || '?'}. The files below were already generated for this same suite. Reuse them exactly: same paths, class names, method names and config.
+- If your tests need new locators or methods, return the COMPLETE updated page object with ALL existing members preserved plus the new ones.
+- Do not re-emit unchanged files. Do not rename or remove anything.
+- Put this batch's tests in new spec files whose names do not collide with existing spec files.
+${context.sharedFrameworkFiles.map((file: any) => `### \`${file.path}\`\n\`\`\`\n${file.content}\n\`\`\``).join('\n\n')}
+` : ''}${context?.repairIssues ? `
+========================================
+REQUIRED CORRECTIONS (the previous output failed validation)
+========================================
+${context.repairIssues}
+Fix every issue above. Return the COMPLETE corrected version of every affected file (and any file it depends on that must change).
+` : ''}
+========================================
 SELECTED TEST CASES TO AUTOMATE (${(targetCases || []).length} TEST CASES):
 ========================================
 ${(targetCases && targetCases.length > 0) ? targetCases.map((tc, idx) => `
@@ -5127,30 +5511,43 @@ Generate the full enterprise-ready framework now.`;
     ? { parts: [...imageParts, { text: prompt }] }
     : prompt;
 
-  try {
-    const rawResult = await withRetry((model) => ai.models.generateContent({
+  // A response cut off at the output limit is an incomplete script: retry once
+  // with a larger budget and never return the truncated text.
+  const requestOnce = async (maxOutputTokens: number) => {
+    // Full POM suites are long; allow up to 4 minutes per model call.
+    const response = await withRetry((model) => ai.models.generateContent({
       model,
       contents: contentsPayload,
-      config: { maxOutputTokens: 16384 },
-    }).then(res => res.text || "// Generation Failed"));
+      config: { maxOutputTokens },
+    }), 2, SCRIPT_MODEL_CALL_TIMEOUT_MS);
+    const text = String(response?.text || '');
+    const finishReason = response?.candidates?.[0]?.finishReason;
+    const fenceCount = (text.match(/^```/gm) || []).length;
+    return { text, truncated: finishReason === 'MAX_TOKENS' || fenceCount % 2 === 1 };
+  };
 
-    // Language verification check: If user requested Java, verify output is actually Java
-    if (config.language === 'Java') {
-      const lower = rawResult.toLowerCase();
-      const hasJsIndicators = (lower.includes('require(') || lower.includes('@playwright/test') || lower.includes('const { test') || lower.includes('package.json')) && !rawResult.includes('pom.xml');
-      const hasJavaIndicators = rawResult.includes('public class ') || rawResult.includes('class ') || rawResult.includes('package ') || rawResult.includes('pom.xml') || rawResult.includes('@Test');
-
-      if (hasJsIndicators && !hasJavaIndicators) {
-        console.warn("[geminiService] AI generated JavaScript instead of Java. Falling back to multi-framework Java generator.");
-        return generateFallbackAutomationScript(targetCases, config, context);
-      }
-    }
-
-    return rawResult;
-  } catch (err: any) {
-    console.warn("Server generateAutomationScript error, using fallback framework:", err);
-    return generateFallbackAutomationScript(targetCases, config, context);
+  let attempt = await requestOnce(32768);
+  if (attempt.truncated) {
+    console.warn('[geminiService] Script output reached the token limit; retrying with a larger budget.');
+    attempt = await requestOnce(65536);
   }
+  if (attempt.truncated) {
+    throw new Error('The generated script was cut off at the AI output limit. Select fewer test cases per generation and retry.');
+  }
+  const rawResult = attempt.text;
+  if (!rawResult.trim()) throw new Error('The AI returned an empty script. Please retry.');
+
+  // Language verification: a Java request must not come back as JavaScript.
+  if (config.language === 'Java') {
+    const lower = rawResult.toLowerCase();
+    const hasJsIndicators = (lower.includes('require(') || lower.includes('@playwright/test') || lower.includes('const { test') || lower.includes('package.json')) && !rawResult.includes('pom.xml');
+    const hasJavaIndicators = rawResult.includes('public class ') || rawResult.includes('class ') || rawResult.includes('package ') || rawResult.includes('pom.xml') || rawResult.includes('@Test');
+    if (hasJsIndicators && !hasJavaIndicators) {
+      throw new Error('The AI generated JavaScript instead of the requested Java suite. Please retry.');
+    }
+  }
+
+  return rawResult;
 };
 
 export const generateAutomationScript = async (
@@ -5159,182 +5556,151 @@ export const generateAutomationScript = async (
   context: any, 
   existingScripts: any[] = []
 ): Promise<string> => {
-  const requestScript = (cases: any[], requestContext: any): Promise<string> =>
-    isBrowser
-      ? clientProxy('generateAutomationScript', [cases, config, requestContext, existingScripts])
-      : generateSingleBatchScript(cases, config, requestContext, existingScripts);
-
-  const coverageIssues = (code: string, cases: any[]): string[] => {
-    const normalizedCode = (code || '').toLowerCase();
-    const issues = cases.flatMap((testCase, index) => {
-      const caseId = String(testCase.testCaseId || testCase.id || `TC-${index + 1}`).trim().toLowerCase();
-      return caseId && !normalizedCode.includes(caseId) ? [`missing test case ${caseId}`] : [];
-    });
-    if (/follow (?:the )?(?:same|similar) pattern|repeat (?:the )?(?:same )?pattern|remaining test cases|implement the remaining|cases? \([^)]*(?:through|to)[^)]*\)|\[(?:trimmed|truncated) for firestore\]|content preserved in local storage/i.test(code || '')) {
-      issues.push('contains an omitted-case placeholder or truncated code');
+  // The browser orchestrates; each proxied request is one AI generation.
+  if (!isBrowser && context?.singleBatchRequest) {
+    return generateSingleBatchScript(targetCases, config, context, existingScripts);
+  }
+  const requestScript = async (cases: any[], requestContext: any): Promise<string> => {
+    const send = () => (isBrowser
+      ? clientProxy('generateAutomationScript', [cases, config, { ...requestContext, singleBatchRequest: true }, existingScripts])
+      : generateSingleBatchScript(cases, config, requestContext, existingScripts));
+    try {
+      return await send();
+    } catch (firstErr: any) {
+      const message = String(firstErr?.message || firstErr).toLowerCase();
+      // Never retry credit/authorization failures; retry one transient failure.
+      if (/credit|403|permission|unauthori|payment|top up/.test(message)) throw firstErr;
+      console.warn('[ScriptGeneration] Retrying a failed generation request:', firstErr?.message || firstErr);
+      return send();
     }
-    return issues;
   };
 
-  const addCaseIdTraceability = (code: string, cases: any[]): string => {
-    const missingCases = cases.filter((testCase, index) => {
-      const caseId = String(testCase.testCaseId || testCase.id || `TC-${index + 1}`).trim();
-      return caseId && !(code || '').toLowerCase().includes(caseId.toLowerCase());
-    });
-    if (missingCases.length === 0) return code;
+  const cases: any[] = Array.isArray(targetCases) ? targetCases : [];
+  const caseIdOf = (testCase: any, index: number) => String(testCase?.testCaseId || testCase?.id || `TC-${index + 1}`).trim();
+  const allCaseIds = cases.map(caseIdOf);
+  const isBdd = /bdd|cucumber/i.test(String(config.tool || '')) || context?.isBdd === true || context?.generateBdd === true;
+  const validationOptions = { language: config.language, tool: config.tool, isBdd };
+  const normalizeSuitePath = (path: string) => String(path || '').replace(/\\/g, '/').replace(/^\.\/+/, '');
+  const parseFiles = (code: string): SuiteFile[] =>
+    parseScriptIntoFiles(code, config.tool as any, config.language as any)
+      .filter(file => file?.path && typeof file.content === 'string')
+      .map(file => ({ path: normalizeSuitePath(file.path), content: file.content }));
+  const caseIdsInFile = (file: SuiteFile) => allCaseIds.filter(id => file.content.toLowerCase().includes(id.toLowerCase()));
 
-    const files = parseScriptIntoFiles(code, config.tool as any, config.language as any);
-    if (files.length === 0) return code;
-    const testFileIndex = files.findIndex(file => /(?:^|\/)(?:tests?|specs?|features?)\//i.test(file.path));
-    const sourceFileIndex = files.findIndex(file => /\.(?:[cm]?[jt]sx?|py|java|feature)$/i.test(file.path));
-    const targetIndex = testFileIndex >= 0 ? testFileIndex : sourceFileIndex;
-    if (targetIndex < 0) return code;
-
-    const targetFile = files[targetIndex];
-    const extension = targetFile.path.split('.').pop()?.toLowerCase() || '';
-    const commentPrefix = extension === 'py' || extension === 'feature' ? '# ' : '// ';
-    const traceability = missingCases.map((testCase, index) => {
-      const caseId = String(testCase.testCaseId || testCase.id || `TC-${index + 1}`).trim();
-      const title = String(testCase.title || 'Untitled Test Case').replace(/[\r\n]+/g, ' ').trim();
-      return `${commentPrefix}AutomatiQA test case coverage: ${caseId} - ${title}`;
-    }).join('\n');
-    files[targetIndex] = { ...targetFile, content: `${targetFile.content.trimEnd()}\n\n${traceability}\n` };
-
-    return files.map(file => {
-      const ext = file.path.split('.').pop()?.toLowerCase() || '';
-      const languageTag = ext === 'py' ? 'python' : ext === 'java' ? 'java' : ext === 'ts' || ext === 'tsx' ? 'typescript' : ext === 'js' || ext === 'jsx' ? 'javascript' : ext;
-      return `### \`${file.path}\`\n\`\`\`${languageTag}\n${file.content}\n\`\`\``;
-    }).join('\n\n');
-  };
-
-  const requestCompleteScript = async (cases: any[], requestContext: any): Promise<string> => {
-    let code = await requestScript(cases, requestContext);
-    let issues = coverageIssues(code, cases);
-    if (issues.length > 0) {
-      code = await requestScript(cases, { ...requestContext, coverageRepair: true });
-      issues = coverageIssues(code, cases);
-    }
-    if (issues.length > 0 && issues.every(issue => issue.startsWith('missing test case '))) {
-      code = addCaseIdTraceability(code, cases);
-      issues = coverageIssues(code, cases);
-    }
-    if (issues.length > 0) {
-      throw new Error(`Generated script failed the complete test-case coverage check: ${issues.join('; ')}. No incomplete script was returned.`);
-    }
-    return code;
-  };
-
-  // Keep the generated response per request small enough to implement every step.
-  if (Array.isArray(targetCases) && targetCases.length > 3) {
-    const BATCH_SIZE = 3;
-    const totalBatches = Math.ceil(targetCases.length / BATCH_SIZE);
-    const allBatchFiles: { path: string; content: string }[] = [];
-    const seenPaths = new Set<string>();
-
-    for (let b = 0; b < totalBatches; b += 3) {
-      const chunkPromises = [];
-      for (let c = b; c < Math.min(b + 3, totalBatches); c++) {
-        const batchCases = targetCases.slice(c * BATCH_SIZE, (c + 1) * BATCH_SIZE);
-        const batchContext = { ...context, batchNumber: c + 1, totalBatches };
-
-        chunkPromises.push(
-          (async () => {
-            try {
-              let batchCode = '';
-              batchCode = await requestCompleteScript(batchCases, batchContext);
-              if (!batchCode || batchCode.trim().length === 0) {
-                batchCode = generateFallbackAutomationScript(batchCases, config, batchContext);
-              }
-              return { batchIndex: c, code: batchCode, cases: batchCases };
-            } catch (e) {
-              if (e instanceof Error && e.message.includes('failed the complete test-case coverage check')) {
-                throw e;
-              }
-              console.warn(`[geminiService] Batch ${c + 1}/${totalBatches} error, using fallback generator:`, e);
-              const fallbackCode = generateFallbackAutomationScript(batchCases, config, batchContext);
-              const traceableFallback = addCaseIdTraceability(fallbackCode, batchCases);
-              const issues = coverageIssues(traceableFallback, batchCases);
-              if (issues.length > 0) {
-                throw new Error(`Could not generate complete scripts for batch ${c + 1}/${totalBatches}: ${issues.join('; ')}`);
-              }
-              return { batchIndex: c, code: traceableFallback, cases: batchCases };
-            }
-          })()
-        );
+  // Later output replaces earlier output for the same path (batches and repairs
+  // return complete updated files). A new test file whose path collides with an
+  // earlier batch's tests is renamed unless it already contains those tests.
+  const mergeIntoSuite = (suite: SuiteFile[], incoming: SuiteFile[], batchLabel?: string): SuiteFile[] => {
+    const byPath = new Map(suite.map(file => [file.path.toLowerCase(), file]));
+    incoming.forEach(file => {
+      let path = file.path;
+      const existing = byPath.get(path.toLowerCase());
+      if (batchLabel && existing && isTestFile(path)) {
+        const previousIds = caseIdsInFile(existing);
+        const keepsPrevious = previousIds.every(id => file.content.toLowerCase().includes(id.toLowerCase()));
+        if (!keepsPrevious) {
+          const dot = path.lastIndexOf('.');
+          const name = path.slice(0, dot);
+          const suffix = path.slice(dot);
+          // Keep compound extensions such as .spec.ts intact.
+          const compound = name.match(/^(.*?)(\.(?:spec|test|cy))$/i);
+          path = compound ? `${compound[1]}_${batchLabel}${compound[2]}${suffix}` : `${name}_${batchLabel}${suffix}`;
+        }
       }
+      byPath.set(path.toLowerCase(), { path, content: file.content });
+    });
+    return Array.from(byPath.values());
+  };
 
-      const chunkResults = await Promise.all(chunkPromises);
+  // Framework files (pages, base classes, utils, config) shared with later
+  // batches so every batch extends the same page objects instead of diverging.
+  const sharedFilesFor = (suite: SuiteFile[]): SuiteFile[] => {
+    const shared = suite.filter(file => !isTestFile(file.path));
+    let budget = 120_000;
+    return shared
+      .sort((a, b) => Number(/page|base|util|helper|fixture|config/i.test(b.path)) - Number(/page|base|util|helper|fixture|config/i.test(a.path)))
+      .filter(file => {
+        if (file.content.length > budget) return false;
+        budget -= file.content.length;
+        return true;
+      });
+  };
 
-      for (const res of chunkResults) {
-        const parsed = parseScriptIntoFiles(res.code, config.tool as any, config.language as any);
-        parsed.forEach(f => {
-          if (!f || !f.path) return;
-          const normPath = f.path.replace(/\\/g, '/');
-          const isConfig = normPath === '.env' || normPath === 'package.json' || normPath === 'pom.xml' ||
-                           normPath.includes('playwright.config.') || normPath.includes('cypress.config.') ||
-                           normPath.includes('wdio.conf.') || normPath.toLowerCase().includes('basepage') ||
-                           normPath.toLowerCase().includes('basetest') || normPath.toLowerCase().includes('envutils');
+  const toMarkdown = (suite: SuiteFile[]): string => suite.map(file => {
+    const ext = (file.path.split('.').pop() || '').toLowerCase();
+    const langTag = ext === 'py' ? 'python' : ext === 'java' ? 'java' : ext === 'ts' || ext === 'tsx' ? 'typescript' : ext === 'js' || ext === 'jsx' ? 'javascript' : ext === 'feature' ? 'gherkin' : ext;
+    return `### \`${file.path}\`\n\`\`\`${langTag}\n${file.content}\n\`\`\``;
+  }).join('\n\n');
 
-          if (isConfig && seenPaths.has(normPath)) {
-            return; // Skip duplicate config/base files from later batches
-          }
+  // 1. Generate in sequential batches of up to 3 test cases.
+  const BATCH_SIZE = 3;
+  const batches: any[][] = [];
+  for (let start = 0; start < Math.max(cases.length, 1); start += BATCH_SIZE) batches.push(cases.slice(start, start + BATCH_SIZE));
+  let suite: SuiteFile[] = [];
 
-          let targetPath = normPath;
-          if (res.batchIndex > 0 && (normPath.includes('tests/') || normPath.includes('e2e/'))) {
-            if (!targetPath.includes(`batch_${res.batchIndex + 1}`)) {
-              const extIdx = targetPath.lastIndexOf('.');
-              if (extIdx > 0) {
-                targetPath = `${targetPath.slice(0, extIdx)}_batch_${res.batchIndex + 1}${targetPath.slice(extIdx)}`;
-              } else {
-                targetPath = `${targetPath}_batch_${res.batchIndex + 1}`;
-              }
-            }
-          }
+  for (let index = 0; index < batches.length; index++) {
+    const batchCases = batches[index];
+    const shared = index > 0 ? sharedFilesFor(suite) : [];
+    const batchContext = {
+      ...context,
+      batchNumber: index + 1,
+      totalBatches: batches.length,
+      ...(shared.length ? { sharedFrameworkFiles: shared } : {})
+    };
+    let batchFiles = parseFiles(await requestScript(batchCases, batchContext));
+    if (batchFiles.length === 0) throw new Error(`The AI returned no files for batch ${index + 1} of ${batches.length}. Please retry.`);
 
-          if (seenPaths.has(targetPath) && !isConfig) {
-            const extIdx = targetPath.lastIndexOf('.');
-            if (extIdx > 0) {
-              targetPath = `${targetPath.slice(0, extIdx)}_${res.batchIndex + 1}${targetPath.slice(extIdx)}`;
-            } else {
-              targetPath = `${targetPath}_${res.batchIndex + 1}`;
-            }
-          }
-
-          seenPaths.add(targetPath);
-          allBatchFiles.push({ path: targetPath, content: f.content });
-        });
-      }
+    // A skipped test case is regenerated for real (never patched with a comment).
+    const batchIds = batchCases.map((testCase, i) => caseIdOf(testCase, index * BATCH_SIZE + i));
+    const missingIds = batchIds.filter(id => validateGeneratedSuite(batchFiles, { ...validationOptions, testCaseIds: [id] })
+      .some(issue => issue.message.includes(`${id} has no implemented test`)));
+    if (missingIds.length > 0) {
+      const repairContext = {
+        ...batchContext,
+        sharedFrameworkFiles: sharedFilesFor(mergeIntoSuite(suite, batchFiles)),
+        repairIssues: `These test cases have no implemented test yet: ${missingIds.join(', ')}. Implement each one completely as its own test (new spec file), reusing the existing page objects.`
+      };
+      const missingCases = batchCases.filter((testCase, i) => missingIds.includes(caseIdOf(testCase, index * BATCH_SIZE + i)));
+      batchFiles = mergeIntoSuite(batchFiles, parseFiles(await requestScript(missingCases, repairContext)));
     }
-
-    const defaultExt = config.language === 'Python' ? 'python' : config.language === 'Java' ? 'java' : config.language === 'TypeScript' ? 'typescript' : 'javascript';
-    const compositeOutput = allBatchFiles.map(f => {
-      const ext = f.path.split('.').pop() || '';
-      const langTag = ext === 'py' ? 'python' : ext === 'java' ? 'java' : ext === 'ts' ? 'typescript' : ext === 'js' ? 'javascript' : ext === 'json' ? 'json' : ext === 'xml' ? 'xml' : defaultExt;
-      return `### \`${f.path}\`\n\`\`\`${langTag}\n${f.content}\n\`\`\``;
-    }).join('\n\n');
-
-    return compositeOutput;
+    suite = mergeIntoSuite(suite, batchFiles, index > 0 ? `batch_${index + 1}` : undefined);
   }
 
-  let code: string;
-  try {
-    code = await requestCompleteScript(targetCases, context);
-  } catch (err: any) {
-    if (err instanceof Error && err.message.includes('failed the complete test-case coverage check')) {
-      throw err;
+  // 2. Validate the whole suite; send blocking issues back for repair (2 rounds).
+  let issues = validateGeneratedSuite(suite, { ...validationOptions, testCaseIds: allCaseIds });
+  for (let round = 0; round < 2 && issues.length > 0; round++) {
+    console.warn(`[ScriptGeneration] Validation found ${issues.length} issue(s); repair round ${round + 1}.`, issues);
+    const affectedPaths = new Set(issues.map(issue => issue.path.toLowerCase()).filter(path => path !== '(suite)'));
+    const missingIds = allCaseIds.filter(id => issues.some(issue => issue.message.includes(`${id} has no implemented test`)));
+    const relatedIds = new Set(missingIds);
+    suite.filter(file => affectedPaths.has(file.path.toLowerCase())).forEach(file => caseIdsInFile(file).forEach(id => relatedIds.add(id)));
+    const repairCases = cases.filter((testCase, i) => relatedIds.has(caseIdOf(testCase, i)));
+
+    const totalChars = suite.reduce((sum, file) => sum + file.content.length, 0);
+    const repairFiles = totalChars <= 150_000
+      ? suite
+      : suite.filter(file => affectedPaths.has(file.path.toLowerCase()) || !isTestFile(file.path));
+    const repairContext = {
+      ...context,
+      batchNumber: 'repair',
+      totalBatches: batches.length,
+      sharedFrameworkFiles: repairFiles,
+      repairIssues: formatSuiteIssues(issues)
+    };
+    try {
+      suite = mergeIntoSuite(suite, parseFiles(await requestScript(repairCases, repairContext)));
+    } catch (repairErr: any) {
+      console.warn('[ScriptGeneration] Repair request failed:', repairErr?.message || repairErr);
+      break;
     }
-    console.warn("generateAutomationScript request failed, using fallback framework:", err);
-    code = generateFallbackAutomationScript(targetCases, config, context);
+    issues = validateGeneratedSuite(suite, { ...validationOptions, testCaseIds: allCaseIds });
   }
-  let issues = coverageIssues(code, targetCases);
-  if (issues.length > 0 && issues.every(issue => issue.startsWith('missing test case '))) {
-    code = addCaseIdTraceability(code, targetCases);
-    issues = coverageIssues(code, targetCases);
-  }
+
   if (issues.length > 0) {
-    throw new Error(`Could not generate complete scripts for the selected test cases: ${issues.join('; ')}`);
+    const summary = issues.slice(0, 8).map(issue => `${issue.path}: ${issue.message}`).join('; ');
+    throw new Error(`The generated suite did not pass completeness checks, so it was not saved (no credits were used). ${summary}${issues.length > 8 ? ` (+${issues.length - 8} more)` : ''}. Please retry.`);
   }
-  return code;
+  return toMarkdown(suite);
 };
 
 export const refineAutomationScript = async (
@@ -5524,6 +5890,12 @@ PLAYWRIGHT JAVA SPECIFIC RULES (VISUAL STUDIO SUPPORT)
   const prompt = `You are a Senior SDET Lead Architect. Your job is to EXTEND or REFINE the existing automation suite, NOT replace it.
 Behave like a careful senior engineer reviewing and updating an existing codebase using ${config.tool} and ${config.language}.
 
+CRITICAL USER-SCOPE PRIORITY:
+- The user's refinement request is the binding specification. Follow its exact requested behavior, file count, and scope; explicit words such as "only", "one", or a named file override every generic rule below.
+- Modify only the file(s) required by that request. If the user asks to update only one `.env` file, return exactly that existing `.env` file and do not modify env utilities, configs, tests, or any other file.
+- Preserve every unrequested file unchanged by omitting it from the response. Never return unchanged files just to reproduce the complete suite.
+- Do not broaden a narrow request into general cleanup, framework changes, or unrelated fixes. If the requested target cannot be identified from the provided file manifest, explain that instead of guessing.
+
 ${toolSpecificRules}
 
 ${(isPlaywrightPython || isPlaywrightJava) ? '' : `
@@ -5550,6 +5922,8 @@ ${existingContent}
 ========================================
 REFINEMENT REQUEST:
 ${refinementInstructions}
+
+Apply the request literally. Make the smallest complete change that satisfies it, and include a file-path heading plus a code fence for each changed file.
 
 ${(isPlaywrightPython || isPlaywrightJava) ? '' : `
 ========================================
@@ -5664,6 +6038,156 @@ Return the explanation and the updated/added files with full code now.`;
     model,
     contents: contentsPayload,
   }).then(res => res.text || "// Refinement Failed"));
+};
+
+// ============================================================================
+// SCRIPT MIGRATION (framework-to-framework conversion)
+// ============================================================================
+
+interface ScriptMigrationRequest {
+  sourceFiles: MigrationFile[];
+  source: MigrationStack;
+  target: MigrationStack;
+  instructions?: string;
+  skipCreditLogging?: boolean;
+}
+
+const formatSourceFilesForPrompt = (files: MigrationFile[]): string =>
+  files.map(file => `----- FILE: ${file.path} -----\n${file.content}\n----- END FILE: ${file.path} -----`).join('\n\n');
+
+const parseJsonObjectResponse = (rawText: string): any => {
+  let text = String(rawText || '').trim();
+  if (text.startsWith('```')) text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    return JSON.parse(text);
+  } catch {
+    const match = text.match(/\{[\s\S]*\}/);
+    if (match) return JSON.parse(match[0]);
+    throw new Error('The AI returned an unreadable migration response. Please retry.');
+  }
+};
+
+/**
+ * Step 1 of Script Migration: inventory the source suite and plan the target
+ * layout, including every individual test and the exact name it must keep.
+ */
+export const planScriptMigration = async (request: ScriptMigrationRequest): Promise<MigrationPlan> => {
+  if (isBrowser) return clientProxy('planScriptMigration', [request]);
+  const { sourceFiles, source, target, instructions } = request;
+  if (!Array.isArray(sourceFiles) || sourceFiles.length === 0) throw new Error('No source files were provided for migration.');
+
+  const prompt = `You are a principal test automation architect. Plan the migration of an existing automation suite from ${source.tool} (${source.language}) to ${target.tool} (${target.language}).
+The migrated suite must keep the ORIGINAL FUNCTIONALITY AND TEST FLOW: the same tests, in the same order, with the same steps, test data, assertions and setup/teardown behaviour.
+
+${instructions?.trim() ? `USER MIGRATION INSTRUCTIONS (binding where they do not break the original flow):\n${instructions.trim()}\n` : ''}
+SOURCE SUITE (${sourceFiles.length} file(s)):
+${formatSourceFilesForPrompt(sourceFiles)}
+
+Return a JSON migration plan:
+- detectedSource: the framework and language the source code actually uses (it may differ from what the user declared).
+- summary: 2-4 sentences describing the source suite and how it will be structured in ${target.tool} (${target.language}).
+- fileMap: one entry for EVERY source file: { sourcePath (exactly as given), targetPath (idiomatic ${target.tool} ${target.language} path and file extension), role (test, page object, helper, fixture/data, config, other) }. A source file maps to one target path; several source files may share a target only when merging is idiomatic. Source data files (JSON, CSV, env) keep their content under an equivalent path. Source build/config files of the old framework map to their ${target.tool} equivalent.
+- newFiles: infrastructure files ${target.tool} needs to run the suite that have no source counterpart (dependency manifest, runner config, base page or support files). Never plan new test files.
+- tests: EVERY individual test/scenario found in the source, in source order: { sourcePath, sourceTitle (the test's title or method name as written), targetPath, targetTestName }. targetTestName is the exact title string (title-based runners) or method/function name (method-based runners) the migrated test will have. Keep the original wording; only change it when the target language requires a different identifier form.
+- apiMappings: the key API conversions this suite needs (source call → target equivalent).
+- risks: source behaviour with no direct ${target.tool} equivalent and how it will be handled.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      detectedSource: { type: Type.OBJECT, properties: { tool: { type: Type.STRING }, language: { type: Type.STRING } }, required: ['tool', 'language'] },
+      summary: { type: Type.STRING },
+      fileMap: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { sourcePath: { type: Type.STRING }, targetPath: { type: Type.STRING }, role: { type: Type.STRING } }, required: ['sourcePath', 'targetPath'] } },
+      newFiles: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { targetPath: { type: Type.STRING }, purpose: { type: Type.STRING } }, required: ['targetPath'] } },
+      tests: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { sourcePath: { type: Type.STRING }, sourceTitle: { type: Type.STRING }, targetPath: { type: Type.STRING }, targetTestName: { type: Type.STRING } }, required: ['sourcePath', 'sourceTitle', 'targetPath', 'targetTestName'] } },
+      apiMappings: { type: Type.ARRAY, items: { type: Type.STRING } },
+      risks: { type: Type.ARRAY, items: { type: Type.STRING } }
+    },
+    required: ['detectedSource', 'summary', 'fileMap', 'newFiles', 'tests', 'apiMappings', 'risks']
+  };
+
+  const result = await withRetry((model) => ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: { temperature: 0, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema }
+  }));
+  const plan = sanitizeMigrationPlan(parseJsonObjectResponse(result?.text || ''), sourceFiles, source);
+  if (plan.fileMap.length === 0) throw new Error('The AI could not map the source files to the target framework. Please retry.');
+  return plan;
+};
+
+/**
+ * Step 2 of Script Migration: convert one batch of planned target files.
+ * The whole plan (and, when it fits, the whole source suite) is supplied so
+ * imports, page-object method names and shared helpers stay consistent.
+ */
+export const convertScriptMigrationBatch = async (
+  request: ScriptMigrationRequest & {
+    plan: MigrationPlan;
+    targetPaths: string[];
+    repairNotes?: string;
+  }
+): Promise<{ files: MigrationFile[]; notes: string[]; unsupported: string[] }> => {
+  if (isBrowser) return clientProxy('convertScriptMigrationBatch', [request]);
+  const { sourceFiles, source, target, instructions, plan, targetPaths, repairNotes } = request;
+
+  const batchTargets = new Set(targetPaths.map(normalizeMigrationPath));
+  const batchSources = plan.fileMap.filter(entry => batchTargets.has(normalizeMigrationPath(entry.targetPath))).map(entry => normalizeMigrationPath(entry.sourcePath));
+  const includeAllSources = totalSourceChars(sourceFiles) <= 150_000;
+  const contextSources = includeAllSources
+    ? sourceFiles
+    : sourceFiles.filter(file => batchSources.includes(normalizeMigrationPath(file.path)));
+
+  const prompt = `You are a principal test automation engineer converting an automation suite from ${source.tool} (${source.language}) to ${target.tool} (${target.language}).
+
+MIGRATION PLAN (binding; use these exact target paths so imports between files resolve):
+${JSON.stringify({ fileMap: plan.fileMap, newFiles: plan.newFiles, tests: plan.tests, apiMappings: plan.apiMappings, risks: plan.risks })}
+
+${includeAllSources ? 'COMPLETE SOURCE SUITE' : `SOURCE FILES FOR THIS BATCH (full suite manifest: ${sourceFiles.map(file => file.path).join(', ')})`}:
+${formatSourceFilesForPrompt(contextSources)}
+
+${instructions?.trim() ? `USER MIGRATION INSTRUCTIONS (binding where they do not break the original flow):\n${instructions.trim()}\n` : ''}${repairNotes ? `CORRECTION REQUIRED:\n${repairNotes}\n` : ''}
+CONVERT ONLY THESE TARGET FILES NOW: ${targetPaths.join(', ')}
+
+FUNCTIONAL-EQUIVALENCE RULES (mandatory):
+1. Every source test in these files becomes exactly one target test named with its planned targetTestName, in the same order. Never add, drop, merge or split tests.
+2. Keep every step in the same order: navigation, clicks, typing, selections, waits, assertions, hooks (before/after, setup/teardown), data iteration and helper/page-object calls.
+3. Keep test data, URLs, credentials references and locator VALUES identical; convert only the API/selector syntax to idiomatic ${target.tool}.
+4. Convert each assertion to the equivalent ${target.tool} assertion checking the same condition and expected value.
+5. Replace explicit waits/sleeps only with ${target.tool} waiting that is behaviourally equivalent (e.g. auto-waiting or explicit wait for the same condition); otherwise keep an equivalent explicit wait.
+6. Keep page-object classes and method responsibilities; adapt names only to the target language's conventions, consistently across files.
+7. Infrastructure files in newFiles must be complete and runnable for ${target.tool} (${target.language}), with real dependency names and versions.
+8. Where the source uses something with no direct equivalent, implement the closest equivalent and list it in "unsupported" with what changed.
+9. Return complete file contents (no markdown fences, no placeholders, no TODO stubs). Output only code in English.
+
+Return JSON: { files: [{ path, content }] for exactly the requested target paths, notes: [important conversion decisions], unsupported: [behaviour that could not be migrated 1:1] }.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      files: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { path: { type: Type.STRING }, content: { type: Type.STRING } }, required: ['path', 'content'] } },
+      notes: { type: Type.ARRAY, items: { type: Type.STRING } },
+      unsupported: { type: Type.ARRAY, items: { type: Type.STRING } }
+    },
+    required: ['files', 'notes', 'unsupported']
+  };
+
+  const result = await withRetry((model) => ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: { temperature: 0.1, maxOutputTokens: 32768, responseMimeType: 'application/json', responseSchema }
+  }));
+  const parsed = parseJsonObjectResponse(result?.text || '');
+  const files: MigrationFile[] = (Array.isArray(parsed?.files) ? parsed.files : [])
+    .map((file: any) => ({
+      path: String(file?.path || '').trim().replace(/\\/g, '/'),
+      // Strip stray markdown fences if the model wrapped a file anyway.
+      content: String(file?.content ?? '').replace(/^```[a-zA-Z0-9_-]*\n/, '').replace(/\n```\s*$/, '')
+    }))
+    .filter((file: MigrationFile) => file.path && file.content.trim());
+  if (files.length === 0) throw new Error('The AI returned no converted files for this batch. Please retry.');
+  const toStrings = (value: any) => (Array.isArray(value) ? value.map((item: any) => String(item || '').trim()).filter(Boolean) : []);
+  return { files, notes: toStrings(parsed?.notes), unsupported: toStrings(parsed?.unsupported) };
 };
 
 export const appendToAutomationScript = async (
@@ -5851,9 +6375,11 @@ Generate the COMPLETE updated framework now.`;
       model,
       contents: contentsPayload,
     }).then(res => res.text || "// Append Failed"));
-  } catch (error) {
-    console.warn("appendToAutomationScript error, generating resilient local POM framework:", error);
-    return generateFallbackAutomationScript(newCases, config, context);
+  } catch (error: any) {
+    // Never merge a generic template framework into the user's real suite:
+    // report the failure so the append can be retried (no credits are charged).
+    console.warn("appendToAutomationScript error:", error);
+    throw new Error(`Could not append to the script: ${formatGeminiError(error) || 'AI request failed'}. Please retry.`);
   }
 };
 
@@ -9521,8 +10047,9 @@ export function parseAndNormalizeUserStories(
   extraContext?: string,
   screenshots?: any[]
 ): any[] {
-  const limitStories = (stories: any[]) => stories.slice(0, MAX_USER_STORIES_PER_GENERATION);
-  if (!rawText) return generateFallbackUserStories(docName, docContent, extraContext, screenshots);
+  const requestedCount = extractRequestedUserStoryCount(extraContext);
+  const limitStories = (stories: any[]) => stories.slice(0, requestedCount || MAX_USER_STORIES_PER_GENERATION);
+  if (!rawText) return [];
 
   let parsed: any = rawText;
 
@@ -9600,45 +10127,38 @@ export function parseAndNormalizeUserStories(
 
     const formatted = finalCandidates.map((item: any, idx: number) => {
       const summary = item.summary || item.title || item.name || `User Story ${idx + 1}`;
-      const description = item.description || item.userStory || item.story || summary;
-      const acceptanceCriteria = formatAcceptanceCriteria(
-        item.acceptanceCriteria || item.acceptance_criteria || item.criteria || ''
-      );
-      return ensureCompleteUserStory({
-        summary: String(summary),
-        description: String(description),
-        acceptanceCriteria: String(acceptanceCriteria)
-      });
+      const description = item.description || item.userStory || item.story || '';
+      const rawAcceptanceCriteria = item.acceptanceCriteria || item.acceptance_criteria || item.criteria || '';
+      if (!String(summary).trim() || !String(description).trim() || !String(rawAcceptanceCriteria).trim()) return null;
+      return {
+        summary: String(summary).trim(),
+        description: String(description).trim(),
+        acceptanceCriteria: formatAcceptanceCriteria(String(rawAcceptanceCriteria))
+      };
     });
 
-    // If Gemini returned only a single story (e.g. solely reflecting the refine instructions),
-    // but the user also uploaded screenshots or a BRD document, augment with screenshot and BRD stories
-    // so that neither the screenshot nor the BRD content is ever ignored.
-    const hasScreenshots = Array.isArray(screenshots) && screenshots.length > 0;
-    const hasDoc = Boolean(docName || (docContent && docContent.trim().length > 30));
-
-    if (formatted.length === 1 && (hasScreenshots || hasDoc)) {
-      const fallbackStories = generateFallbackUserStories(docName, docContent, extraContext, screenshots);
-      if (Array.isArray(fallbackStories) && fallbackStories.length > 1) {
-        const existingSummaryLower = formatted[0].summary.toLowerCase();
-        const extraStories = fallbackStories.filter(fs => {
-          const fsLower = (fs.summary || '').toLowerCase();
-          return fsLower && !existingSummaryLower.includes(fsLower) && !fsLower.includes(existingSummaryLower);
-        });
-        if (extraStories.length > 0) {
-          return limitStories([...formatted, ...extraStories]);
-        }
-        return limitStories(fallbackStories);
-      }
-    }
-
-    return limitStories(formatted);
+    return limitStories(formatted.filter(Boolean));
   }
 
-  return generateFallbackUserStories(docName, docContent, extraContext, screenshots);
+  return [];
 }
 
-export const MAX_USER_STORIES_PER_GENERATION = 12;
+export const MAX_USER_STORIES_PER_GENERATION = 30;
+
+export const extractRequestedUserStoryCount = (instructions?: string): number | undefined => {
+  const text = String(instructions || '').trim().toLowerCase();
+  if (!text) return undefined;
+  const numberWords: Record<string, number> = {
+    one: 1, a: 1, an: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
+    seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12
+  };
+  const countMatch = text.match(/\b(?:generate|create|write|draft|produce|return|make|give me|exactly)\s+(?:exactly\s+)?(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:new\s+)?(?:user\s+)?stories\b/i)
+    || text.match(/\bexactly\s+(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:new\s+)?(?:user\s+)?stories\b/i);
+  if (!countMatch) return undefined;
+  const parsedCount = /^\d+$/.test(countMatch[1]) ? Number(countMatch[1]) : numberWords[countMatch[1].toLowerCase()];
+  if (!Number.isFinite(parsedCount) || parsedCount < 1) return undefined;
+  return Math.min(MAX_USER_STORIES_PER_GENERATION, parsedCount);
+};
 
 export const generateUserStoriesFromDoc = async (
   fileBase64?: string,
@@ -9656,6 +10176,7 @@ export const generateUserStoriesFromDoc = async (
   if (!extractedText && typeof fileBase64 === "string" && !fileName && !fileType) {
     extractedText = fileBase64;
   }
+  const requestedStoryCount = extractRequestedUserStoryCount(additionalContext);
 
   if (fileBase64 && fileName && fileType && !extractedText) {
     const isPdfFile = fileType === "pdf";
@@ -9740,35 +10261,39 @@ CRITICAL MANDATES FOR USER STORY GENERATION:
 1. STRICT FUNCTIONAL REQUIREMENTS ONLY:
    - You MUST generate User Stories ONLY for actual, actionable FUNCTIONAL REQUIREMENTS, user capabilities, feature workflows, and UI interactions described in the input BRD or screenshots.
    - DO NOT generate User Stories for document headers, title pages, administrative metadata, or non-functional sections such as 'Document Title', 'Project Name', 'Purpose', 'Business Objectives', 'Overview', 'Sales Goals', 'Business Models', 'Executive Summary', 'Table of Contents', 'Scope', or 'Target Audience'.
-2. DECOMPOSITION OF COMBINED FUNCTIONAL REQUIREMENTS:
-   - Keep genuinely distinct business capabilities clear, but group related operations and validations into a single cohesive User Story when needed to stay within the 12-story maximum.
-3. NO SINGLE-WORD OR INCOMPLETE STORIES (MANDATORY):
+2. FOLLOW THE USER'S INSTRUCTIONS:
+   - Treat Refine Instructions as explicit requirements, not optional guidance. Follow requested scope, priorities, format, and story count.
+   - If no document or screenshots are attached, use Refine Instructions as the primary requirements and do not invent unrelated business features.
+   - Group related operations into cohesive stories, but keep independently valuable capabilities separate. Preserve every explicitly requested outcome.
+3. COMPLETE REQUIREMENT COVERAGE (NO RANDOM OR OMITTED STORIES):
+   - First inventory every distinct user role, capability, workflow, business rule, form field, visible control, navigation/action, and stated validation in the input.
+   - Generate the complete set of distinct, input-supported stories. Do not stop at a small sample or omit requirements to meet a default count.
+   - Include functional behavior and UI behavior/validation in acceptance criteria when supported by the input. Cover positive flows and invalid/edge states when specified or directly implied; never invent product rules or exact error text.
+   - Trace every acceptance criterion to a requirement or visible UI element. Do not create stories from filenames, document titles, generic domain assumptions, or unsupported features.
+4. NO SINGLE-WORD OR INCOMPLETE STORIES (MANDATORY):
    - Every generated user story 'summary' MUST be a descriptive, multi-word functional title (3 to 6 words, e.g., "User Registration & Account Authentication", "Product Catalog Browsing & Filter Search", "Shopping Cart & Item Quantity Management", "Order Checkout & Payment Gateway Integration").
    - ABSOLUTELY NEVER output single-word summaries like "Login", "Cart", "Checkout", "Search", "Dashboard", "Profile", "Settings", "Report", "Filter".
    - Every 'description' MUST be a complete, formal, high-quality Agile User Story following standard PM format: "As a [specific user role], I want [detailed capability and interaction] so that [clear business value and objective]." The description MUST be at least 15 to 25 words long, detailing the actual user flow based on the uploaded document or screenshot. NEVER output single-word, incomplete, or truncated descriptions.
    - Every 'acceptanceCriteria' MUST contain complete, multi-step Given-When-Then-And scenarios covering happy paths, input validations, and error handling derived from the uploaded document or screenshots.
-4. MANDATORY DUAL-SOURCE SYNTHESIS (NEVER IGNORE SCREENSHOTS OR BRD):
-   - When a BRD document or screenshot(s) are uploaded alongside Refine Instructions, you MUST analyze BOTH the uploaded screenshot/BRD AND the refine instructions.
-   - The screenshot/BRD content MUST NEVER BE IGNORED.
-   - Refine Instructions are GUIDELINES, DIRECTIVES, or QUALITY CRITERIA on HOW to formulate, focus, and detail the user stories for the features found in the uploaded BRD and screenshots.
-   - NEVER generate only a single user story based solely on the refine instructions when a BRD document or screenshot(s) are provided!
-   - Generate 5 to 12 user stories maximum for one request. Group related requirements into cohesive feature/workflow stories; put multiple related acceptance criteria in the same story instead of creating one story per field, rule, validation, or sentence.
-   - Do not return more than 12 stories, even for a long BRD. Prioritize distinct business capabilities and consolidate detailed requirements into acceptance criteria.
-5. SCREENSHOT RULES:
+5. SOURCE SYNTHESIS AND STORY COUNT:
+   - When a document or screenshots are attached, analyze them together with the Refine Instructions.
+   - ${requestedStoryCount ? `Generate exactly ${requestedStoryCount} user stories, as explicitly requested. Do not add extra stories to reach a default minimum.` : `Generate the complete set of distinct, input-supported stories, up to ${MAX_USER_STORIES_PER_GENERATION}. Do not use a default target count.`}
+   - Never ignore the requested count or add unrelated stories. Do not return more than ${MAX_USER_STORIES_PER_GENERATION} stories.
+6. SCREENSHOT RULES:
    - If screenshot(s) are uploaded, perform deep visual inspection on EACH attached screenshot.
    - Generate specific, distinct User Stories directly tailored to the unique UI components, forms, buttons, titles, navigation elements, and workflows shown in EACH respective screenshot.
    - Do NOT output generic or identical stories across different screenshots. Each story's summary, description, and acceptance criteria MUST specifically reflect the actual visual elements and distinct features visible in its respective screenshot.
    - Do NOT ignore any screenshot. Apply the refine instructions to enrich each screenshot's story and acceptance criteria.
-6. NO UNRELATED OR DEFAULT BOILERPLATE STORIES:
+7. NO UNRELATED OR DEFAULT BOILERPLATE STORIES:
    - Do NOT output static boilerplate or generic template stories.
    - Every generated story MUST directly reflect the exact features, domain, UI screens, and user instructions given in this request.
-7. TRACEABILITY & QUALITY: Ensure every generated User Story and its Acceptance Criteria can be directly traced to specific text/instructions/screenshots in the input.
+8. TRACEABILITY & QUALITY: Ensure every generated User Story and its Acceptance Criteria can be directly traced to specific text/instructions/screenshots in the input.
 
 PRIMARY INPUT SPECIFICATIONS:
 --------------------------------------------------
-${isPdf ? `Attached Requirement Document: PDF file (${fileName || 'BRD Document'}). Extract all functional requirements strictly from this PDF.${extractedText ? `\n\nExtracted Document Text Preview:\n${extractedText.substring(0, 15000)}` : ''}` : extractedText ? `Uploaded Requirement Document / BRD Content (${fileName || 'BRD Content'}):
+${isPdf ? `Attached Requirement Document: PDF file (${fileName || 'BRD Document'}). Extract all functional requirements strictly from this PDF.${extractedText ? `\n\nExtracted Document Text Preview:\n${extractedText.substring(0, 60000)}` : ''}` : extractedText ? `Uploaded Requirement Document / BRD Content (${fileName || 'BRD Content'}):
 --------------------------------------------------
-${extractedText.substring(0, 20000)}
+${extractedText.substring(0, 60000)}
 --------------------------------------------------` : 'No document file uploaded.'}
 
 ${screenshots && screenshots.length > 0 ? `Attached Image(s) / Screenshot(s) (${screenshots.length} total):
@@ -9779,7 +10304,7 @@ USER REFINE INSTRUCTIONS & ADDITIONAL GUIDELINES:
 --------------------------------------------------
 ${additionalContext && additionalContext.trim() ? additionalContext : "No specific refine instructions provided. Strictly analyze the uploaded document/screenshots."}
 --------------------------------------------------
-*CRITICAL MANDATE*: Do NOT generate only a single story from the refine instructions. Analyze BOTH the uploaded screenshot/BRD and the refine instructions. Use the refine instructions to guide and refine user stories across the entire BRD and all screenshots!
+*PRIORITY*: The explicit Refine Instructions, including a requested number of stories, must be followed. Synthesize with the document/screenshots when present; never add stories that violate the requested count.
 
 For each User Story, return a JSON object with:
 1. **summary**: A specific, descriptive functional feature title (3-6 words, e.g., "User Registration & Account Authentication", "Shopping Cart Item Management", "Order Checkout & Payment Confirmation"). NEVER single-word titles or metadata headers like 'Purpose' or 'Business Objectives'.
@@ -9790,7 +10315,7 @@ Return the generated user stories as a JSON array of objects with the exact sche
 
   const contents: any[] = [];
   if (screenshots && screenshots.length > 0) {
-    const sampledScreenshots = sampleVisualInputs(screenshots, 6);
+    const sampledScreenshots = sampleVisualInputs(screenshots, Math.max(6, screenshots.length));
     sampledScreenshots.forEach(img => {
       let rawData = typeof img === 'string' ? img : (img.data || (img as any).base64 || (img as any).previewUrl || '');
       let mimeType = (typeof img === 'object' && (img.mimeType || (img as any).type)) || "image/png";
@@ -9875,8 +10400,7 @@ Return the generated user stories as a JSON array of objects with the exact sche
     return parseAndNormalizeUserStories(res.text, fileName, extractedText, additionalContext, screenshots);
   } catch (err: any) {
     console.error("[Gemini API] generateUserStoriesFromDoc error:", err);
-    // Return resilient contextual user stories instead of throwing
-    return generateFallbackUserStories(fileName, extractedText, additionalContext, screenshots);
+    throw new Error(formatGeminiError(err) || "AI could not generate valid user stories from the supplied requirements. Please retry.");
   }
 };
 

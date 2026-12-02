@@ -53,11 +53,12 @@ import {
   Pencil,
   Zap,
   Bookmark,
-  Loader2
+  Loader2,
+  AlertTriangle
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { deductProjectCredits, deductExportCredits, canPerformAction } from '../services/creditService';
-import { checkAiGenerationPermission } from '../services/tokenConsumptionService';
+import { checkAiGenerationPermission, addTokenLog } from '../services/tokenConsumptionService';
 import { downloadExcel, downloadCsv } from '../utils/exportUtils';
 import { loadXlsxWorkbook, parseCsvRows, rowsToJson, worksheetToJson } from '../utils/spreadsheetUtils';
 import { 
@@ -81,7 +82,18 @@ import { FolderVideoPlayer } from './FolderVideoPlayer';
 import { uploadAndPersistVideo } from '../services/artifactStorage';
 import { ScreenshotUploader, ScreenshotFile } from './ScreenshotUploader';
 import { RAGStatusBadge } from './RAGStatusBadge';
-import { generateTestCasesFromScenario, generateFallbackTestCases } from '../geminiService';
+import { generateTestCasesFromScenario, analyzeTestCaseInstructions } from '../geminiService';
+import {
+  InstructionAnalysis,
+  isAnalysisCurrent,
+  mapFieldValuesToTestCase,
+  getFieldValuesSignature,
+  hasCustomLayout,
+  isFieldVisible,
+  buildLayoutAwareExportRows,
+  syncCustomFieldsFromStandard
+} from '../utils/instructionAnalysis';
+import { RequestedFieldsView } from './RequestedFieldsView';
 import { logActivity } from '../services/activityService';
 import { addDeletedIds, getDeletedIds, getAiTestCasesWithScenario, saveScenariosToFirestore } from '../services/projectService';
 import { deleteFolderFromFirestore } from '../services/folderPersistenceService';
@@ -219,6 +231,14 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [synthesisStep, setSynthesisStep] = useState('');
 
+  // Analyze Instructions First: the AI interprets the Refine Instructions into
+  // a binding spec (fields, count, scope) that generation then follows.
+  const [analyzeInstructionsFirst, setAnalyzeInstructionsFirst] = useState(true);
+  const [instructionAnalysis, setInstructionAnalysis] = useState<InstructionAnalysis | null>(null);
+  const [isAnalyzingInstructions, setIsAnalyzingInstructions] = useState(false);
+  const [instructionAnalysisError, setInstructionAnalysisError] = useState('');
+  const isInstructionAnalysisCurrent = isAnalysisCurrent(instructionAnalysis, focusDirectives);
+
   // Check if user has uploaded an input (screenshots, video, or requirements document)
   const hasUploadedInput = useMemo(() => {
     if (isExtractingVideo) return false;
@@ -227,6 +247,10 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     const hasDoc = Boolean(reqDocFile && (reqDocFile.content || reqDocFile.name));
     return Boolean(hasScreenshots || hasVideo || hasDoc);
   }, [screenshots, videoData, reqDocFile, isExtractingVideo]);
+
+  // Text-only generation is allowed: the Refine Instructions alone are a valid input.
+  const hasInstructionText = focusDirectives.trim().length > 0;
+  const canGenerateTestCases = !isExtractingVideo && (hasUploadedInput || hasInstructionText);
 
   // File Upload Refs
   const docInputRef = useRef<HTMLInputElement>(null);
@@ -377,6 +401,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     setVideoData(null);
     setReqDocFile(null);
     setFocusDirectives('');
+    setInstructionAnalysis(null);
+    setInstructionAnalysisError('');
   }, [project?.id]);
 
   // Helper to identify folders specific to AI Test Cases
@@ -1948,7 +1974,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     );
     if (!success) return;
 
-    const rows = target.map(({ scenario, testCase }, idx) => ({
+    const rows = buildLayoutAwareExportRows(target.map(({ scenario, testCase }, idx) => ({ testCase, legacyRow: {
       '#': idx + 1,
       'Test Case ID': testCase.testCaseId || `TC-${idx + 1}`,
       'Scenario Title': scenario.title,
@@ -1963,7 +1989,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       'Approved': testCase.isApproved ? 'YES' : 'NO',
       'Test Data Sets': (testCase.testDataSets || []).join(' | '),
       'Source': (testCase as any).source || (scenario.videoFileName ? 'Video Walkthrough' : 'AI Scenario')
-    }));
+    } })));
 
     const filename = `${project.name.replace(/\s+/g, '_')}_AI_Test_Cases`;
     if (format === 'excel') {
@@ -1991,7 +2017,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     );
     if (!success) return;
 
-    const rows = cases.map((tc, idx) => ({
+    const rows = buildLayoutAwareExportRows(cases.map((tc, idx) => ({ testCase: tc, legacyRow: {
       '#': idx + 1,
       'Test Case ID': tc.testCaseId || `TC-${idx + 1}`,
       'Folder / Scenario': folder.title,
@@ -2005,7 +2031,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       'Status': tc.status || 'NOT_EXECUTED',
       'Approved': tc.isApproved ? 'YES' : 'NO',
       'Test Data Sets': (tc.testDataSets || []).join(' | ')
-    }));
+    } })));
 
     const safeTitle = folder.title.replace(/\s+/g, '_');
     const filename = `${safeTitle}_Test_Cases`;
@@ -2036,7 +2062,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     );
     if (!success) return;
 
-    const rows = [{
+    const rows = buildLayoutAwareExportRows([{ testCase, legacyRow: {
       'Test Case ID': testCase.testCaseId || testCase.id,
       'Scenario / Folder': scenarioTitle,
       'Module': moduleName,
@@ -2049,7 +2075,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       'Status': testCase.status || 'NOT_EXECUTED',
       'Approved': testCase.isApproved ? 'YES' : 'NO',
       'Test Data Sets': (testCase.testDataSets || []).join(' | ')
-    }];
+    } }]);
 
     const safeId = (testCase.testCaseId || 'TestCase').replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename = `${safeId}_Test_Case`;
@@ -2334,9 +2360,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   const processDocFile = async (file: File) => {
     if (!file) return;
 
-    const MAX_ALLOWED_SIZE = 150 * 1024 * 1024;
+    // Keep browser-side upload/preview memory bounded. Large files are read by
+    // the browser, streamed, and then parsed on the server, which can exhaust
+    // the user's tab well before the backend limit is reached.
+    const MAX_ALLOWED_SIZE = 30 * 1024 * 1024;
     if (file.size > MAX_ALLOWED_SIZE) {
-      toast.error(`Document exceeds the supported processing limit (150 MB max). Your file is ${(file.size / (1024 * 1024)).toFixed(1)} MB.`);
+      toast.error(`Document is too large for safe browser processing (30 MB max). Your file is ${(file.size / (1024 * 1024)).toFixed(1)} MB.`);
       return;
     }
 
@@ -2426,11 +2455,10 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             const reader = new FileReader();
             reader.onload = () => {
               const dataUrl = reader.result as string;
-              const base64Data = dataUrl.split(',')[1] || '';
               const newScreenshot: ScreenshotFile = {
                 id: Math.random().toString(36).substr(2, 9),
                 name: `pasted-image-${Date.now()}.${imageType.split('/')[1] || 'png'}`,
-                data: base64Data,
+                data: '',
                 mimeType: imageType,
                 previewUrl: dataUrl,
                 size: blob.size
@@ -2454,14 +2482,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                 const src = imgMatch[1];
                 if (src.startsWith('data:image/')) {
                   const mimeType = src.substring(5, src.indexOf(';')) || 'image/png';
-                  const base64Data = src.split(',')[1] || '';
                   setScreenshots(prev => [...prev, {
                     id: Math.random().toString(36).substr(2, 9),
                     name: `pasted-image-${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-                    data: base64Data,
+                    data: '',
                     mimeType,
                     previewUrl: src,
-                    size: Math.round((base64Data.length * 3) / 4)
+                    size: Math.round(src.length * 0.75)
                   }]);
                   setVisualInputMode('screenshots');
                   toast.success('Screenshot pasted from clipboard!');
@@ -2486,14 +2513,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         if (text && text.trim().startsWith('data:image/')) {
           const trimmed = text.trim();
           const mimeType = trimmed.substring(5, trimmed.indexOf(';')) || 'image/png';
-          const base64Data = trimmed.split(',')[1] || '';
           setScreenshots(prev => [...prev, {
             id: Math.random().toString(36).substr(2, 9),
             name: `pasted-image-${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-            data: base64Data,
+            data: '',
             mimeType,
             previewUrl: trimmed,
-            size: Math.round((base64Data.length * 3) / 4)
+            size: Math.round(trimmed.length * 0.75)
           }]);
           setVisualInputMode('screenshots');
           toast.success('Screenshot pasted from clipboard!');
@@ -2546,9 +2572,36 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       return;
     }
 
+    const MAX_SCREENSHOTS = 10;
+    const MAX_IMAGE_SIZE = 12 * 1024 * 1024;
+    const MAX_TOTAL_IMAGE_SIZE = 30 * 1024 * 1024;
+    const remainingSlots = MAX_SCREENSHOTS - screenshots.length;
+    const eligibleImages = validImages.filter(file => file.size <= MAX_IMAGE_SIZE);
+    const oversizedCount = validImages.length - eligibleImages.length;
+    if (oversizedCount > 0) {
+      toast.error(`Skipped ${oversizedCount} image(s) larger than 12 MB. Please resize them before uploading.`);
+    }
+    if (remainingSlots <= 0) {
+      toast.error(`Maximum limit is ${MAX_SCREENSHOTS} screenshots.`);
+      if (imagesUploadRef.current) imagesUploadRef.current.value = '';
+      return;
+    }
+    const selectedImages = eligibleImages.slice(0, remainingSlots);
+    if (selectedImages.length < eligibleImages.length) {
+      toast.error(`Only ${remainingSlots} more screenshot(s) can be attached (maximum ${MAX_SCREENSHOTS}).`);
+    }
+    if (selectedImages.reduce((total, file) => total + file.size, 0) + screenshots.reduce((total, image) => total + (image.size || 0), 0) > MAX_TOTAL_IMAGE_SIZE) {
+      toast.error('Screenshots exceed the 30 MB combined upload limit. Remove some images or upload smaller files.');
+      if (imagesUploadRef.current) imagesUploadRef.current.value = '';
+      return;
+    }
+
     try {
-      const readPromises = validImages.map(file => {
-        return new Promise<ScreenshotFile>((resolve, reject) => {
+      const newScreenshots: ScreenshotFile[] = [];
+      // Process sequentially to avoid keeping several full-resolution data URLs
+      // and canvas buffers alive at the same time.
+      for (const file of selectedImages) {
+        const screenshot = await new Promise<ScreenshotFile>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = async () => {
             const rawDataUrl = reader.result as string;
@@ -2559,22 +2612,26 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             } catch (cErr) {
               console.warn('Image compression fallback:', cErr);
             }
-            const base64Data = finalDataUrl.split(',')[1] || rawDataUrl.split(',')[1] || '';
+            if (!finalDataUrl || !finalDataUrl.startsWith('data:image/')) {
+              reject(new Error(`Could not process image: ${file.name}`));
+              return;
+            }
             resolve({
               id: Math.random().toString(36).substring(2, 9),
               name: file.name,
-              data: base64Data,
+              // Keep one image payload in memory; previewUrl is also used for
+              // AI generation, so a second base64 copy is unnecessary.
+              data: '',
               mimeType: mimeType,
               previewUrl: finalDataUrl,
-              size: Math.round((base64Data.length * 3) / 4)
+              size: file.size
             });
           };
           reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
           reader.readAsDataURL(file);
         });
-      });
-
-      const newScreenshots = await Promise.all(readPromises);
+        newScreenshots.push(screenshot);
+      }
       if (newScreenshots.length > 0) {
         setScreenshots(prev => [...prev, ...newScreenshots]);
         setVisualInputMode('screenshots');
@@ -2586,7 +2643,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     } finally {
       if (imagesUploadRef.current) imagesUploadRef.current.value = '';
     }
-  }, []);
+  }, [screenshots]);
 
   const handleImagesUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -2766,7 +2823,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
         const scenAppUrl = scen.appUrl || defaultAppUrl;
         if (screenshots.length > 0) {
-          contextPayload.screenshots = screenshots.map(s => `data:${s.mimeType};base64,${s.data}`);
+          contextPayload.screenshots = screenshots.map(s => s.previewUrl || `data:${s.mimeType};base64,${s.data}`);
         } else if (scenAppUrl && scenAppUrl.trim() && (!videoData || !videoData.frames || videoData.frames.length === 0)) {
           try {
             toast.info(`Capturing and analyzing live UI elements from ${scenAppUrl.trim()}...`);
@@ -2798,10 +2855,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         }
 
         try {
-          let generatedCases = await generateTestCasesFromScenario(scen, contextPayload);
-          if (!Array.isArray(generatedCases) || generatedCases.length === 0) {
-            generatedCases = generateFallbackTestCases(scen, contextPayload);
-          }
+          const generatedCases = await generateTestCasesFromScenario(scen, contextPayload);
           if (Array.isArray(generatedCases) && generatedCases.length > 0) {
             const formattedCases: TestCase[] = generatedCases.map((tc: any, idx: number) => ({
               id: Math.random().toString(36).substr(2, 9),
@@ -2817,7 +2871,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
               testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
               testIntent: tc.testIntent === 'Negative' ? TestIntent.NEGATIVE : TestIntent.POSITIVE,
               priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
-              testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : ['Set 1: Valid inputs', 'Set 2: Boundary data', 'Set 3: Edge case values'],
+              testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : [],
               source: 'ai_synthesis',
               executedAt: new Date().toISOString()
             }));
@@ -2835,31 +2889,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           if (isCreditOrAuth) {
             toast.error(genErr.message || 'Credit limit reached.');
           } else {
-            const fallback = generateFallbackTestCases(scen, contextPayload);
-            if (fallback.length > 0) {
-              const formattedCases: TestCase[] = fallback.map((tc: any, idx: number) => ({
-                id: Math.random().toString(36).substr(2, 9),
-                testCaseId: `TC-${scen.scenarioId || 'GEN'}-${String(idx + 1).padStart(2, '0')}`,
-                scenarioId: scen.id,
-                userStoryNumber: scen.userStoryNumber,
-                userStorySummary: scen.userStorySummary,
-                title: tc.title || `Test Case ${idx + 1}`,
-                steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : ['Execute scenario steps'],
-                expectedResult: tc.expectedResult || scen.expectedResults || 'Execution succeeds.',
-                status: TestStatus.NOT_EXECUTED,
-                isApproved: false,
-                testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
-                testIntent: tc.testIntent === 'Negative' ? TestIntent.NEGATIVE : TestIntent.POSITIVE,
-                priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
-                testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : ['Set 1: Valid inputs', 'Set 2: Boundary data', 'Set 3: Edge case values'],
-                source: 'ai_synthesis',
-                executedAt: new Date().toISOString()
-              }));
-              allFormattedCases.push(...formattedCases);
-              successfulScenarioIds.push(scen.id);
-            } else {
-              toast.error(`Error for "${scen.title}": ${genErr.message || 'Generation failed'}`);
-            }
+            toast.error(`Error for "${scen.title}": ${genErr.message || 'Generation failed'}`);
           }
         }
       }
@@ -3199,7 +3229,20 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         });
 
       await Promise.resolve(onUpdateProject({ ...project, scenarios: updatedScenarios }, { localOnly: true }));
-      await saveScenariosToFirestore(project.id, scenariosToPersist, [], { partial: true });
+      let persistenceTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          saveScenariosToFirestore(project.id, scenariosToPersist, [], { partial: true }),
+          new Promise<void>((_, reject) => {
+            persistenceTimeout = setTimeout(
+              () => reject(new Error('Saving test cases timed out while syncing with Firestore. Check your connection and retry.')),
+              45000
+            );
+          })
+        ]);
+      } finally {
+        if (persistenceTimeout) clearTimeout(persistenceTimeout);
+      }
       if (videoUploadPromise) {
         void videoUploadPromise.then(uploadedUrl => {
           if (!uploadedUrl || uploadedUrl.startsWith('blob:')) return;
@@ -3231,7 +3274,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       logActivity(user.email, user.name, `Saved ${cases.length} AI Test Cases into folder: ${targetFolderTitle}`, project.id, project.name).catch(() => {});
     } catch (err: any) {
       console.error('Error saving generated test cases to folder:', err);
-      toast.error('Failed to save test cases to folder');
+      toast.error(err?.message || 'Failed to save test cases to folder');
     } finally {
       setIsSavingGeneratedCases(false);
     }
@@ -3257,7 +3300,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         if (scen.id !== editingCase.scenarioId) return scen;
         const updatedCases = (scen.testCases || []).map(tc => {
           if (tc.id !== editingCase.testCase.id) return tc;
-          return {
+          // Keep a requested field layout's values in sync with the edit.
+          return syncCustomFieldsFromStandard({
             ...tc,
             title: caseForm.title!.trim(),
             steps: formattedSteps,
@@ -3266,7 +3310,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             testType: caseForm.testType || TestType.FUNCTIONAL,
             testIntent: caseForm.testIntent || TestIntent.POSITIVE,
             testDataSets: (caseForm.testDataSets || []).filter(d => d.trim().length > 0)
-          };
+          });
         });
         return { ...scen, testCases: updatedCases };
       });
@@ -3306,13 +3350,72 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   };
 
   // AI Synthesis of Test Cases from Global Generation Context
-  const handleSynthesizeTestCases = async () => {
-    if (isSynthesizing) return;
+  // Ask the AI to interpret the Refine Instructions and show what it understood.
+  const runInstructionAnalysis = async (): Promise<InstructionAnalysis | null> => {
+    const text = focusDirectives.trim();
+    if (!text) {
+      toast.error('Enter refine instructions to analyze.');
+      return null;
+    }
+    if (isAnalysisCurrent(instructionAnalysis, text)) return instructionAnalysis;
 
-    if (!hasUploadedInput) {
-      toast.error('Please upload an input (screenshots, video, or requirements document) before generating test cases.');
+    setIsAnalyzingInstructions(true);
+    setInstructionAnalysisError('');
+    try {
+      const selectedScenario = selectedScenarioId !== 'ALL'
+        ? validScenarios.find(s => s.id === selectedScenarioId)
+        : undefined;
+      const analysis = await analyzeTestCaseInstructions(text, {
+        documentName: reqDocFile?.name,
+        screenshotCount: screenshots.length,
+        hasVideo: Boolean(videoData?.frames?.length),
+        appUrl: defaultAppUrl.trim() || undefined,
+        scenarioTitle: selectedScenario?.title,
+        projectId: project.id,
+        projectName: project.name
+      });
+      setInstructionAnalysis(analysis);
+      return analysis;
+    } catch (err: any) {
+      const message = err?.message || 'Instruction analysis failed. Please retry.';
+      setInstructionAnalysisError(message);
+      toast.error(message);
+      return null;
+    } finally {
+      setIsAnalyzingInstructions(false);
+    }
+  };
+
+  // One click = one generation = one 20-credit charge. React state updates are
+  // asynchronous, so a ref blocks a fast double-click from starting a second run.
+  const generateClickLockRef = useRef(false);
+  const handleSynthesizeTestCases = async () => {
+    if (generateClickLockRef.current) return;
+    generateClickLockRef.current = true;
+    try {
+      await runSynthesizeTestCases();
+    } finally {
+      generateClickLockRef.current = false;
+    }
+  };
+
+  const runSynthesizeTestCases = async () => {
+    if (isSynthesizing || isAnalyzingInstructions) return;
+
+    if (!canGenerateTestCases) {
+      toast.error('Please enter refine instructions or upload an input (screenshots, video, or requirements document) before generating test cases.');
       return;
     }
+
+    // Generation must follow the analyzed instructions. If the text changed
+    // since the last analysis (or was never analyzed), analyze it first.
+    let activeAnalysis: InstructionAnalysis | null = null;
+    if (analyzeInstructionsFirst && hasInstructionText) {
+      activeAnalysis = await runInstructionAnalysis();
+      if (!activeAnalysis) return;
+    }
+    const requestedCount = activeAnalysis?.requestedCount || null;
+    const strictFields = Boolean(activeAnalysis?.fieldsSpecified);
 
     if (isExtractingVideo) {
       toast.error('Please wait for key-frame extraction to complete before generating test cases.');
@@ -3350,7 +3453,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     setSynthesisStep('Synthesizing requirements, visual inputs, and test workflows...');
 
     // If user selected 'ALL' scenarios and there are existing approved scenarios, generate test cases for ALL approved scenarios
-    if (selectedScenarioId === 'ALL' && approvedScenarios.length > 0 && !reqDocFile && !videoData && screenshots.length === 0) {
+    if (selectedScenarioId === 'ALL' && approvedScenarios.length > 0 && !reqDocFile && !videoData && screenshots.length === 0 && !hasInstructionText) {
       setIsSynthesizing(false);
       await handleExecuteGenerateForScenarios(approvedScenarios);
       return;
@@ -3369,15 +3472,21 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           ? `Spec: ${reqDocFile.name.replace(/\.[^/.]+$/, '')}`
           : defaultAppUrl
           ? `App: ${defaultAppUrl.replace(/^https?:\/\//, '').split('/')[0]}`
+          : hasInstructionText && !hasUploadedInput
+          ? `Instructions Suite #${(project.scenarios?.length || 0) + 1}`
           : `AI Synthesized Suite #${(project.scenarios?.length || 0) + 1}`;
 
+        // With text-only input, the instructions are the requirement itself.
+        const instructionsAreInput = hasInstructionText && !hasUploadedInput;
         targetScenario = {
           id: Math.random().toString(36).substr(2, 9),
           scenarioId: `TS-AI-${Date.now().toString().slice(-4)}`,
           title: inferredTitle,
           moduleName: 'Synthesis',
-          description: 'AI Synthesized Test Cases with visual and architectural context',
-          expectedResults: 'All test assertions and workflow steps succeed',
+          description: instructionsAreInput
+            ? `Generate test cases from these user instructions: ${focusDirectives.trim()}`
+            : 'AI Synthesized Test Cases with visual and architectural context',
+          expectedResults: instructionsAreInput ? '' : 'All test assertions and workflow steps succeed',
           type: 'Functional',
           isApproved: false,
           testCases: [],
@@ -3395,12 +3504,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         password: defaultPassword,
         refineInstructions: focusDirectives,
         docContent: reqDocFile?.content,
-        docFileName: reqDocFile?.name
+        docFileName: reqDocFile?.name,
+        ...(activeAnalysis ? { instructionAnalysis: activeAnalysis } : {})
       };
 
       // Add Screenshots / Capture Live URL input dynamically
       if (screenshots.length > 0) {
-        contextPayload.screenshots = screenshots.map(s => `data:${s.mimeType};base64,${s.data}`);
+        contextPayload.screenshots = screenshots.map(s => s.previewUrl || `data:${s.mimeType};base64,${s.data}`);
       } else if (defaultAppUrl && defaultAppUrl.trim() && (!videoData || !videoData.frames || videoData.frames.length === 0)) {
         try {
           setSynthesisStep('Connecting and capturing live UI elements from App URL...');
@@ -3453,7 +3563,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
               fileId: reqDocFile.fileId,
               fileName: reqDocFile.name,
               loginContext: cleanLoginContext,
-              aiInstructions: focusDirectives || 'Generate functional, non-functional, negative, and edge test cases.',
+              aiInstructions: focusDirectives.trim(),
+              instructionAnalysis: activeAnalysis || undefined,
               deferCreditDeduction: hasVisualInput
             })
           });
@@ -3476,6 +3587,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
                   if (statusData.status === 'COMPLETED') {
                     clearInterval(pollInterval);
+                    // The job charged this click's 20 credits server-side;
+                    // reflect the new balance in the header immediately.
+                    if (statusData.creditResult?.logRecord) addTokenLog(statusData.creditResult.logRecord);
+                    if (statusData.creditResult?.plan) {
+                      window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: statusData.creditResult.plan }));
+                    }
                     resolve(statusData.scenarios || []);
                   } else if (statusData.status === 'FAILED') {
                     clearInterval(pollInterval);
@@ -3495,6 +3612,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             const allExtractedCases: any[] = [];
             resultScenarios.forEach((sc) => {
               (sc.testCases || []).forEach((tc: any) => {
+                if (strictFields && activeAnalysis) {
+                  // Only the user-requested fields are kept; the model's
+                  // fallback title is used when "title" was not requested.
+                  const mapped = mapFieldValuesToTestCase(tc.fields || tc, activeAnalysis);
+                  allExtractedCases.push({ ...mapped, title: mapped.title || tc.title });
+                  return;
+                }
                 allExtractedCases.push({
                   title: tc.title,
                   steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : [tc.title || 'Execute verification step'],
@@ -3502,12 +3626,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                   testType: tc.type === 'Non-functional' || tc.type === 'Non-Functional' ? 'Non-Functional' : tc.type === 'UI' ? 'UI' : 'Functional',
                   testIntent: tc.testIntent || (sc.scenarioCategory === 'Negative' ? 'Negative' : 'Positive'),
                   priority: tc.priority || sc.priority || 'Medium',
-                  testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : ['As specified in the PRD']
+                  testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : []
                 });
               });
             });
 
-            if (allExtractedCases.length === 0 && resultScenarios.length > 0) {
+            if (!strictFields && allExtractedCases.length === 0 && resultScenarios.length > 0) {
               resultScenarios.forEach((sc: any) => {
                 allExtractedCases.push({
                   title: sc.title,
@@ -3551,7 +3675,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         generatedCases = [...generatedCases, ...(Array.isArray(visualCases) ? visualCases : [])];
       } else if (!Array.isArray(generatedCases) || generatedCases.length === 0) {
         setSynthesisStep('Synthesizing test cases directly with AI engine...');
-        generatedCases = await generateTestCasesFromScenario(targetScenario, contextPayload);
+        // A completed document job has already charged this click's 20
+        // credits; the fallback request must not charge them a second time.
+        generatedCases = await generateTestCasesFromScenario(
+          targetScenario,
+          documentJobCompleted ? { ...contextPayload, isBulkContinuation: true } : contextPayload
+        );
       }
 
       if (!Array.isArray(generatedCases) || generatedCases.length === 0) {
@@ -3559,7 +3688,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       }
 
       const hasVideoEvidence = Array.isArray(videoData?.frames) && videoData.frames.length > 0;
-      if (hasVideoEvidence) {
+      // A user-specified field layout may legitimately omit title, steps or
+      // expected result, so the completeness filter only applies otherwise.
+      if (hasVideoEvidence && !strictFields) {
         generatedCases = generatedCases.filter((tc: any) =>
           typeof tc?.title === 'string' && tc.title.trim() &&
           Array.isArray(tc.steps) && tc.steps.some((step: any) => typeof step === 'string' && step.trim()) &&
@@ -3571,13 +3702,51 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       }
 
       // Merge document and visual results without duplicating equivalent cases.
-      const seenGeneratedTitles = new Set<string>();
-      generatedCases = generatedCases.filter(testCase => {
-        const normalizedTitle = String(testCase?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        if (!normalizedTitle || seenGeneratedTitles.has(normalizedTitle)) return false;
-        seenGeneratedTitles.add(normalizedTitle);
-        return true;
-      });
+      const caseSignature = (testCase: any) => (strictFields
+        ? getFieldValuesSignature(testCase?.customFields)
+        : String(testCase?.title || '').trim().toLowerCase().replace(/\s+/g, ' '));
+      const dedupeCases = (cases: any[]) => {
+        const seen = new Set<string>();
+        return cases.filter(testCase => {
+          const signature = caseSignature(testCase);
+          if (!signature || signature === '{}' || seen.has(signature)) return false;
+          seen.add(signature);
+          return true;
+        });
+      };
+      generatedCases = dedupeCases(generatedCases);
+
+      // Enforce the exact requested count across all merged sources.
+      // A server-side (durable) document cannot be sent with the top-up
+      // request; topping up without it would produce cases unrelated to the
+      // document, so only top up when the source content travels with it.
+      const durableDocOnly = Boolean(
+        reqDocFile?.fileId &&
+        String(reqDocFile.content || '').startsWith('[Durable file on server:') &&
+        !hasVisualInput
+      );
+      if (requestedCount && generatedCases.length < requestedCount && !durableDocOnly) {
+        setSynthesisStep(`Generating ${requestedCount - generatedCases.length} more test case(s) to match the requested count...`);
+        try {
+          const topUpContext: any = { ...contextPayload, instructionAnalysis: { ...activeAnalysis!, requestedCount: requestedCount - generatedCases.length } };
+          if (reqDocFile?.fileId && String(reqDocFile.content || '').startsWith('[Durable file on server:')) {
+            delete topUpContext.docContent;
+          }
+          topUpContext.excludeExistingCases = generatedCases.map(tc => (strictFields ? tc.customFields : { title: tc.title }));
+          // Part of the same click, which is already charged 20 credits.
+          topUpContext.isBulkContinuation = true;
+          const extraCases = await generateTestCasesFromScenario(targetScenario, topUpContext);
+          generatedCases = dedupeCases([...generatedCases, ...(Array.isArray(extraCases) ? extraCases : [])]);
+        } catch (topUpErr: any) {
+          console.warn('[AI TestCaseManager] Count top-up notice:', topUpErr?.message || topUpErr);
+        }
+      }
+      if (requestedCount && generatedCases.length > requestedCount) {
+        generatedCases = generatedCases.slice(0, requestedCount);
+      }
+      if (requestedCount && generatedCases.length < requestedCount) {
+        toast.warning(`Requested ${requestedCount} test case(s); the AI could only produce ${generatedCases.length} distinct case(s) from the provided input.`);
+      }
 
       const rawFormattedCases: TestCase[] = generatedCases.map((tc: any, idx: number) => ({
         id: Math.random().toString(36).substr(2, 9),
@@ -3586,8 +3755,14 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         userStoryNumber: targetScenario!.userStoryNumber,
         userStorySummary: targetScenario!.userStorySummary,
         title: tc.title || `Test Case ${idx + 1}`,
-        steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : (hasVideoEvidence ? [] : ['Execute scenario steps']),
-        expectedResult: tc.expectedResult || (hasVideoEvidence ? '' : targetScenario!.expectedResults || 'Execution succeeds.'),
+        ...(strictFields ? {
+          // Do not inject placeholder content for fields the user did not request.
+          outputFields: tc.outputFields || activeAnalysis!.fields,
+          customFields: tc.customFields || {},
+          description: tc.description
+        } : {}),
+        steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : (hasVideoEvidence || strictFields ? [] : ['Execute scenario steps']),
+        expectedResult: tc.expectedResult || (hasVideoEvidence || strictFields ? '' : targetScenario!.expectedResults || 'Execution succeeds.'),
         status: TestStatus.NOT_EXECUTED,
         isApproved: false,
         testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
@@ -3595,7 +3770,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
         testDataSets: Array.isArray(tc.testDataSets)
           ? tc.testDataSets.filter((value: any) => typeof value === 'string' && value.trim())
-          : (hasVideoEvidence ? [] : ['Set 1: Valid inputs', 'Set 2: Boundary data', 'Set 3: Edge case values']),
+          : [],
         source: reqDocFile && hasVisualInput
           ? 'document_visual_analysis'
           : reqDocFile
@@ -3608,14 +3783,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         executedAt: new Date().toISOString()
       }));
 
-      // Deduplicate formatted cases by normalized title
-      const seenTitles = new Set<string>();
-      const formattedCases = rawFormattedCases.filter((tc: TestCase) => {
-        const norm = tc.title.trim().toLowerCase().replace(/\s+/g, ' ');
-        if (!norm || seenTitles.has(norm)) return false;
-        seenTitles.add(norm);
-        return true;
-      });
+      // Deduplicate formatted cases (by title, or by requested field values)
+      const formattedCases: TestCase[] = dedupeCases(rawFormattedCases);
 
       // Compress video frames if present for storage
       const compressedFrames = videoData?.frames?.length 
@@ -3667,62 +3836,6 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       toast.success(`Generated ${formattedCases.length} AI test cases! 20 credit points deducted. Please choose a folder to save.`);
     } catch (err: any) {
       console.warn('Synthesis notice:', err);
-      const msg = err?.message || String(err);
-      const isCreditError = msg.toLowerCase().includes('insufficient credit') || msg.toLowerCase().includes('basic plan credit limit reached') || msg.toLowerCase().includes('top up');
-      if (targetScenario && !reqDocFile?.fileId && !isCreditError) {
-        const fallback = generateFallbackTestCases(targetScenario, contextPayload);
-        if (fallback.length > 0) {
-          const formattedCases: TestCase[] = fallback.map((tc: any, idx: number) => ({
-            id: Math.random().toString(36).substr(2, 9),
-            testCaseId: `TC-${targetScenario!.scenarioId || 'GEN'}-${String(idx + 1).padStart(2, '0')}`,
-            title: tc.title || `Test Case ${idx + 1}`,
-            steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : ['Execute scenario steps'],
-            expectedResult: tc.expectedResult || targetScenario!.expectedResults || 'Execution succeeds.',
-            status: TestStatus.NOT_EXECUTED,
-            isApproved: false,
-            testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
-            testIntent: tc.testIntent === 'Negative' ? TestIntent.NEGATIVE : TestIntent.POSITIVE,
-            priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
-            testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : ['Set 1: Valid inputs', 'Set 2: Boundary data', 'Set 3: Edge case values'],
-            source: videoData ? 'video_walkthrough' : screenshots.length > 0 ? 'screenshot_analysis' : 'ai_synthesis',
-            executedAt: new Date().toISOString()
-          }));
-
-          const availableFolders = (project.scenarios || []).filter(isTestCaseFolder);
-          const inferredName = reqDocFile?.name
-            ? `Spec: ${reqDocFile.name.replace(/\.[^/.]+$/, '')}`
-            : defaultAppUrl
-            ? `App: ${defaultAppUrl.replace(/^https?:\/\//, '').split('/')[0]}`
-            : `AI Test Suite #${(testCaseFolders.length || 0) + 1}`;
-
-          const suggestedName = (targetScenario && targetScenario.title && !isStructuralScenario(targetScenario))
-            ? targetScenario.title
-            : inferredName;
-
-          setSaveGeneratedCasesModal({
-            isOpen: true,
-            cases: formattedCases,
-            sourceTitle: targetScenario?.title || suggestedName,
-            sourceScenarioId: targetScenario?.id,
-            sourceScenarioIds: targetScenario?.id ? [targetScenario.id] : [],
-            folderMode: availableFolders.length > 0 ? 'existing' : 'new',
-            selectedFolderId: availableFolders.length > 0 ? availableFolders[0].id : '',
-            newFolderName: suggestedName,
-            newFolderModule: targetScenario?.moduleName || 'General',
-            previewExpanded: false,
-            videoData: undefined
-          });
-
-          try {
-            await deductProjectCredits(project.id, 'ai_test_cases', 'analysis', { email: user?.email, name: user?.name }, { projectName: project.name, details: 'AI Test Cases generation' });
-          } catch (deductErr) {
-            console.warn('Fallback credit deduction notice:', deductErr);
-          }
-
-          toast.success(`Generated ${formattedCases.length} AI test cases! 20 credit points deducted. Please choose a folder to save.`);
-          return;
-        }
-      }
       toast.error(`Synthesis notice: ${err.message || 'Failed to synthesize test cases'}`);
     } finally {
       setIsSynthesizing(false);
@@ -4174,47 +4287,148 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
         {/* Refine Instructions / Focus Directives */}
         <div className="space-y-2 pt-2 border-t border-slate-100">
-          <div className="flex items-center justify-between">
-            <label className="text-[11px] font-black text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="refine-instructions-input" className="text-[11px] font-black text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
               <Hash size={13} className="text-teal-600" />
-              FOCUS DIRECTIVES / CUSTOM PROMPT (OPTIONAL)
+              REFINE INSTRUCTIONS / CUSTOM PROMPT (OPTIONAL)
             </label>
-            <span className="text-[11px] font-mono font-bold text-slate-400">
-              {focusDirectives.length}/1000
-            </span>
+            <div className="flex items-center gap-2">
+              <label className="flex items-center gap-1.5 px-2 py-1 border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 cursor-pointer select-none hover:border-teal-300">
+                <input
+                  type="checkbox"
+                  checked={analyzeInstructionsFirst}
+                  onChange={(e) => setAnalyzeInstructionsFirst(e.target.checked)}
+                  className="accent-teal-600 cursor-pointer"
+                />
+                Analyze instructions first
+              </label>
+              <button
+                type="button"
+                onClick={() => { void runInstructionAnalysis(); }}
+                disabled={!analyzeInstructionsFirst || !hasInstructionText || isAnalyzingInstructions || isSynthesizing}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all ${
+                  analyzeInstructionsFirst && hasInstructionText && !isAnalyzingInstructions && !isSynthesizing
+                    ? 'bg-teal-600 hover:bg-teal-700 text-white cursor-pointer active:scale-95'
+                    : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                }`}
+                title={!hasInstructionText ? 'Enter instructions to analyze' : 'Show what the AI understood from your instructions'}
+              >
+                {isAnalyzingInstructions ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                {isAnalyzingInstructions ? 'Analyzing' : 'Analyze'}
+              </button>
+              <span className="text-[11px] font-mono font-bold text-slate-400">
+                {focusDirectives.length}/5000
+              </span>
+            </div>
           </div>
 
           <textarea
+            id="refine-instructions-input"
             value={focusDirectives}
-            maxLength={1000}
+            maxLength={5000}
             onChange={(e) => setFocusDirectives(e.target.value)}
-            placeholder="e.g. 'Focus on edge boundary validations, error banners, responsive drawer interactions, and confirmation modal states.'"
+            placeholder="e.g. 'Need only title and expected result' or '5 negative login test cases: empty email, invalid password, locked user, expired OTP, SQL injection'"
             rows={3}
             className="w-full p-3.5 bg-slate-50/70 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-teal-500 focus:bg-white transition-all resize-none leading-relaxed"
           />
+
+          {analyzeInstructionsFirst && instructionAnalysisError && !isAnalyzingInstructions && (
+            <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] font-medium text-rose-700 flex items-start gap-2">
+              <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+              <span>{instructionAnalysisError}</span>
+            </div>
+          )}
+
+          {analyzeInstructionsFirst && instructionAnalysis && (
+            <div className={`p-3 rounded-2xl border text-xs space-y-2 ${isInstructionAnalysisCurrent ? 'bg-teal-50/60 border-teal-200' : 'bg-amber-50/60 border-amber-200'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-teal-800 flex items-center gap-1.5">
+                  <Sparkles size={12} /> What the AI understood
+                </span>
+                <div className="flex items-center gap-2">
+                  {!isInstructionAnalysisCurrent && (
+                    <span className="text-[10px] font-bold text-amber-700">
+                      Instructions changed; they will be re-analyzed on generate
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setInstructionAnalysis(null)}
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    title="Dismiss preview"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <p className="text-slate-800 font-medium leading-relaxed">{instructionAnalysis.understanding}</p>
+              <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="font-bold text-slate-500">Fields:</span>
+                  {instructionAnalysis.fieldsSpecified
+                    ? instructionAnalysis.fields.map(field => (
+                      <span key={field.key} className="px-1.5 py-0.5 bg-white border border-teal-200 text-teal-800 rounded font-bold" title={field.meaning}>
+                        {field.label}
+                      </span>
+                    ))
+                    : <span className="text-slate-700">Standard test case fields</span>}
+                </div>
+                <div>
+                  <span className="font-bold text-slate-500">Count: </span>
+                  <span className="text-slate-700">
+                    {instructionAnalysis.requestedCount
+                      ? `Exactly ${instructionAnalysis.requestedCount} test case${instructionAnalysis.requestedCount > 1 ? 's' : ''}`
+                      : 'All relevant test cases'}
+                  </span>
+                </div>
+                <div>
+                  <span className="font-bold text-slate-500">Input: </span>
+                  <span className="text-slate-700">
+                    {[
+                      'Instructions',
+                      reqDocFile ? `document (${reqDocFile.name})` : '',
+                      screenshots.length ? `${screenshots.length} screenshot${screenshots.length > 1 ? 's' : ''}` : '',
+                      videoData?.frames?.length ? 'video' : ''
+                    ].filter(Boolean).join(' + ')}
+                  </span>
+                </div>
+              </div>
+              {[
+                { label: 'Focus', items: instructionAnalysis.focus },
+                { label: 'Exclude', items: instructionAnalysis.exclusions },
+                { label: 'Format', items: instructionAnalysis.formatRules },
+                { label: 'Assumptions', items: instructionAnalysis.assumptions }
+              ].filter(group => group.items.length > 0).map(group => (
+                <div key={group.label} className="text-[11px]">
+                  <span className="font-bold text-slate-500">{group.label}: </span>
+                  <span className="text-slate-700">{group.items.join(' • ')}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Synthesize Button */}
         <div className="pt-2">
-          {isSynthesizing ? (
+          {isSynthesizing || (isAnalyzingInstructions && analyzeInstructionsFirst) ? (
             <div className="w-full py-3.5 bg-teal-50 border border-teal-200 rounded-2xl flex items-center justify-center gap-2 text-teal-800 animate-pulse text-xs font-black">
               <RefreshCw size={15} className="animate-spin text-teal-600" />
-              <span>{synthesisStep || 'Synthesizing Test Cases...'}</span>
+              <span>{isSynthesizing ? (synthesisStep || 'Synthesizing Test Cases...') : 'Analyzing instructions...'}</span>
             </div>
           ) : (
             <button
               id="generate-ai-test-cases-btn"
               type="button"
-              disabled={!hasUploadedInput || isSynthesizing}
+              disabled={!canGenerateTestCases || isSynthesizing}
               onClick={handleSynthesizeTestCases}
               className={`w-full py-3.5 font-black rounded-2xl text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                hasUploadedInput && !isSynthesizing
+                canGenerateTestCases && !isSynthesizing
                   ? 'bg-[#00B4A0] hover:bg-[#009E8C] text-white shadow-sm hover:shadow-teal-500/20 cursor-pointer active:scale-[0.99]'
                   : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed shadow-none opacity-60 select-none'
               }`}
-              title={!hasUploadedInput ? 'Please upload an input (screenshots, video, or requirements document) to enable test case generation' : undefined}
+              title={!canGenerateTestCases ? 'Enter refine instructions or upload an input (screenshots, video, or requirements document) to enable test case generation' : undefined}
             >
-              <Sparkles size={15} className={hasUploadedInput && !isSynthesizing ? 'text-white' : 'text-slate-400'} />
+              <Sparkles size={15} className={canGenerateTestCases && !isSynthesizing ? 'text-white' : 'text-slate-400'} />
               <span>
                 GENERATE AI TEST CASES{' '}
                 {screenshots.length > 0
@@ -4809,8 +5023,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                           {tc.testCaseId || `TC-${tcIdx + 1}`}
                                         </span>
 
+                                        {isFieldVisible(tc, 'priority') && (
                                         <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase ${
-                                          tc.priority === TestPriority.HIGH 
+                                          tc.priority === TestPriority.HIGH
                                             ? 'bg-rose-50 text-rose-700 border border-rose-200'
                                             : tc.priority === TestPriority.LOW
                                             ? 'bg-slate-100 text-slate-600'
@@ -4818,10 +5033,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                         }`}>
                                           {tc.priority || 'Medium'}
                                         </span>
+                                        )}
 
+                                        {isFieldVisible(tc, 'testType') && (
                                         <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2 py-0.5 rounded uppercase">
                                           {tc.testType || 'Functional'}
                                         </span>
+                                        )}
 
                                         {(() => {
                                           const parentScen = (project.scenarios || []).find(s =>
@@ -4944,7 +5162,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                 </div>
 
                                 {/* Expanded Steps and Details */}
-                                {isTcExpanded && (
+                                {isTcExpanded && hasCustomLayout(tc) && (
+                                  <div className="px-4 pb-4 pt-3 border-t border-slate-200/60 bg-white rounded-b-xl">
+                                    <RequestedFieldsView testCase={tc} skipKeys={['title']} />
+                                  </div>
+                                )}
+                                {isTcExpanded && !hasCustomLayout(tc) && (
                                   <div className="px-4 pb-4 pt-1 border-t border-slate-200/60 space-y-3 bg-white rounded-b-xl">
                                     <div>
                                       <h5 className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5">
@@ -5342,19 +5565,23 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                           {tc.testCaseId || `TC-${tcIdx + 1}`}
                                         </span>
 
+                                        {isFieldVisible(tc, 'priority') && (
                                         <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase ${
-                                          tc.priority === TestPriority.HIGH 
-                                            ? 'bg-rose-50 text-rose-700 border border-rose-200' 
+                                          tc.priority === TestPriority.HIGH
+                                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
                                             : tc.priority === TestPriority.LOW
                                             ? 'bg-slate-100 text-slate-600'
                                             : 'bg-amber-50 text-amber-700 border border-amber-200'
                                         }`}>
                                           {tc.priority || 'Medium'}
                                         </span>
+                                        )}
 
+                                        {isFieldVisible(tc, 'testType') && (
                                         <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2 py-0.5 rounded uppercase">
                                           {tc.testType || 'Functional'}
                                         </span>
+                                        )}
                                       </div>
 
                                       <h4 className="text-xs font-bold text-slate-800 mt-1 truncate" title={getTestCaseDisplayTitle(tc)}>
@@ -5437,7 +5664,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                   </div>
                                 </div>
 
-                                {isTcExpanded && (
+                                {isTcExpanded && hasCustomLayout(tc) && (
+                                  <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-100 bg-white/70 rounded-b-xl animate-in slide-in-from-top-1 duration-150">
+                                    <RequestedFieldsView testCase={tc} skipKeys={['title']} compact />
+                                  </div>
+                                )}
+                                {isTcExpanded && !hasCustomLayout(tc) && (
                                   <div className="px-3.5 pb-3.5 pt-1 text-xs space-y-2 border-t border-slate-100 bg-white/70 rounded-b-xl animate-in slide-in-from-top-1 duration-150">
                                     <div>
                                       <p className="font-bold text-slate-700 mb-1">Steps to Execute:</p>
@@ -6622,15 +6854,23 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                             {getTestCaseDisplayTitle(tc)}
                           </span>
                         </div>
-                        <p className="text-[11px] text-slate-500 mt-1 line-clamp-1">
-                          {tc.steps?.length || 1} steps • Expected: {tc.expectedResult}
-                        </p>
+                        {hasCustomLayout(tc) ? (
+                          <div className="mt-1.5">
+                            <RequestedFieldsView testCase={tc} skipKeys={['title']} compact />
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-500 mt-1 line-clamp-1">
+                            {tc.steps?.length || 1} steps • Expected: {tc.expectedResult}
+                          </p>
+                        )}
                       </div>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${
-                        tc.priority === TestPriority.HIGH ? 'bg-rose-50 text-rose-700 border border-rose-100' : 'bg-slate-100 text-slate-600'
-                      }`}>
-                        {tc.priority}
-                      </span>
+                      {isFieldVisible(tc, 'priority') && (
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${
+                          tc.priority === TestPriority.HIGH ? 'bg-rose-50 text-rose-700 border border-rose-100' : 'bg-slate-100 text-slate-600'
+                        }`}>
+                          {tc.priority}
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>

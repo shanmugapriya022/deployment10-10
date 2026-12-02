@@ -408,16 +408,22 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
 
   const getExecutionClassBadge = (testType?: string) => {
     const raw = String(testType || '').toLowerCase();
-    if (raw.includes('non')) {
+    if (raw.includes('non') || ['performance', 'security', 'load', 'stress', 'reliability', 'scalability'].some(type => raw.includes(type))) {
       return {
-        label: 'Non-Functional',
+        label: testType || 'Non-Functional',
         className: 'bg-purple-50 text-purple-700 border-purple-200'
       };
     }
-    if (raw.includes('ui')) {
+    if (raw.includes('ui') || raw.includes('accessibility') || raw.includes('visual')) {
       return {
-        label: 'UI',
+        label: testType || 'UI',
         className: 'bg-pink-50 text-pink-700 border-pink-200'
+      };
+    }
+    if (raw && raw !== 'functional') {
+      return {
+        label: testType!,
+        className: 'bg-sky-50 text-sky-700 border-sky-200'
       };
     }
     return {
@@ -1511,29 +1517,6 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
           return;
         }
 
-        // Validate test case types and prevent Non-Functional test cases from being uploaded
-        const nonFunctionalRows: number[] = [];
-        data.forEach((item, idx) => {
-          const rawType = (item.TestType || item.Type || item['Test Type'] || item['test_type'] || '').toString().trim().toLowerCase();
-          const isNonFunctional = rawType.includes('non-functional') || 
-            rawType.includes('non functional') || 
-            rawType === 'nonfunctional' || 
-            rawType.includes('performance') || 
-            rawType.includes('security') || 
-            rawType.includes('load') ||
-            rawType.includes('stress');
-          
-          if (isNonFunctional) {
-            nonFunctionalRows.push(idx + 2); // 1-based index including header
-          }
-        });
-
-        if (nonFunctionalRows.length > 0) {
-          if (uploadInputRef.current) uploadInputRef.current.value = '';
-          toast.error(`Validation Error: Non-Functional test case(s) detected at row(s): ${nonFunctionalRows.join(', ')}. This module only accepts Functional Test Cases.`);
-          return;
-        }
-
         // Folders map to track folder names from CSV if provided
         const folderCasesMap = new Map<string, TestCase[]>();
 
@@ -1601,6 +1584,17 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
           }
 
           const expectedResult = getValByKeys(['ExpectedResult', 'expectedResult', 'Expected Result', 'Expected Outcome', 'Expected Results', 'Outcome', 'Expected', 'Expected Behavior']) || 'Verify expected behavior';
+          const importedType = getValByKeys(['Test Type', 'TestType', 'Type', 'test_type', 'Test Category']);
+          const normalizedType = String(importedType || '').trim().toLowerCase();
+          const resolvedTestType = !normalizedType
+            ? TestType.FUNCTIONAL
+            : normalizedType.includes('non') || ['performance', 'security', 'load', 'stress', 'reliability', 'scalability'].some(type => normalizedType.includes(type))
+              ? TestType.NON_FUNCTIONAL
+              : normalizedType.includes('ui') || normalizedType.includes('accessibility') || normalizedType.includes('visual')
+                ? TestType.UI
+                : normalizedType.includes('functional')
+                  ? TestType.FUNCTIONAL
+                  : importedType!.trim();
 
           if (!candidateTitle || isGenericTestCaseTitle(candidateTitle)) {
             if (expectedResult && !isGenericTestCaseTitle(expectedResult) && expectedResult.toLowerCase() !== 'verify expected behavior') {
@@ -1627,7 +1621,7 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
             expectedResult: expectedResult,
             status: TestStatus.NOT_EXECUTED,
             isApproved: false,
-            testType: TestType.FUNCTIONAL,
+            testType: resolvedTestType,
             testIntent: TestIntent.POSITIVE,
             priority: TestPriority.MEDIUM,
             isManual: true,
