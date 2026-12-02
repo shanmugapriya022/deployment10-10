@@ -40,7 +40,9 @@ steps:
       - --timeout=900
       - --concurrency=10
       - --update-env-vars=GEMINI_MODEL=gemini-3.8-flash,ENABLE_BACKUP_REPLICATION=false,APP_ENVIRONMENT=staging,SMTP_HOST=smtp.gmail.com,SMTP_PORT=587,SMTP_USER=website@qaoncloud.com,AUTOMATIQ_EMAIL_FROM_NAME=qaoncloudautomatiqa,AUTOMATIQ_A_ADMIN_EMAIL=sowbarnya@qaoncloud.com,APP_BASE_URL=https://automatiqa-staging-410621921692.asia-south1.run.app
-      - --update-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,SMTP_PASS=SMTP_PASS:latest
+      # SMTP_PASS is configured directly on the Cloud Run service (console);
+      # it is intentionally not managed here so it is never overwritten.
+      - --update-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
       - --service-account=410621921692-compute@developer.gserviceaccount.com
       - --quiet
 
