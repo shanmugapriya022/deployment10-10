@@ -11,7 +11,7 @@ Copy the relevant settings from `.env.example` into the server's local `.env`:
 ```dotenv
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
-SMTP_USER=website@qaoncloud.com
+SMTP_USER=automatiqa@qaoncloud.com
 SMTP_PASS=your-gmail-app-password
 AUTOMATIQ_EMAIL_FROM_NAME=qaoncloudautomatiqa
 AUTOMATIQ_A_ADMIN_EMAIL=sowbarnya@qaoncloud.com
