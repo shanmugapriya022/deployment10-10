@@ -23,6 +23,8 @@ export const FRIENDLY_BUSY_MESSAGE =
 export interface ResilienceOptions {
   fallbackModel?: string;
   timeoutMs: number;
+  /** Longest total time for one streamed attempt that keeps making progress. */
+  maxStreamMs?: number;
   /** Delay before the final attempt (ms). */
   backoffMs?: number;
   label?: string;
@@ -47,21 +49,41 @@ export const classifyGeminiFailure = (error: any): FailureKind => {
   return 'permanent';
 };
 
-const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
+/** Lets a streamed call report progress, and tells it when it has been given up. */
+export interface ModelAttempt {
+  signal: AbortSignal;
+  onProgress: () => void;
+}
+
+/**
+ * `timeoutMs` is the longest wait without progress. Calls that never report
+ * progress are limited to it; streamed calls may continue up to `maxStreamMs`.
+ */
+const withTimeout = async <T>(run: (attempt: ModelAttempt) => Promise<T>, timeoutMs: number, maxStreamMs: number): Promise<T> => {
+  const controller = new AbortController();
+  const deadline = Date.now() + Math.max(timeoutMs, maxStreamMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
+    return await new Promise<T>((resolve, reject) => {
+      const startTimer = () => {
+        if (settled) return;
+        clearTimeout(timer);
+        const waitMs = Math.max(0, Math.min(timeoutMs, deadline - Date.now()));
         timer = setTimeout(() => {
-          const error: any = new Error(`Gemini model request exceeded ${Math.round(timeoutMs / 1000)} seconds`);
+          const error: any = new Error(`Gemini model request exceeded ${Math.round(waitMs / 1000)} seconds`);
           error.code = GEMINI_TIMEOUT_CODE;
           reject(error);
-        }, timeoutMs);
-      }),
-    ]);
+          // Stop the request, so an abandoned answer does not keep using quota.
+          controller.abort();
+        }, waitMs);
+      };
+      startTimer();
+      run({ signal: controller.signal, onProgress: startTimer }).then(resolve, reject);
+    });
   } finally {
-    if (timer) clearTimeout(timer);
+    settled = true;
+    clearTimeout(timer);
   }
 };
 
@@ -71,10 +93,12 @@ const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T
  * exhausted (keeping `code` for timeouts).
  */
 export async function runWithModelFallback<T>(
-  call: (model: string) => Promise<T>,
+  call: (model: string, attempt: ModelAttempt) => Promise<T>,
   requestedModel: string,
   options: ResilienceOptions
 ): Promise<T> {
+  // Three full attempts must still end inside the 15-minute job polling window.
+  const maxStreamMs = options.maxStreamMs ?? 240000;
   const sleep = options.sleep || ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const fallback = options.fallbackModel && options.fallbackModel !== requestedModel ? options.fallbackModel : '';
   const plan: Array<{ model: string; timeoutMs: number; delayMs: number }> = [
@@ -90,7 +114,7 @@ export async function runWithModelFallback<T>(
     const step = plan[index];
     if (step.delayMs) await sleep(step.delayMs);
     try {
-      return await withTimeout(call(step.model), step.timeoutMs);
+      return await withTimeout(attempt => call(step.model, attempt), step.timeoutMs, maxStreamMs);
     } catch (error: any) {
       lastError = error;
       lastKind = classifyGeminiFailure(error);
@@ -102,7 +126,7 @@ export async function runWithModelFallback<T>(
         if (index === 0 && fallback && !isAuth) {
           console.warn(`[Gemini${options.label ? ` ${options.label}` : ''}] ${step.model} rejected the request (${String(error?.message || error).slice(0, 120)}); trying ${fallback} once.`);
           try {
-            return await withTimeout(call(fallback), options.timeoutMs);
+            return await withTimeout(attempt => call(fallback, attempt), options.timeoutMs, maxStreamMs);
           } catch (fallbackError: any) {
             if (classifyGeminiFailure(fallbackError) === 'permanent') throw fallbackError;
             lastError = fallbackError;

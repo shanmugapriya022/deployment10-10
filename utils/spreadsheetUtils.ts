@@ -7,9 +7,26 @@ export async function loadXlsxWorkbook(data: ArrayBuffer | Uint8Array): Promise<
   return workbook;
 }
 
+/**
+ * Excel sheet names are at most 31 characters, cannot contain * ? : \ / [ ]
+ * and cannot start or end with an apostrophe. Folder titles such as
+ * "Workflow: demo" or "Spec: PRD" would otherwise make ExcelJS throw.
+ */
+export const toSafeSheetName = (sheetName: string | undefined): string => {
+  const cleaned = String(sheetName || '')
+    .replace(/[*?:\\/[\]]/g, ' ')
+    .replace(/[\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^'+|'+$/g, '')
+    .slice(0, 31)
+    .trim();
+  return cleaned || 'Sheet1';
+};
+
 export function createWorkbookFromRows(rows: any[][], sheetName: string): ExcelJS.Workbook {
   const workbook = new ExcelJS.Workbook();
-  workbook.addWorksheet(sheetName.slice(0, 31)).addRows(rows);
+  workbook.addWorksheet(toSafeSheetName(sheetName)).addRows(rows);
   return workbook;
 }
 

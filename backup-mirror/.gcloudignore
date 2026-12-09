@@ -1,0 +1,8 @@
+node_modules
+test.mjs
+firebase.json
+*.log
+.gcloudignore
+cli.js
+*.local.json
+.gitignore

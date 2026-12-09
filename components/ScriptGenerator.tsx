@@ -85,9 +85,12 @@ import { VideoInputUploader, VideoWalkthroughData } from './VideoInputUploader';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { GithubPushModal } from './GithubPushModal';
 import { JiraSyncModal } from './JiraSyncModal';
+import { validateGeneratedSuite } from '../utils/scriptSuiteValidator';
 import { synthesizeMissingPOMFileContent, ensureCompleteProjectFiles } from '../services/codeGenerators/multiFrameworkScriptGenerator';
+import { applyBaseUrlToEnvFiles, normalizeBaseUrl } from '../utils/envBaseUrl';
+import { mergeAppendedFiles, casesWithoutTests } from '../utils/appendMerge';
 import {
-  generateAutomationScript,
+  generateAutomationSuite,
   refineAutomationScript,
   appendToAutomationScript,
   generateFallbackAutomationScript
@@ -95,7 +98,6 @@ import {
 import { logActivity } from '../services/activityService';
 import { deductProjectCredits, deductExportCredits, canPerformAction } from '../services/creditService';
 import { getDeletedIds, addDeletedIds } from '../services/projectService';
-import { deleteFolderFromFirestore } from '../services/folderPersistenceService';
 import { getProjectBackup, saveProjectBackup, filterDeletedScriptFiles, mergeAutomationScriptsWithBackup } from '../services/storageBackupService';
 import { formatScriptLanguageAndFramework } from '../utils/automationFrameworkOptions';
 import { generateUniqueFolderId } from '../utils/idGenerator';
@@ -791,6 +793,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
   // Generating State
   const [isGenerating, setIsGenerating] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState('');
   const generationInProgressRef = useRef(false);
 
   // Unsaved / Draft Scripts (Generated but pending manual save by user)
@@ -2347,23 +2350,6 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
     addDeletedIds(idsToDelete, project.id);
 
     setUnsavedScripts(prev => prev.filter(s => !selectedScriptIds.has(s.id)));
-    const updatedScripts = (project.automationScripts || []).filter(s => !selectedScriptIds.has(s.id));
-    const updatedProject = {
-      ...project,
-      automationScripts: updatedScripts
-    };
-
-    saveProjectBackup(updatedProject);
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    try {
-      await Promise.resolve(onUpdateProject(updatedProject));
-    } catch (err) {
-      toast.error('Could not delete the selected scripts. Please try again.');
-      return;
-    }
     setSelectedScriptIds(new Set());
     setShowBulkDeleteScriptsConfirm(false);
     toast.success(`Deleted ${count} script${count > 1 ? 's' : ''} from repository`);
@@ -2386,58 +2372,21 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       }
     });
 
-    const updatedScenarios = (project.scenarios || [])
-      .map(scen => {
-        const isFolder = scen.scenarioId === 'SCENARIO_FOLDER' || 
-                         scen.scenarioId === 'TESTCASE_FOLDER' || 
-                         scen.scenarioId === 'MANUAL_FOLDER';
-        const hadExplicitCases = scen.testCases && scen.testCases.length > 0;
-
-        if (hadExplicitCases) {
-          const remaining = (scen.testCases || []).filter(tc => 
-            !targetIds.has(tc.id) && !targetIds.has(tc.testCaseId || '')
-          );
-          if (remaining.length === 0 && !isFolder && (targetIds.has(scen.id) || targetIds.has(`TC-${scen.id}`))) {
-            tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-            return null;
-          }
-          return { ...scen, testCases: remaining };
-        } else {
-          if (targetIds.has(scen.id) || targetIds.has(`TC-${scen.id}`)) {
-            tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-            return null;
-          }
-          return scen;
-        }
-      })
-      .filter(Boolean) as TestScenario[];
-
-    const updatedManualCases = (project.manualTestCases || []).filter(mc => !targetIds.has(mc.id));
-
-    addDeletedIds(tombstonesToAdd, project.id);
-
-    const existingIds = new Set(updatedScenarios.map(s => s.id));
-    const finalScenarios = updatedScenarios.map(scen => {
-      if (scen.memberScenarioIds && scen.memberScenarioIds.length > 0) {
-        return {
-          ...scen,
-          memberScenarioIds: scen.memberScenarioIds.filter(id => existingIds.has(id))
-        };
+    // Find the scenarios that are deleted together with their test cases.
+    (project.scenarios || []).forEach(scen => {
+      const isFolder = scen.scenarioId === 'SCENARIO_FOLDER' || 
+                       scen.scenarioId === 'TESTCASE_FOLDER' || 
+                       scen.scenarioId === 'MANUAL_FOLDER';
+      const cases = scen.testCases || [];
+      const deletedCases = cases.filter(tc => targetIds.has(tc.id) || targetIds.has(tc.testCaseId || ''));
+      deletedCases.forEach(tc => tombstonesToAdd.push(tc.id));
+      const isSelected = targetIds.has(scen.id) || targetIds.has(`TC-${scen.id}`);
+      if (isSelected && (cases.length === 0 || (deletedCases.length === cases.length && !isFolder))) {
+        tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
       }
-      return scen;
     });
 
-    const updatedProject: Project = {
-      ...project,
-      scenarios: finalScenarios,
-      manualTestCases: updatedManualCases
-    };
-
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
+    addDeletedIds(tombstonesToAdd, project.id);
     setSelectedCaseIds(new Set());
     toast.success(`Deleted ${count} test case${count > 1 ? 's' : ''}`);
   };
@@ -2462,26 +2411,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       }
     });
 
-    const updatedScenarios = (project.scenarios || []).filter(s => !targetFolderIds.has(s.id));
     addDeletedIds(tombstonesToAdd, project.id);
-
-    const existingIds = new Set(updatedScenarios.map(s => s.id));
-    const finalScenarios = updatedScenarios.map(scen => {
-      if (scen.memberScenarioIds && scen.memberScenarioIds.length > 0) {
-        return {
-          ...scen,
-          memberScenarioIds: scen.memberScenarioIds.filter(id => existingIds.has(id))
-        };
-      }
-      return scen;
-    });
-
-    const updatedProject: Project = { ...project, scenarios: finalScenarios };
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
     setSelectedFolderIds(new Set());
     const nextSelectedCases = new Set(selectedCaseIds);
     allDeletedCaseIds.forEach(id => nextSelectedCases.delete(id));
@@ -2499,72 +2429,21 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       tombstonesToAdd.push(String(targetCaseId).replace(/^TC-/, ''));
     }
 
-    const updatedScenarios = (project.scenarios || [])
-      .map(scen => {
-        if (scen.id === targetScenarioId) {
-          const isFolder = scen.scenarioId === 'SCENARIO_FOLDER' || 
-                           scen.scenarioId === 'TESTCASE_FOLDER' || 
-                           scen.scenarioId === 'MANUAL_FOLDER';
-          const hadExplicitCases = scen.testCases && scen.testCases.length > 0;
-          if (hadExplicitCases) {
-            const remaining = (scen.testCases || []).filter(tc => 
-              tc.id !== targetCaseId && tc.testCaseId !== targetCaseId
-            );
-            if (remaining.length === 0 && !isFolder) {
-              tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-              return null;
-            }
-            return { ...scen, testCases: remaining };
-          } else {
-            if (targetCaseId === `TC-${scen.id}` || targetCaseId === scen.id) {
-              tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-              return null;
-            }
-            return { ...scen, testCases: [] };
-          }
-        }
-
-        if (scen.testCases && scen.testCases.some(tc => tc.id === targetCaseId || tc.testCaseId === targetCaseId)) {
-          const isFolder = scen.scenarioId === 'SCENARIO_FOLDER' || 
-                           scen.scenarioId === 'TESTCASE_FOLDER' || 
-                           scen.scenarioId === 'MANUAL_FOLDER';
-          const remaining = scen.testCases.filter(tc => 
-            tc.id !== targetCaseId && tc.testCaseId !== targetCaseId
-          );
-          if (remaining.length === 0 && !isFolder) {
-            tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-            return null;
-          }
-          return { ...scen, testCases: remaining };
-        }
-
-        if (targetCaseId === `TC-${scen.id}` || targetCaseId === scen.id) {
-          tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
-          return null;
-        }
-
-        return scen;
-      })
-      .filter(Boolean) as TestScenario[];
-
-    addDeletedIds(tombstonesToAdd, project.id);
-
-    const existingIds = new Set(updatedScenarios.map(s => s.id));
-    const finalScenarios = updatedScenarios.map(scen => {
-      if (scen.memberScenarioIds && scen.memberScenarioIds.length > 0) {
-        return {
-          ...scen,
-          memberScenarioIds: scen.memberScenarioIds.filter(id => existingIds.has(id))
-        };
-      }
-      return scen;
+    // A scenario is deleted together with its last test case.
+    (project.scenarios || []).forEach(scen => {
+      const isFolder = scen.scenarioId === 'SCENARIO_FOLDER' || 
+                       scen.scenarioId === 'TESTCASE_FOLDER' || 
+                       scen.scenarioId === 'MANUAL_FOLDER';
+      const cases = scen.testCases || [];
+      const deletedCases = cases.filter(tc => tc.id === targetCaseId || tc.testCaseId === targetCaseId);
+      // A display ID such as TC-001 can repeat, so it only counts in the chosen scenario.
+      if (scen.id === targetScenarioId) deletedCases.forEach(tc => tombstonesToAdd.push(tc.id));
+      const isVirtualCase = targetCaseId === `TC-${scen.id}` || targetCaseId === scen.id;
+      const removesLastCase = cases.length > 0 && !isFolder && scen.id === targetScenarioId && deletedCases.length === cases.length;
+      if (removesLastCase || (isVirtualCase && cases.length === 0)) tombstonesToAdd.push(scen.id, `TC-${scen.id}`);
     });
 
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify({ ...project, scenarios: finalScenarios }));
-    } catch (e) {}
-
-    onUpdateProject({ ...project, scenarios: finalScenarios });
+    addDeletedIds(tombstonesToAdd, project.id);
     const nextSelected = new Set(selectedCaseIds);
     nextSelected.delete(targetCaseId);
     setSelectedCaseIds(nextSelected);
@@ -2580,16 +2459,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
     const folderCaseIds = new Set(folderCases.map(c => c.id));
     const tombstonesToAdd: string[] = [folderId, ...Array.from(folderCaseIds)];
 
-    const updatedScenarios = (project.scenarios || []).filter(s => s.id !== folderId);
     addDeletedIds(tombstonesToAdd, project.id);
-
-    const updatedProject = { ...project, scenarios: updatedScenarios };
-    saveProjectBackup(updatedProject);
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
 
     const nextSelectedFolders = new Set(selectedFolderIds);
     nextSelectedFolders.delete(folderId);
@@ -2630,25 +2500,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       }
     });
 
-    const allTombstones = [
-      folderId,
-      `folder-${folderId}`,
-      folderName,
-      normName,
-      `folder-${normName}`,
-      ...matchingAutoFolderIds,
-      ...matchingAutoFolderIds.map(id => `folder-${id}`),
-      ...matchingScenarioIds,
-      ...matchingScenarioIds.map(id => `folder-${id}`),
-      ...Array.from(scriptIdsToDelete)
-    ];
-
-    addDeletedIds(allTombstones, project.id);
-
-    // Call folderPersistenceService to delete folder document in Firestore
-    deleteFolderFromFirestore(project.id, folderId).catch(() => {});
-    matchingAutoFolderIds.forEach(id => deleteFolderFromFirestore(project.id, id).catch(() => {}));
-    matchingScenarioIds.forEach(id => deleteFolderFromFirestore(project.id, id).catch(() => {}));
+    addDeletedIds([folderId, ...matchingAutoFolderIds, ...matchingScenarioIds, ...Array.from(scriptIdsToDelete)], project.id);
 
     // Clean unsaved scripts from sessionStorage
     try {
@@ -2662,16 +2514,6 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
         }
       }
     } catch (e) {}
-
-    // 2. Remove from project.automationFolders
-    const updatedAutomationFolders = (project.automationFolders || []).filter(
-      f => f.id !== folderId && (f.name || '').trim().toLowerCase() !== normName
-    );
-
-    // 3. Remove associated scripts
-    const updatedScripts = (project.automationScripts || []).filter(
-      s => !scriptIdsToDelete.has(s.id) && (s.folderName || '').trim().toLowerCase() !== normName && s.folderId !== folderId
-    );
 
     // 4. Remove from unsaved scripts if any
     setUnsavedScripts(prev => prev.filter(s => !scriptIdsToDelete.has(s.id) && (s.folderName || '').trim().toLowerCase() !== normName));
@@ -2700,26 +2542,6 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       setSelectedRepositoryFolder('ALL');
     }
 
-    // 9. Clean up any scenario folder with same name
-    const updatedScenarios = (project.scenarios || []).filter(
-      s => !(s.id === folderId || (s.folderType === 'script_generator' && (s.title || '').trim().toLowerCase() === normName))
-    );
-
-    // 10. Backup and update
-    const updatedProject = {
-      ...project,
-      scenarios: updatedScenarios,
-      automationFolders: updatedAutomationFolders,
-      automationScripts: updatedScripts
-    };
-
-    saveProjectBackup(updatedProject);
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
-
     toast.success(`Folder "${folderName}" deleted`);
     setDeleteScriptFolderTarget(null);
   };
@@ -2731,16 +2553,6 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
     // Remove from unsaved scripts if draft
     setUnsavedScripts(prev => prev.filter(s => s.id !== scriptId));
-    // Remove from saved automation scripts
-    const updatedScripts = (project.automationScripts || []).filter(s => s.id !== scriptId);
-    const updatedProject = { ...project, automationScripts: updatedScripts };
-
-    saveProjectBackup(updatedProject);
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
     const nextSelected = new Set(selectedScriptIds);
     nextSelected.delete(scriptId);
     setSelectedScriptIds(nextSelected);
@@ -2975,11 +2787,16 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       // Capture the target page's real interactive elements so locators are
       // built from the actual DOM. Non-fatal: generation continues without it.
       if (targetUrl && targetUrl.trim() && toolToUse !== 'Appium') {
+        // Bounded: a slow or unreachable site must not keep generation loading.
+        const inventoryController = new AbortController();
+        const inventoryTimer = setTimeout(() => inventoryController.abort(), 45000);
         try {
+          setGenerationProgress('Reading page elements from the target URL...');
           const inventoryRes = await fetch('/api/automation/locator-inventory', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: targetUrl.trim() })
+            body: JSON.stringify({ url: targetUrl.trim() }),
+            signal: inventoryController.signal
           });
           const inventory = await inventoryRes.json();
           if (inventory?.success && Array.isArray(inventory.elements) && inventory.elements.length > 0) {
@@ -2987,44 +2804,62 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
           }
         } catch (inventoryErr) {
           console.warn('[ScriptGenerator] Locator inventory capture notice:', inventoryErr);
+        } finally {
+          clearTimeout(inventoryTimer);
+          setGenerationProgress('');
         }
       }
 
-      const generatedCode = await generateAutomationScript(
+      const { code: generatedCode, missingCases, issues: suiteIssues } = await generateAutomationSuite(
         enrichedTargetCases,
         { tool: toolToUse, language: selectedLanguage },
         contextPayload,
-        []
+        (finished, total) => setGenerationProgress(total > 0 ? `${finished} of ${total} test cases done` : '')
       );
 
       if (!generatedCode || generatedCode.trim().length === 0) {
         throw new Error('No script code received from AI generator.');
       }
 
-      const creditResult = await deductProjectCredits(
-        project.id,
-        'automation_script_generation',
-        'analysis',
-        { name: user.name, email: user.email },
-        { projectName: project.name, details: 'Generate POM Scripts' }
-      );
-      if (!creditResult.success) {
-        throw new Error(creditResult.error || 'Unable to deduct credits for POM script generation.');
-      }
-
       const selectedToolName = isBddRequested ? (selectedTool.includes('BDD') ? selectedTool : `${selectedTool} BDD`) : selectedTool;
       const rawParsedFiles = parseScriptIntoFiles(generatedCode, toolToUse as any, selectedLanguage);
-      const files = ensureCompleteProjectFiles(rawParsedFiles, {
+      // BASE_URL in .env must be the Target URL the user entered, not a
+      // placeholder from the AI or the fallback template.
+      const files = applyBaseUrlToEnvFiles(ensureCompleteProjectFiles(rawParsedFiles, {
         tool: toolToUse as any,
         language: selectedLanguage,
         framework: selectedToolName,
         flowName: title,
+        targetUrl: normalizeBaseUrl(targetUrl) || undefined,
         dataDrivenData: dataDrivenData ? {
           fileName: dataDrivenData.fileName,
           rows: dataDrivenData.rows,
           headers: dataDrivenData.headers
         } : undefined
-      });
+      }), targetUrl);
+
+      // Files the AI left out may have been added above, so keep only issues that remain.
+      const remainingIssues = suiteIssues.length === 0 ? [] : validateGeneratedSuite(files, { tool: toolToUse, language: selectedLanguage, isBdd: isBddRequested })
+        .filter(issue => suiteIssues.some(found => found.path === issue.path && found.message === issue.message));
+      const missingIds = new Set(missingCases.map(tc => tc.id));
+      const finishedCases = targetCases.filter(tc => !missingIds.has(tc.id));
+      const isComplete = missingCases.length === 0 && remainingIssues.length === 0;
+
+      // Credits are deducted only when every test case is finished.
+      let chargedCredits: { deducted: number; remainingCredits: number } | null = null;
+      if (isComplete) {
+        const creditResult = await deductProjectCredits(
+          project.id,
+          'automation_script_generation',
+          'analysis',
+          { name: user.name, email: user.email },
+          { projectName: project.name, details: 'Generate POM Scripts' }
+        );
+        if (!creditResult.success) {
+          throw new Error(creditResult.error || 'Unable to deduct credits for POM script generation.');
+        }
+        chargedCredits = { deducted: creditResult.deducted, remainingCredits: creditResult.remainingCredits };
+      }
 
       // Determine the concern folder from selected test cases or selected folders
       let concernFolderName = isBddRequested ? 'BDD Automation' : 'General Automation';
@@ -3061,7 +2896,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       const newScriptId = `draft-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
       const draftScriptObj: AutomationScript = {
         id: newScriptId,
-        title,
+        title: missingCases.length > 0 ? title.replace(`(${targetCases.length} cases)`, `(${finishedCases.length} cases)`) : title,
         description: isBddRequested 
           ? `Behavior-Driven (BDD / Cucumber) ${selectedLanguage} framework with Gherkin feature files, step definitions, and POM pages`
           : `Production-ready ${selectedTool} ${selectedLanguage} POM suite`,
@@ -3071,8 +2906,8 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
         content: generatedCode,
         files,
         createdAt: new Date().toISOString(),
-        testCaseTitles: targetCases.map(c => c.title),
-        testCaseIds: targetCases.map(c => c.id).filter(Boolean),
+        testCaseTitles: finishedCases.map(c => c.title),
+        testCaseIds: finishedCases.map(c => c.id).filter(Boolean),
         isApproved: false,
         source: 'script_generator',
         platform: selectedTool === 'Appium' ? 'mobile' : 'web',
@@ -3090,26 +2925,51 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       // Add to unsaved scripts state (user must explicitly save script)
       setUnsavedScripts(prev => [draftScriptObj, ...prev]);
 
-      // Clean up selection state
-      setSelectedCaseIds(new Set());
+      // Clean up selection state. Unfinished test cases stay selected for the next try.
+      setSelectedCaseIds(new Set(missingIds));
       setSelectedFolderIds(new Set());
       setSelectedRepositoryFolder('ALL');
       setArtifactFilter('');
 
       // Automatic cleanup of uploaded Excel/CSV/JSON test data file once scripts are generated
-      setDataDrivenData(null);
-      setIsDataPreviewOpen(false);
-      try {
-        sessionStorage.removeItem(`automatiqa_ddt_data_${project.id}`);
-      } catch (e) {}
+      if (missingCases.length === 0) {
+        setDataDrivenData(null);
+        setIsDataPreviewOpen(false);
+        try {
+          sessionStorage.removeItem(`automatiqa_ddt_data_${project.id}`);
+        } catch (e) {}
+      }
 
       // Prompt user with the Save Script modal to ask for folder and save confirmation
       handleOpenSaveModal(draftScriptObj);
 
-      toast.success(
-        `Generated POM script suite! Please review and confirm folder to save script.`,
-        { duration: 5000 }
-      );
+      if (isComplete) {
+        // Credits were deducted: show the charge in a popup like other features.
+        setPomPopupMessage({
+          title: 'POM Script Generated',
+          description: chargedCredits
+            ? `${chargedCredits.deducted} credits deducted for this script generation. Remaining credits: ${chargedCredits.remainingCredits}.\n\nClick Got It, then confirm the folder to save the script.`
+            : 'Click Got It, then confirm the folder to save the script.',
+          type: 'success'
+        });
+        toast.success(
+          chargedCredits
+            ? `Generated POM script suite! ${chargedCredits.deducted} credits deducted. Remaining: ${chargedCredits.remainingCredits}.`
+            : 'Generated POM script suite! Please review and confirm folder to save script.',
+          { duration: 8000 }
+        );
+      } else {
+        const listItems = (items: string[]) => [...items.slice(0, 10).map(item => `• ${item}`), ...(items.length > 10 ? [`• and ${items.length - 10} more`] : [])].join('\n');
+        setPomPopupMessage({
+          title: missingCases.length > 0 ? `${finishedCases.length} of ${targetCases.length} test cases finished` : 'Script needs review',
+          description: [
+            'No credits were deducted. Click Got It, then save the script to a folder.',
+            missingCases.length > 0 ? `These test cases are not finished. They stay selected, so you can click Generate POM Script again for them:\n${listItems(missingCases.map(tc => `${tc.testCaseId || ''} ${tc.title}`.trim()))}` : '',
+            remainingIssues.length > 0 ? `Please review these files before you run the script:\n${listItems(remainingIssues.map(issue => `${issue.path}: ${issue.message}`))}` : ''
+          ].filter(Boolean).join('\n\n'),
+          type: 'warning'
+        });
+      }
       await logActivity(user.email, user.name, `Generated ${selectedTool} Script Draft: ${title} (Pending Save)`, project.id, project.name);
 
       // Automatically scroll down to the generated script in repository
@@ -3122,6 +2982,8 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       toast.error(`Generation error: ${err.message || 'Failed to synthesize script'}`);
     } finally {
       setIsGenerating(false);
+      setGenerationProgress('');
+      setPomPopupMessage(prev => prev?.type === 'info' ? null : prev);
       generationInProgressRef.current = false;
     }
   };
@@ -3809,15 +3671,6 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
   const handleDeleteScript = (scriptId: string) => {
     addDeletedIds([scriptId], project.id);
     setUnsavedScripts(prev => prev.filter(s => s.id !== scriptId));
-    const updatedScripts = (project.automationScripts || []).filter(s => s.id !== scriptId);
-    const updatedProject = { ...project, automationScripts: updatedScripts };
-
-    saveProjectBackup(updatedProject);
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-    } catch (e) {}
-
-    onUpdateProject(updatedProject);
     const nextSelected = new Set(selectedScriptIds);
     nextSelected.delete(scriptId);
     setSelectedScriptIds(nextSelected);
@@ -4358,29 +4211,26 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
 
       const existingFiles: AutomationScriptFile[] = filterDeletedScriptFiles(rawExistingFiles, script.deletedFilePaths || []);
 
-      // 2. Prepare contentToSend for intelligent prompt
-      let contentToSend = '';
-      if (existingFiles.length > 0) {
-        if (existingFiles.length > 15) {
-          const manifestList = existingFiles.map(f => `- ${f.path}`).join('\n');
-          const relevantFiles = existingFiles.filter(f => {
-            const pLower = f.path.toLowerCase();
-            return pLower.includes('config') ||
-                   pLower.includes('basepage') ||
-                   pLower.includes('steps') ||
-                   pLower.includes('page') ||
-                   pLower.includes('spec') ||
-                   pLower.includes('test');
-          }).slice(0, 15);
-          const filesToInclude = relevantFiles.length > 0 ? relevantFiles : existingFiles.slice(0, 10);
-          contentToSend = `PROJECT MANIFEST (${existingFiles.length} files in POM structure):\n${manifestList}\n\n` +
-            filesToInclude.map(f => `### \`${f.path}\`\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n');
-        } else {
-          contentToSend = existingFiles.map(f => `### \`${f.path}\`\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n');
+      // 2. Existing suite as prompt text: the manifest plus the relevant files.
+      const buildContentToSend = (files: AutomationScriptFile[]): string => {
+        if (files.length === 0) return script.content || '';
+        if (files.length <= 15) {
+          return files.map(f => `### \`${f.path}\`\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n');
         }
-      } else {
-        contentToSend = script.content || '';
-      }
+        const manifestList = files.map(f => `- ${f.path}`).join('\n');
+        const relevantFiles = files.filter(f => {
+          const pLower = f.path.toLowerCase();
+          return pLower.includes('config') ||
+                 pLower.includes('basepage') ||
+                 pLower.includes('steps') ||
+                 pLower.includes('page') ||
+                 pLower.includes('spec') ||
+                 pLower.includes('test');
+        }).slice(0, 15);
+        const filesToInclude = relevantFiles.length > 0 ? relevantFiles : files.slice(0, 10);
+        return `PROJECT MANIFEST (${files.length} files in POM structure):\n${manifestList}\n\n` +
+          filesToInclude.map(f => `### \`${f.path}\`\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n');
+      };
 
       const contextPayload: any = {
         appUrl: script.appUrl || targetUrl,
@@ -4411,25 +4261,69 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
         contextPayload.videoFileName = videoData.fileName;
       }
 
-      // 3. Call AI to generate appended script
-      const appendedCode = await appendToAutomationScript(
-        contentToSend,
-        targetCases,
-        { tool: script.tool, language: script.language },
-        contextPayload
-      );
+      // 3. Append in small batches against the current suite. One request for
+      // many cases was cut off or skipped some of them.
+      const APPEND_BATCH_SIZE = 4;
+      const validation = { language: script.language, tool: script.tool, isBdd: /bdd|cucumber/i.test(String(script.tool || '')) };
+      let mergedFiles: AutomationScriptFile[] = existingFiles.map(f => ({ ...f }));
+      const appendedFilePaths: string[] = [];
+      let appendedCode = '';
+      let appendRequests = 0;
+      const runAppend = async (casesForRequest: TestCase[], label: string) => {
+        setAppendModalScript(prev => prev ? { ...prev, statusMessage: label } : null);
+        // One Append click is charged once: later batch requests skip the charge.
+        const requestContext = appendRequests > 0 ? { ...contextPayload, skipCreditLogging: true } : contextPayload;
+        const code = await appendToAutomationScript(
+          buildContentToSend(mergedFiles),
+          casesForRequest,
+          { tool: script.tool, language: script.language },
+          requestContext
+        );
+        appendRequests++;
+        if (!code || code.trim().length === 0) {
+          throw new Error('No script content received from AI generator.');
+        }
+        appendedCode = appendedCode || code;
+        const parsed = filterDeletedScriptFiles(
+          parseScriptIntoFiles(code, script.tool as any, script.language as any),
+          script.deletedFilePaths || []
+        );
+        if (parsed.length > 0) {
+          const result = mergeAppendedFiles(mergedFiles, parsed);
+          mergedFiles = result.files;
+          result.changedPaths.forEach(path => { if (!appendedFilePaths.includes(path)) appendedFilePaths.push(path); });
+        } else if (mergedFiles.length === 0) {
+          const ext = script.language === 'Python' ? 'py' : script.language === 'Java' ? 'java' : script.language === 'TypeScript' ? 'ts' : 'js';
+          mergedFiles.push({ path: `script.${ext}`, content: code });
+          appendedFilePaths.push(`script.${ext}`);
+        } else {
+          throw new Error('The AI response contained no file blocks to append. Please retry.');
+        }
+      };
 
-      if (!appendedCode || appendedCode.trim().length === 0) {
-        throw new Error('No script content received from AI generator.');
+      if (targetCases.length === 0) {
+        await runAppend([], 'Appending specifications to the suite...');
+      } else {
+        for (let start = 0; start < targetCases.length; start += APPEND_BATCH_SIZE) {
+          const batch = targetCases.slice(start, start + APPEND_BATCH_SIZE);
+          await runAppend(batch, `Appending test cases ${start + 1}-${start + batch.length} of ${targetCases.length}...`);
+        }
+        // One more request for any selected case that still has no test.
+        const stillMissing = casesWithoutTests(mergedFiles, targetCases, validation);
+        if (stillMissing.length > 0) {
+          try {
+            await runAppend(stillMissing, `Adding ${stillMissing.length} test case(s) the AI skipped...`);
+          } catch (retryErr: any) {
+            console.warn('[ScriptGenerator] Append retry notice:', retryErr?.message || retryErr);
+          }
+        }
       }
+      // BASE_URL in .env stays the script's target URL.
+      mergedFiles = applyBaseUrlToEnvFiles(mergedFiles, script.appUrl || targetUrl);
+      const missingAfterAppend = targetCases.length > 0 ? casesWithoutTests(mergedFiles, targetCases, validation) : [];
+      const appendedCases = targetCases.filter(tc => !missingAfterAppend.includes(tc));
 
-      // 4. Parse newly appended files from AI response
-      const newlyAppendedFiles = filterDeletedScriptFiles(
-        parseScriptIntoFiles(appendedCode, script.tool as any, script.language as any),
-        script.deletedFilePaths || []
-      );
-
-      // 5. Extract summary from text before code blocks
+      // 4. Summary from the text before the first code block
       let summaryText = '';
       const firstFence = appendedCode.indexOf('```');
       if (firstFence > 0) {
@@ -4439,49 +4333,10 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
           summaryText = preFence;
         }
       }
-      if (!summaryText) {
+      if (!summaryText || targetCases.length > APPEND_BATCH_SIZE) {
         summaryText = targetCases.length > 0
-          ? `Appended ${targetCases.length} test case(s) (${targetCases.map(c => c.title).slice(0, 2).join(', ')}${targetCases.length > 2 ? '...' : ''}) to suite.`
+          ? `Appended ${appendedCases.length} of ${targetCases.length} test case(s) (${appendedCases.map(c => c.title).slice(0, 2).join(', ')}${appendedCases.length > 2 ? '...' : ''}) to suite.`
           : `Appended specifications: "${instruction.trim().slice(0, 60)}..."`;
-      }
-
-      // 6. Merge newly appended files into existing POM structure
-      const mergedFiles: AutomationScriptFile[] = existingFiles.map(f => ({ ...f }));
-      const appendedFilePaths: string[] = [];
-
-      if (newlyAppendedFiles.length > 0) {
-        for (const newFile of newlyAppendedFiles) {
-          const normNewPath = newFile.path.replace(/^[./\\]+/, '').replace(/\\/g, '/').toLowerCase();
-          const newFileName = normNewPath.split('/').pop() || normNewPath;
-
-          const existingIdx = mergedFiles.findIndex(ef => {
-            const normEfPath = ef.path.replace(/^[./\\]+/, '').replace(/\\/g, '/').toLowerCase();
-            const efFileName = normEfPath.split('/').pop() || normEfPath;
-            return normEfPath === normNewPath || efFileName === newFileName;
-          });
-
-          if (existingIdx >= 0) {
-            const targetPath = mergedFiles[existingIdx].path;
-            mergedFiles[existingIdx] = {
-              path: targetPath,
-              content: newFile.content
-            };
-            appendedFilePaths.push(targetPath);
-          } else {
-            mergedFiles.push({
-              path: newFile.path,
-              content: newFile.content
-            });
-            appendedFilePaths.push(newFile.path);
-          }
-        }
-      } else if (existingFiles.length === 0) {
-        const defaultExt = script.language === 'Python' ? 'py' : script.language === 'Java' ? 'java' : script.language === 'TypeScript' ? 'ts' : 'js';
-        mergedFiles.push({ path: `script.${defaultExt}`, content: appendedCode });
-        appendedFilePaths.push(`script.${defaultExt}`);
-      } else if (existingFiles.length > 0 && newlyAppendedFiles.length === 0) {
-        mergedFiles[0] = { ...mergedFiles[0], content: appendedCode };
-        appendedFilePaths.push(mergedFiles[0].path);
       }
 
       // Reconstruct composite markdown content
@@ -4507,8 +4362,9 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
       }
 
       const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const updatedTitles = Array.from(new Set([...(script.testCaseTitles || []), ...targetCases.map(c => c.title)]));
-      const updatedIds = Array.from(new Set([...(script.testCaseIds || []), ...targetCases.map(c => c.id).filter(Boolean)]));
+      // Only cases that really have a test are recorded as part of the script.
+      const updatedTitles = Array.from(new Set([...(script.testCaseTitles || []), ...appendedCases.map(c => c.title)]));
+      const updatedIds = Array.from(new Set([...(script.testCaseIds || []), ...appendedCases.map(c => c.id).filter(Boolean)]));
 
       const updatedScript: AutomationScript = {
         ...script,
@@ -4536,10 +4392,19 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
         setActiveScriptFile(prev => ({ ...prev, [script.id]: specFile }));
       }
 
-      // Clear main page selection
-      setSelectedCaseIds(new Set());
+      // Unfinished cases stay selected so the user can append them again.
+      setSelectedCaseIds(new Set(missingAfterAppend.map(tc => tc.id)));
 
-      toast.success(`Successfully appended ${targetCases.length > 0 ? `${targetCases.length} test case(s)` : 'specifications'} to ${script.title}! POM structure updated.`);
+      if (missingAfterAppend.length > 0) {
+        const listed = missingAfterAppend.slice(0, 10).map(tc => `• ${`${tc.testCaseId || ''} ${tc.title}`.trim()}`).join('\n');
+        setPomPopupMessage({
+          title: `${appendedCases.length} of ${targetCases.length} test cases appended`,
+          description: `The AI did not produce a test for these test case(s). They stay selected, so you can append them again:\n${listed}${missingAfterAppend.length > 10 ? `\n• and ${missingAfterAppend.length - 10} more` : ''}`,
+          type: 'warning'
+        });
+      } else {
+        toast.success(`Successfully appended ${targetCases.length > 0 ? `${targetCases.length} test case(s)` : 'specifications'} to ${script.title}! POM structure updated.`);
+      }
       setAppendModalScript(null);
     } catch (err: any) {
       console.error('[ScriptGenerator] Failed to append to script:', err);
@@ -6097,7 +5962,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
             ) : (
               <Code2 size={15} />
             )}
-            {isGenerating ? 'SYNTHESIZING...' : 'GENERATE POM SCRIPT'}
+            {isGenerating ? (generationProgress || 'SYNTHESIZING...') : 'GENERATE POM SCRIPT'}
           </button>
         </div>
       </div>
@@ -7990,7 +7855,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
                       ? 'bg-amber-100 text-amber-800'
                       : 'bg-teal-100 text-teal-800'
                   }`}>
-                    {pomPopupMessage.type === 'warning' ? 'Action Required' : 'POM Architecture'}
+                    {pomPopupMessage.type === 'warning' ? 'Action Required' : pomPopupMessage.type === 'success' ? 'Credits Deducted' : 'POM Architecture'}
                   </span>
                 </div>
               </div>
@@ -8003,8 +7868,9 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
               </button>
             </div>
 
-            <p className="text-xs text-slate-600 leading-relaxed font-medium bg-slate-50 p-4 rounded-2xl border border-slate-100">
+            <p className="text-xs text-slate-600 leading-relaxed font-medium bg-slate-50 p-4 rounded-2xl border border-slate-100 whitespace-pre-line break-words max-h-[50vh] overflow-y-auto">
               {pomPopupMessage.description}
+              {pomPopupMessage.type === 'info' && generationProgress && <strong className="block mt-3 text-teal-700">{generationProgress}</strong>}
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-1">
@@ -8017,7 +7883,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
                     : 'bg-teal-600 hover:bg-teal-700 text-white'
                 }`}
               >
-                {pomPopupMessage.type === 'warning' ? 'Got It' : 'Continue'}
+                {pomPopupMessage.type === 'warning' || pomPopupMessage.type === 'success' ? 'Got It' : 'Continue'}
               </button>
             </div>
           </div>

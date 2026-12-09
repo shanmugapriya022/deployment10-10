@@ -1,10 +1,19 @@
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { loadXlsxWorkbook, worksheetToCsv } from './spreadsheetUtils';
+import { assertReadableDocumentText, UnreadableDocumentError } from './documentReadability';
 
 /**
  * Parses any uploaded document file (.docx, .doc, .xlsx, .pdf, .txt, .md, etc.)
  * into clean, formatted human-readable text as it is in the given input document.
+ */
+const TEXT_DOCUMENT_EXTENSIONS = ['txt', 'md', 'csv', 'tsv', 'json', 'log', 'html', 'htm', 'xml'];
+
+/**
+ * Throws UnreadableDocumentError for a corrupted or empty .docx/.xlsx/text file
+ * (or a "PDF" without a PDF header) instead of returning placeholder text, so
+ * the AI is never asked to generate from content that does not exist. Other
+ * formats keep their best-effort behaviour; the server re-validates uploads.
  */
 export async function parseDocumentFile(file: File): Promise<string> {
   const fileName = file.name;
@@ -12,49 +21,53 @@ export async function parseDocumentFile(file: File): Promise<string> {
 
   // 1. Word Document (.docx)
   if (ext === 'docx') {
+    let text = '';
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const result = await mammoth.extractRawText({ arrayBuffer });
-      if (result.value && result.value.trim().length > 0) {
-        return result.value.trim();
-      }
-      // JSZip fallback if mammoth returns empty
-      const zipText = await extractDocxWithJSZip(arrayBuffer);
-      if (zipText) return zipText;
-    } catch (err) {
-      console.warn("Mammoth docx parsing failed, attempting JSZip fallback:", err);
       try {
-        const arrayBuffer = await file.arrayBuffer();
-        const zipText = await extractDocxWithJSZip(arrayBuffer);
-        if (zipText) return zipText;
-      } catch (zipErr) {
-        console.error("JSZip fallback failed:", zipErr);
+        const result = await mammoth.extractRawText({ arrayBuffer });
+        text = result.value?.trim() || '';
+      } catch (err) {
+        console.warn("Mammoth docx parsing failed, attempting JSZip fallback:", err);
       }
+      // JSZip fallback if mammoth fails or returns empty
+      if (!text) text = (await extractDocxWithJSZip(arrayBuffer)).trim();
+    } catch (zipErr) {
+      console.warn("DOCX could not be opened:", zipErr);
+      throw new UnreadableDocumentError(fileName, 'is corrupted or is not a valid Word (.docx) document');
     }
+    assertReadableDocumentText(text, fileName);
+    return text;
   }
 
   // 2. Excel Spreadsheets (.xlsx)
   if (ext === 'xlsx') {
+    let sheetsText = '';
     try {
       const arrayBuffer = await file.arrayBuffer();
       const workbook = await loadXlsxWorkbook(arrayBuffer);
-      let sheetsText = '';
       workbook.worksheets.forEach(sheet => {
         const csv = worksheetToCsv(sheet);
         if (csv.trim()) {
           sheetsText += `[Sheet: ${sheet.name}]\n${csv.trim()}\n\n`;
         }
       });
-      if (sheetsText.trim()) return sheetsText.trim();
     } catch (err) {
       console.warn("Excel parsing failed:", err);
+      throw new UnreadableDocumentError(fileName, 'is corrupted or is not a valid Excel (.xlsx) workbook');
     }
+    assertReadableDocumentText(sheetsText, fileName);
+    return sheetsText.trim();
   }
 
-  // 3. PDF Files (.pdf)
+  // 3. PDF Files (.pdf). Text extraction here is best-effort; the server
+  // parses PDFs properly. A file without a PDF header is never a valid PDF.
   if (ext === 'pdf') {
+    const text = await file.text();
+    if (!text.slice(0, 1024).includes('%PDF-')) {
+      throw new UnreadableDocumentError(fileName, 'is corrupted or is not a valid PDF document');
+    }
     try {
-      const text = await file.text();
       const extracted = extractPdfText(text, fileName);
       if (extracted) return extracted;
     } catch (err) {
@@ -62,7 +75,14 @@ export async function parseDocumentFile(file: File): Promise<string> {
     }
   }
 
-  // 4. Plain Text Files (.txt, .md, .csv, .json, .html, .xml, .log)
+  // 4. Plain text formats must decode to readable text.
+  if (TEXT_DOCUMENT_EXTENSIONS.includes(ext)) {
+    const text = await file.text();
+    assertReadableDocumentText(text, fileName);
+    return text.trim();
+  }
+
+  // 5. Other formats (e.g. legacy .doc): best-effort text recovery.
   try {
     const text = await file.text();
     if (text.startsWith('PK') || /[\x00-\x08\x0E-\x1F]/.test(text.slice(0, 300))) {

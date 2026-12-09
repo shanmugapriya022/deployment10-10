@@ -1,6 +1,8 @@
 import { uploadScreenshotToFirebaseStorage, resolveScreenshotDisplayUrl } from './screenshotStorageService';
 import { storage } from '../firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { saveArtifactPayload, loadArtifactPayload } from './scriptPayloadStore';
+import { isTrimmedReportText, replaceTrimMarker } from '../utils/reportText';
 
 /**
  * Persistent Client-Side and Server-Side Artifact & Image Store.
@@ -111,6 +113,7 @@ export async function saveArtifact(id: string, data: any): Promise<void> {
   if (!id || !data) return;
 
   memoryCache.set(id, data);
+  missingServerArtifacts.delete(id);
 
   // 1. IndexedDB persistence
   try {
@@ -144,9 +147,35 @@ export async function saveArtifact(id: string, data: any): Promise<void> {
 /**
  * Retrieve an artifact bundle or image by key/ID (Memory -> IndexedDB -> Server)
  */
+// Server lookups that returned 404 recently. UI Testing re-hydrates every
+// report whenever the project changes; without this, each change re-requested
+// hundreds of missing images (seen in production as ~1,800 404s a minute).
+const MISSING_ARTIFACT_TTL_MS = 5 * 60 * 1000;
+const missingServerArtifacts = new Map<string, number>();
+const artifactLookups = new Map<string, Promise<any | null>>();
+
+const isKnownMissingOnServer = (id: string): boolean => {
+  const since = missingServerArtifacts.get(id);
+  if (since === undefined) return false;
+  if (Date.now() - since > MISSING_ARTIFACT_TTL_MS) {
+    missingServerArtifacts.delete(id);
+    return false;
+  }
+  return true;
+};
+
 export async function getArtifact(id: string): Promise<any | null> {
   if (!id) return null;
+  if (memoryCache.has(id)) return memoryCache.get(id);
+  // Share one lookup between concurrent callers asking for the same id.
+  const existing = artifactLookups.get(id);
+  if (existing) return existing;
+  const lookup = lookupArtifact(id).finally(() => artifactLookups.delete(id));
+  artifactLookups.set(id, lookup);
+  return lookup;
+}
 
+async function lookupArtifact(id: string): Promise<any | null> {
   if (memoryCache.has(id)) {
     return memoryCache.get(id);
   }
@@ -183,9 +212,10 @@ export async function getArtifact(id: string): Promise<any | null> {
   }
 
   // 2. Check Server API
-  if (typeof fetch !== 'undefined') {
+  if (typeof fetch !== 'undefined' && !isKnownMissingOnServer(id)) {
     try {
       const res = await fetch(`/api/artifacts/${id}`);
+      if (res.status === 404) missingServerArtifacts.set(id, Date.now());
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
@@ -875,6 +905,20 @@ export async function saveReportArtifacts(
     const value = (artifacts as any)[field];
     if (typeof value === 'string' && value.length > 0) reportTextPayload[field] = value;
   });
+  if (Object.keys(reportTextPayload).length > 0 && targetProjectId) {
+    // Shared, durable copy in Firestore (chunked). The Storage upload below
+    // has been failing because the configured bucket does not exist, which
+    // left every report with only its trimmed project-document copy.
+    try {
+      await Promise.race([
+        saveArtifactPayload(targetProjectId, UI_REPORT_TEXT_PAYLOADS, sanitizedId, JSON.stringify(reportTextPayload)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Report text save timed out')), 15000))
+      ]);
+      reportTextLookups.set(`${targetProjectId}/${sanitizedId}`, Promise.resolve(reportTextPayload));
+    } catch (payloadErr) {
+      console.warn('[ArtifactStorage] Full report text Firestore save notice:', payloadErr);
+    }
+  }
   if (Object.keys(reportTextPayload).length > 0) {
     try {
       const projectPath = (targetProjectId || 'unassigned').replace(/[^a-zA-Z0-9_\-]/g, '_');
@@ -904,15 +948,64 @@ export async function saveReportArtifacts(
   return { permanentBundle };
 }
 
+// Full UI Testing report text, stored in Firestore chunks (see scriptPayloadStore).
+export const UI_REPORT_TEXT_PAYLOADS = 'ui_report_text_payloads';
+const REPORT_TEXT_FIELDS = ['report', 'analysisReport', 'comparisonReport', 'correctedReport', 'resolutionGuide'] as const;
+export { replaceTrimMarker };
+
+const reportTextLookups = new Map<string, Promise<Record<string, string> | null>>();
+const publishedReportText = new Set<string>();
+
+const loadSharedReportText = (projectId: string, reportId: string): Promise<Record<string, string> | null> => {
+  const key = `${projectId}/${reportId}`;
+  const existing = reportTextLookups.get(key);
+  if (existing) return existing;
+  const lookup = loadArtifactPayload(projectId, UI_REPORT_TEXT_PAYLOADS, reportId)
+    .then(text => {
+      if (!text) return null;
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed as Record<string, string> : null;
+    })
+    .catch(err => {
+      console.warn('[ArtifactStorage] Shared report text load notice:', err);
+      reportTextLookups.delete(key); // retry on a later hydration
+      return null;
+    });
+  reportTextLookups.set(key, lookup);
+  return lookup;
+};
+
+const publishRecoveredReportText = (projectId: string, reportId: string, text: Record<string, string>) => {
+  const key = `${projectId}/${reportId}`;
+  if (publishedReportText.has(key)) return;
+  publishedReportText.add(key);
+  saveArtifactPayload(projectId, UI_REPORT_TEXT_PAYLOADS, reportId, JSON.stringify(text))
+    .then(() => {
+      reportTextLookups.set(key, Promise.resolve(text));
+      console.info(`[ArtifactStorage] Restored full text of report ${reportId} from this browser to shared storage.`);
+    })
+    .catch(err => {
+      publishedReportText.delete(key);
+      console.warn('[ArtifactStorage] Report text self-heal notice:', err);
+    });
+};
+
 /**
  * Hydrates a repository item with any cached artifacts from IndexedDB/Server if the cloud payload
  * had pruned or missing image strings.
  */
-export async function hydrateReportArtifacts(item: any): Promise<any> {
+export async function hydrateReportArtifacts(item: any, projectId?: string): Promise<any> {
   if (!item || !item.id) return item;
 
   const sanitizedId = String(item.id).replace(/[^a-zA-Z0-9_\-]/g, '_');
   let cached = (await getArtifact(`report_${sanitizedId}`)) || (await getArtifact(`perm_report_${sanitizedId}`));
+  const reportProjectId = projectId || item.projectId;
+  const trimmedTextFields = REPORT_TEXT_FIELDS.filter(field => isTrimmedReportText(item[field]));
+  let sharedText: Record<string, string> | null = null;
+  if (reportProjectId && trimmedTextFields.length > 0) {
+    sharedText = await loadSharedReportText(reportProjectId, sanitizedId);
+    if (sharedText) cached = { ...(cached || {}), ...sharedText };
+  }
   if (item.artifactTextUrl && /^https?:\/\//i.test(item.artifactTextUrl)) {
     try {
       const response = await fetch(item.artifactTextUrl, { cache: 'no-store' });
@@ -927,8 +1020,7 @@ export async function hydrateReportArtifacts(item: any): Promise<any> {
     }
   }
   const merged = { ...item };
-  const isFirestoreTruncated = (value: any): boolean =>
-    typeof value === 'string' && /\.\.\.\s*\[(?:trimmed|truncated) for Firestore\]/i.test(value);
+  const isFirestoreTruncated = isTrimmedReportText;
 
   // Helper to safely extract image strings from arrays (supporting strings and object items)
   const cleanList = (arr: any): string[] => {
@@ -1058,6 +1150,25 @@ export async function hydrateReportArtifacts(item: any): Promise<any> {
     }
   }
 
+  if (trimmedTextFields.length > 0) {
+    // Self-heal: this browser still holds the full text that never reached
+    // shared storage; publish it so every member sees the complete report.
+    const recovered: Record<string, string> = {};
+    REPORT_TEXT_FIELDS.forEach(field => {
+      const value = merged[field];
+      if (typeof value === 'string' && value && !isTrimmedReportText(value)) recovered[field] = value;
+    });
+    const recoveredTrimmed = trimmedTextFields.some(field => recovered[field]);
+    if (reportProjectId && !sharedText && recoveredTrimmed) {
+      publishRecoveredReportText(reportProjectId, sanitizedId, recovered);
+    }
+    // Full text exists nowhere: show what was kept, with a plain note instead
+    // of the internal storage marker.
+    trimmedTextFields.forEach(field => {
+      if (isTrimmedReportText(merged[field])) merged[field] = replaceTrimMarker(merged[field]);
+    });
+  }
+
   // Fallback: If still empty, check granular image keys in IndexedDB/Server
   if (merged.screenshots.length === 0) {
     const single = await getArtifact(`img_${sanitizedId}_screenshot_0`);
@@ -1130,7 +1241,8 @@ export async function hydrateAllReports(
   reports: any[] = [],
   reviews: any[] = [],
   comparisons: any[] = [],
-  inputs: any[] = []
+  inputs: any[] = [],
+  projectId?: string
 ): Promise<{
   hydratedReports: any[];
   hydratedReviews: any[];
@@ -1138,10 +1250,10 @@ export async function hydrateAllReports(
   hydratedInputs: any[];
 }> {
   const [hydratedReports, hydratedReviews, hydratedComparisons, hydratedInputs] = await Promise.all([
-    Promise.all((reports || []).map(r => hydrateReportArtifacts(r))),
-    Promise.all((reviews || []).map(r => hydrateReportArtifacts(r))),
-    Promise.all((comparisons || []).map(c => hydrateReportArtifacts(c))),
-    Promise.all((inputs || []).map(i => hydrateReportArtifacts(i)))
+    Promise.all((reports || []).map(r => hydrateReportArtifacts(r, projectId))),
+    Promise.all((reviews || []).map(r => hydrateReportArtifacts(r, projectId))),
+    Promise.all((comparisons || []).map(c => hydrateReportArtifacts(c, projectId))),
+    Promise.all((inputs || []).map(i => hydrateReportArtifacts(i, projectId)))
   ]);
 
   return {

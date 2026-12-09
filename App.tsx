@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } from 'react';
 import { 
   LayoutDashboard, 
   FolderKanban, 
@@ -94,20 +94,23 @@ import { TokenConsumption } from './components/TokenConsumption';
 import { CreditConsumption } from './components/CreditConsumption';
 import { CreditAlertBanner } from './components/CreditAlertBanner';
 import { Sliders, Github, Sparkles, UserPlus, Slack, Gauge } from 'lucide-react';
-import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, ApiTestSuiteEvidence, TestStatus, TestCase, TestPriority, TestType, TestIntent, isApiTestingScenario } from './types';
+import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, ApiTestSuiteEvidence, TestStatus, TestCase, TestPriority, TestType, TestIntent, isApiTestingScenario, apiScenariosOnly } from './types';
 import { logActivity } from './services/activityService';
 import { markAsRead } from './services/notificationService';
-import { cleanFirestoreData, updateProjectFirestore, getDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore, saveScenariosToFirestore } from './services/projectService';
+import { cleanFirestoreData, updateProjectFirestore, getSharedDeletedIds, addDeletedIds, restoreDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore, saveScenariosToFirestore } from './services/projectService';
 import { findScenariosToHeal } from './utils/scenarioHeal';
-import { loadAutomationScriptPayloads, restoreScriptPayloads } from './services/scriptPayloadStore';
+import { loadAutomationScriptPayloads, restoreScriptPayloads, getWrittenScriptPayloads, loadFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from './services/scriptPayloadStore';
+import { restoreFlowSteps } from './utils/flowPayload';
 import { getSubscriptionRequests, subscribeToSubscriptionRequests } from './services/subscriptionService';
 import { getProjectPlans, subscribeToProjectPlans, getFirestoreTokenLogs, subscribeToFirestoreTokenLogs } from './services/tokenConsumptionService';
-import { saveProjectBackup, mergeAutomationScriptsWithBackup, mergeUploadVideoFlowsWithBackup, mergeRecordedFlowsWithBackup, mergeFoldersWithBackup, mergeProjectWithBackupData, filterDeletedScriptFiles, mergePerformanceScriptsWithBackup, mergeUserStoriesWithBackup, mergeScenariosWithBackup, syncFolderReferences, mergeUITestingFoldersWithBackup, mergeUITestingReportsWithBackup, mergeFigmaDesignReviewsWithBackup, mergeUIComparisonReportsWithBackup, mergeUITestingInputsWithBackup, getProjectBackupSync } from './services/storageBackupService';
+import { saveProjectBackup, writeLocalProjectBackup, writeLocalJsonBackup, mergeAutomationScriptsWithBackup, mergeUploadVideoFlowsWithBackup, mergeRecordedFlowsWithBackup, mergeFoldersWithBackup, mergeProjectWithBackupData, filterDeletedScriptFiles, mergePerformanceScriptsWithBackup, mergeUserStoriesWithBackup, mergeScenariosWithBackup, syncFolderReferences, mergeUITestingFoldersWithBackup, mergeUITestingReportsWithBackup, mergeFigmaDesignReviewsWithBackup, mergeUIComparisonReportsWithBackup, mergeUITestingInputsWithBackup, getProjectBackupSync } from './services/storageBackupService';
 import { loadAllProjectFoldersAndStories } from './services/folderPersistenceService';
 import { toast as sonnerToast } from 'sonner';
 import { logger } from './services/appLogger';
 import { APP_ENVIRONMENT, IS_LOCAL_DEVELOPMENT } from './utils/appEnvironment';
-import { filterProjectsForEnvironment, getDeletedProjectIdsForEnvironment } from './utils/projectEnvironmentVisibility';
+import { filterProjectsForEnvironment, getDeletedProjectIdsForEnvironment, getHiddenItemIdsForEnvironment, hideDeletedItems, keepHiddenItems, findRecreatedFolderIds, listHiddenItems } from './utils/projectEnvironmentVisibility';
+import { getAllHiddenItems, getHiddenItemIds, setSavedHiddenItems, subscribeHiddenItems } from './utils/hiddenItemStore';
+import { DeletedItemsPanel } from './components/DeletedItemsPanel';
 
 type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'functional_performance' | 'jmeter_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
 
@@ -133,6 +136,8 @@ const App: React.FC = () => {
   const [projectDeletionStateReady, setProjectDeletionStateReady] = useState(false);
   const [projectDeletionStateError, setProjectDeletionStateError] = useState(false);
   const [environmentDeletedProjectIds, setEnvironmentDeletedProjectIds] = useState<Set<string> | null>(null);
+  // Items deleted inside projects in this environment only, by project ID.
+  const environmentHiddenItems = useSyncExternalStore(subscribeHiddenItems, getAllHiddenItems);
   const [testCaseInitialView, setTestCaseInitialView] = useState<'folders' | 'scenarios'>('scenarios');
   const [scriptInitialFolder, setScriptInitialFolder] = useState<{ id?: string; name?: string } | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -627,10 +632,10 @@ const App: React.FC = () => {
             const serverProject = backups[projectId];
             if (serverProject) {
               const cleanedServerProject = cleanProjectDeletedItems(serverProject);
-              saveProjectBackup(cleanedServerProject);
-              try {
-                localStorage.setItem(`automatiqa_project_backup_${projectId}`, JSON.stringify(cleanedServerProject));
-              } catch (e) {}
+              // The server already holds this copy; re-uploading every project
+              // on each page load only costs memory and bandwidth.
+              saveProjectBackup(cleanedServerProject, { skipServer: true });
+              writeLocalJsonBackup(`automatiqa_project_backup_${projectId}`, cleanedServerProject);
             }
           });
 
@@ -641,7 +646,7 @@ const App: React.FC = () => {
               const serverBackup = backups[p.id];
               if (!serverBackup) return p;
               const cleanBackup = cleanProjectDeletedItems(serverBackup);
-              return mergeProjectWithBackupData(p, cleanBackup, getDeletedIds(p.id));
+              return mergeProjectWithBackupData(p, cleanBackup, getSharedDeletedIds(p.id));
             });
           });
         }
@@ -821,6 +826,7 @@ const App: React.FC = () => {
         }
         if (cancelled) return;
         setEnvironmentDeletedProjectIds(new Set(result.deletedProjectIds.filter((id: unknown): id is string => typeof id === 'string')));
+        setSavedHiddenItems(getHiddenItemIdsForEnvironment(Array.isArray(result.hiddenItems) ? result.hiddenItems : [], APP_ENVIRONMENT));
         setProjectDeletionStateReady(true);
         setProjectDeletionStateError(false);
       } catch (error) {
@@ -841,10 +847,9 @@ const App: React.FC = () => {
         void loadVisibilityFromServer(new Error('Firestore returned a cached visibility snapshot.'));
         return;
       }
-      setEnvironmentDeletedProjectIds(getDeletedProjectIdsForEnvironment(
-        snapshot.docs.map(deletion => deletion.data()),
-        APP_ENVIRONMENT
-      ));
+      const deletionStates = snapshot.docs.map(deletion => deletion.data());
+      setEnvironmentDeletedProjectIds(getDeletedProjectIdsForEnvironment(deletionStates, APP_ENVIRONMENT));
+      setSavedHiddenItems(getHiddenItemIdsForEnvironment(deletionStates, APP_ENVIRONMENT));
       setProjectDeletionStateReady(true);
       setProjectDeletionStateError(false);
     }, (error) => {
@@ -919,7 +924,7 @@ const App: React.FC = () => {
       });
       const projectsData = rawProjectsData.map(p => {
         const persistedDeletedIds = p.deletedItemIdsVersion === 2 && Array.isArray(p.deletedItemIds) ? p.deletedItemIds : [];
-        const deletedIds = new Set([...persistedDeletedIds, ...getDeletedIds(p.id)]);
+        const deletedIds = new Set([...persistedDeletedIds, ...getSharedDeletedIds(p.id)]);
         const rawScenarios = p.scenarios || [];
         const apiScenariosInScenarios = rawScenarios.filter((s: any) => isApiTestingScenario(s));
         let cleanScenarios = rawScenarios
@@ -1536,7 +1541,7 @@ const App: React.FC = () => {
           apiScenarios: cleanApiScenarios,
           apiTestSuites: cleanApiTestSuites,
           performanceScripts: cleanPerformanceScripts,
-          deletedItemIds: Array.from(new Set([...persistedDeletedIds, ...getDeletedIds(p.id)])),
+          deletedItemIds: Array.from(new Set([...persistedDeletedIds, ...getSharedDeletedIds(p.id)])),
           deletedItemIdsVersion: 2,
           activeExecutionFolderIds: activeFolders,
           excludedFromExecutionIds: excludedIdsList
@@ -1606,10 +1611,57 @@ const App: React.FC = () => {
 
   const visibleProjects = accessibleProjects;
 
-  const activeProject = useMemo(() => {
+  // Full recorded/video flow steps (with locators) stored outside the project
+  // document; applied to the active project so a stripped Firestore copy never
+  // reaches Record & Play, playback or script generation.
+  // Full automation script code is stored the same way; applying it here (not
+  // only once on load) keeps every page, including Script Execution, showing
+  // the code after later Firestore snapshots deliver the compact copy again.
+  const [flowPayloads, setFlowPayloads] = useState<{ projectId: string; recorded: Map<string, any[]>; video: Map<string, any[]>; scripts: Map<string, any> } | null>(null);
+
+  const sharedActiveProject = useMemo(() => {
     if (!accessibleProjects.length) return null;
-    return accessibleProjects.find(p => p.id === selectedProjectId) || accessibleProjects[0];
-  }, [accessibleProjects, selectedProjectId]);
+    const project = accessibleProjects.find(p => p.id === selectedProjectId) || accessibleProjects[0];
+    if (!project || !flowPayloads || flowPayloads.projectId !== project.id) return project;
+    const recordedFlows = Array.isArray(project.recordedFlows) ? restoreFlowSteps(project.recordedFlows, flowPayloads.recorded) : project.recordedFlows;
+    const uploadVideoFlows = Array.isArray(project.uploadVideoFlows) ? restoreFlowSteps(project.uploadVideoFlows, flowPayloads.video) : project.uploadVideoFlows;
+    const scriptPayloads = new Map([...flowPayloads.scripts, ...getWrittenScriptPayloads(project.id)]);
+    const automationScripts = Array.isArray(project.automationScripts) ? restoreScriptPayloads(project.automationScripts, scriptPayloads) : project.automationScripts;
+    const recordedChanged = recordedFlows !== project.recordedFlows && (recordedFlows || []).some((flow, index) => flow !== project.recordedFlows?.[index]);
+    const videoChanged = uploadVideoFlows !== project.uploadVideoFlows && (uploadVideoFlows || []).some((flow, index) => flow !== project.uploadVideoFlows?.[index]);
+    const scriptsChanged = automationScripts !== project.automationScripts && (automationScripts || []).some((script, index) => script !== project.automationScripts?.[index]);
+    return recordedChanged || videoChanged || scriptsChanged ? { ...project, recordedFlows, uploadVideoFlows, automationScripts } : project;
+  }, [accessibleProjects, selectedProjectId, flowPayloads]);
+
+  // Pages see the project without items deleted in this environment. The full
+  // project stays in projectsRef, and updateProject puts hidden items back when
+  // saving, so they are never removed from the shared project.
+  const activeProject = useMemo(
+    () => sharedActiveProject && hideDeletedItems(sharedActiveProject, environmentHiddenItems.get(sharedActiveProject.id)),
+    [sharedActiveProject, environmentHiddenItems]
+  );
+
+  const hiddenItems = useMemo(
+    () => listHiddenItems(sharedActiveProject, sharedActiveProject ? environmentHiddenItems.get(sharedActiveProject.id) : undefined),
+    [sharedActiveProject, environmentHiddenItems]
+  );
+  const displayedProjects = useMemo(
+    () => accessibleProjects.map(project => hideDeletedItems(project, environmentHiddenItems.get(project.id))),
+    [accessibleProjects, environmentHiddenItems]
+  );
+
+  useEffect(() => {
+    if (!selectedProjectId) return;
+    let cancelled = false;
+    Promise.all([
+      loadFlowPayloads(selectedProjectId, RECORDED_FLOW_PAYLOADS),
+      loadFlowPayloads(selectedProjectId, VIDEO_FLOW_PAYLOADS),
+      loadAutomationScriptPayloads(selectedProjectId).catch(() => new Map())
+    ]).then(([recorded, video, scripts]) => {
+      if (!cancelled) setFlowPayloads({ projectId: selectedProjectId, recorded, video, scripts });
+    }).catch(err => console.warn('[App] Error loading stored flow steps:', err));
+    return () => { cancelled = true; };
+  }, [selectedProjectId]);
 
   // Auto-select first accessible project if none selected or if selected is not accessible
   useEffect(() => {
@@ -1644,7 +1696,7 @@ const App: React.FC = () => {
       if (hierarchy && hierarchy.allStoriesAndFolders && hierarchy.allStoriesAndFolders.length > 0) {
         setProjects(prev => prev.map(p => {
           if (p.id === selectedProjectId) {
-            const merged = mergeUserStoriesWithBackup(p.id, p.userStories || [], getDeletedIds(p.id), hierarchy.allStoriesAndFolders);
+            const merged = mergeUserStoriesWithBackup(p.id, p.userStories || [], getSharedDeletedIds(p.id), hierarchy.allStoriesAndFolders);
             return {
               ...p,
               userStories: merged
@@ -1661,7 +1713,7 @@ const App: React.FC = () => {
       const currentProject = projectsRef.current.find(project => project.id === selectedProjectId);
       const healedScenarios = findScenariosToHeal(
         firestoreScenarios,
-        mergeScenariosWithBackup(selectedProjectId, firestoreScenarios, currentProject?.scenarios || [], getDeletedIds(selectedProjectId))
+        mergeScenariosWithBackup(selectedProjectId, firestoreScenarios, currentProject?.scenarios || [], getSharedDeletedIds(selectedProjectId))
       );
       setProjects(prev => prev.map(project => {
         if (project.id !== selectedProjectId) return project;
@@ -1671,7 +1723,7 @@ const App: React.FC = () => {
             project.id,
             firestoreScenarios,
             project.scenarios || [],
-            getDeletedIds(project.id)
+            getSharedDeletedIds(project.id)
           )
         };
       }));
@@ -1767,6 +1819,17 @@ const App: React.FC = () => {
           (window as any).__automatiqa_active_project_name = activeProjName;
           (window as any).__automatiqa_active_project_id = activeProject.id;
         }
+      }
+    } else {
+      // No assigned project: forget the previous user's/project's name so no
+      // page (credit banner, logging, copy protection) keeps showing it.
+      try {
+        localStorage.removeItem('automatiqa_active_project_name');
+        localStorage.removeItem('automatiqa_active_project_id');
+      } catch (e) {}
+      if (typeof window !== 'undefined') {
+        delete (window as any).__automatiqa_active_project_name;
+        delete (window as any).__automatiqa_active_project_id;
       }
     }
   }, [activeProject?.id, activeProject?.name]);
@@ -1899,12 +1962,12 @@ const App: React.FC = () => {
     const withCurrentData = mergeProjectWithBackupData(
       updatedProject,
       currentProject,
-      getDeletedIds(updatedProject.id)
+      getSharedDeletedIds(updatedProject.id)
     );
     const withDurableData = mergeProjectWithBackupData(
       withCurrentData,
       previousBackup,
-      getDeletedIds(updatedProject.id)
+      getSharedDeletedIds(updatedProject.id)
     );
 
     // Feature pages update project content, not assignment metadata. Preserve
@@ -1934,7 +1997,12 @@ const App: React.FC = () => {
     } as Project;
     
     // Ensure all permanently deleted items are stripped
-    const cleanUpdatedProject = cleanProjectDeletedItems(withStableProjectIdentity);
+    const hiddenItemIds = getHiddenItemIds(updatedProject.id);
+    const recreatedFolderIds = findRecreatedFolderIds(withStableProjectIdentity, currentProject, hiddenItemIds);
+    if (recreatedFolderIds.length > 0) void restoreDeletedIds(recreatedFolderIds, updatedProject.id);
+    const cleanUpdatedProject = cleanProjectDeletedItems(
+      keepHiddenItems(withStableProjectIdentity, currentProject, hiddenItemIds)
+    );
 
     // Keep the synchronous project reference ahead of React's next render. A
     // second page save in the same tick must merge with this just-saved state,
@@ -1951,14 +2019,8 @@ const App: React.FC = () => {
       if (Array.isArray(cleanUpdatedProject.performanceScripts)) {
         localStorage.setItem(`automatiqa_perf_scripts_${cleanUpdatedProject.id}`, JSON.stringify(cleanUpdatedProject.performanceScripts));
       }
-      localStorage.setItem(`automatiqa_project_backup_${cleanUpdatedProject.id}`, JSON.stringify(cleanUpdatedProject));
-      const cached = localStorage.getItem('automatiqa_projects_cache');
-      if (cached) {
-        const list = JSON.parse(cached);
-        const next = list.map((p: any) => p.id === cleanUpdatedProject.id ? cleanUpdatedProject : p);
-        localStorage.setItem('automatiqa_projects_cache', JSON.stringify(next));
-      }
     } catch (e) {}
+    writeLocalProjectBackup(cleanUpdatedProject);
 
     // Update state immediately without blocking on JSON serialization or Firestore network calls
     setProjects(prevProjects => 
@@ -2172,7 +2234,7 @@ const App: React.FC = () => {
 
     // 4. Special fallback: 'api-generated-scenarios' or project.apiScenarios
     if (scenarios.length === 0 && (targetId === 'api-generated-scenarios' || targetId.includes('AI Scenarios') || targetId.includes('AI-'))) {
-      (activeProject.apiScenarios || []).forEach((sc, idx) => {
+      apiScenariosOnly(activeProject.apiScenarios, activeProject.scenarios).forEach((sc, idx) => {
         const methodMatch = sc.description?.match(/\[([A-Z]+)\s/);
         const method = (methodMatch ? methodMatch[1] : 'GET') as any;
         addScenario({
@@ -2193,12 +2255,12 @@ const App: React.FC = () => {
     }
 
     // 5. Ultimate fallback: if targetId matched a collection with no workspace requests, check if project.apiScenarios has scenarios
-    if (scenarios.length === 0 && (activeProject.apiScenarios || []).length > 0) {
+    if (scenarios.length === 0 && apiScenariosOnly(activeProject.apiScenarios, activeProject.scenarios).length > 0) {
       const isTargetCollection = activeProject.apiWorkspaces?.some(ws => 
         ws.collections?.some(c => c.id === targetId || c.name === targetId)
       );
       if (isTargetCollection) {
-        (activeProject.apiScenarios || []).forEach((sc, idx) => {
+        apiScenariosOnly(activeProject.apiScenarios, activeProject.scenarios).forEach((sc, idx) => {
           const methodMatch = sc.description?.match(/\[([A-Z]+)\s/);
           const method = (methodMatch ? methodMatch[1] : 'GET') as any;
           addScenario({
@@ -2267,14 +2329,14 @@ const App: React.FC = () => {
     });
 
     // Fallback: If no collections exist in workspaces, but activeProject.apiScenarios has items
-    if (options.length === 0 && (activeProject.apiScenarios || []).length > 0) {
+    if (options.length === 0 && apiScenariosOnly(activeProject.apiScenarios, activeProject.scenarios).length > 0) {
       options.push({
         id: 'api-generated-scenarios',
         name: 'AI Generated Scenarios',
         collectionName: 'AI Generated Scenarios',
         path: 'API Testing / AI Generated Scenarios',
         isFolder: false,
-        scenarioCount: (activeProject.apiScenarios || []).length
+        scenarioCount: apiScenariosOnly(activeProject.apiScenarios, activeProject.scenarios).length
       });
     }
 
@@ -2329,8 +2391,7 @@ const App: React.FC = () => {
   };
 
   const handleDeleteSuite = (suiteId: string) => {
-    const updatedSuites = (activeProject.apiTestSuites || []).filter(s => s.id !== suiteId);
-    updateProject({ ...activeProject, apiTestSuites: updatedSuites });
+    addDeletedIds([suiteId], activeProject.id);
     logActivity(user.email, user.name, `Deleted API Execution Suite`, activeProject.id, activeProject.name);
   };
 
@@ -2632,11 +2693,11 @@ const App: React.FC = () => {
 
     switch (activeTab) {
       case 'user_approvals': return isUserApprovalAdmin(user.email) ? <UserApprovals /> : <div className="p-10 text-center">Unauthorized</div>;
-      case 'dashboard': return <Dashboard user={contextualUser} projects={visibleProjects} activeProject={activeProject} />;
+      case 'dashboard': return <Dashboard user={contextualUser} projects={displayedProjects} activeProject={activeProject} />;
       case 'projects': return <ProjectList user={contextualUser} projects={visibleProjects} setProjects={setProjects} onSelectProject={(id) => { setSelectedProjectId(id); setActiveTab('ai_user_generator'); }} />;
       case 'rag': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <RAGDashboard currentProject={activeProject} projects={visibleProjects} />;
+        return <RAGDashboard currentProject={activeProject} projects={displayedProjects} />;
       case 'ai_user_generator': return <AIGeneratorUser project={activeProject!} user={contextualUser} onUpdateProject={updateProject} />;
       case 'scenarios': return (
         <ScenarioGenerator
@@ -2979,8 +3040,8 @@ const App: React.FC = () => {
         return <CreditConsumption currentUser={user || contextualUser} activeProject={activeProject} projects={visibleProjects} onSelectProject={(id) => setSelectedProjectId(id)} />;
       case 'reports': 
         if (!canViewReports) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access</div>;
-        return <Reports projects={visibleProjects} activeProject={activeProject} user={contextualUser} />;
-      default: return <Dashboard user={contextualUser} projects={visibleProjects} activeProject={activeProject} />;
+        return <Reports projects={displayedProjects} activeProject={activeProject} user={contextualUser} />;
+      default: return <Dashboard user={contextualUser} projects={displayedProjects} activeProject={activeProject} />;
     }
   };
 
@@ -3191,7 +3252,7 @@ const App: React.FC = () => {
             
             <div ref={switchDropdownRef} className="relative">
               <button onClick={() => setIsSwitchProjectOpen(!isSwitchProjectOpen)} className={`w-full py-2 px-3 rounded-lg text-[10px] flex items-center justify-between font-bold transition-all ${isSwitchProjectOpen ? 'bg-[#00E1C5] text-slate-950' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'}`}>
-                <span className="truncate mr-2">{activeProject?.name || 'Project'}</span>
+                <span className="truncate mr-2">{activeProject?.name || 'No project assigned'}</span>
                 <ChevronDown size={12} className={`transition-transform duration-300 ${isSwitchProjectOpen ? 'rotate-180' : ''}`} />
               </button>
               {isSwitchProjectOpen && (
@@ -3262,6 +3323,7 @@ const App: React.FC = () => {
             onNavigateHome={() => setActiveTab('dashboard')}
             resetLabel="Return to Dashboard"
           >
+            {activeProject && <DeletedItemsPanel key={`${activeProject.id}-${activeTab}`} tab={activeTab} items={hiddenItems} onRestore={itemIds => restoreDeletedIds(itemIds, activeProject.id)} />}
             {renderContent()}
           </ErrorBoundary>
         </div>

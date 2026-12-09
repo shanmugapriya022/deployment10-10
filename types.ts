@@ -17,7 +17,8 @@ export enum TestType {
 
 export enum TestIntent {
   POSITIVE = 'Positive',
-  NEGATIVE = 'Negative'
+  NEGATIVE = 'Negative',
+  EDGE = 'Edge'
 }
 
 export enum TestPriority {
@@ -143,6 +144,8 @@ export interface TestCase {
   // the preview, saved view and exports show only these fields, in order.
   outputFields?: Array<{ key: string; label: string; valueType: 'text' | 'list'; meaning?: string }>;
   customFields?: Record<string, string | string[]>;
+  /** Last manual edit time; merges keep the most recently edited copy. */
+  updatedAt?: string;
 }
 
 export interface TestScenario {
@@ -440,6 +443,8 @@ export interface UITestingReport {
   report: string;
   highlightedScreenshots: string[];
   visualDefectsScreenshots?: string[];
+  /** The contrast screenshots also show the UI design issues. */
+  contrastIncludesUi?: boolean;
   correctedReport: string | null;
   correctedImage?: string | null;
   correctedScreenshots?: Array<{ id: string; pageTitle: string; originalImage: string; correctedImage: string; screenReport?: string }>;
@@ -807,6 +812,8 @@ export interface UserStory {
   acceptanceCriteria: string;
   createdAt: string;
   updatedAt?: string;
+  /** Last time a user edited the summary, description or acceptance criteria. */
+  contentUpdatedAt?: string | null;
   storyId?: string; // US-001, USERSTORY_FOLDER, INPUT_SOURCE, etc.
   folderId?: string;
   parentFolderId?: string;
@@ -988,6 +995,19 @@ export const isApiTestingScenario = (s: any): boolean => {
   if (typeof s.folderName === 'string' && s.folderName.toLowerCase().includes('ai scenarios -')) return true;
   if (s.appUrl && typeof s.description === 'string' && (s.description.startsWith('[GET ') || s.description.startsWith('[POST ') || s.description.startsWith('[PUT ') || s.description.startsWith('[DELETE ') || s.description.startsWith('[PATCH '))) return true;
   return false;
+};
+
+/**
+ * API Testing scenarios, without copies of AI Scenarios records. Older
+ * project-recovery writes copied AI scenarios into apiScenarios and stamped
+ * them isApiScenario / moduleName "API Testing", so those flags cannot be
+ * trusted for such entries. Real API scenarios are never stored in the AI
+ * Scenarios list, so an entry sharing an id with an AI scenario is a copy.
+ * Display-only: stored data is left unchanged.
+ */
+export const apiScenariosOnly = <T extends { id?: string }>(apiScenarios: T[] | undefined, aiScenarios: Array<{ id?: string }> | undefined): T[] => {
+  const aiIds = new Set((aiScenarios || []).map(s => s?.id).filter(Boolean) as string[]);
+  return (apiScenarios || []).filter(s => s && !(s.id && aiIds.has(s.id)));
 };
 
 export const isApiTestingCase = (tc: any): boolean => {

@@ -41,15 +41,14 @@ import {
   Copy,
   Paperclip
 } from 'lucide-react';
-import { generateScenariosFromInput, normalizeAndDeduplicateScenarios } from '../geminiService';
+import { generateScenariosFromInput, normalizeAndDeduplicateScenarios, MAX_SCREENSHOT_SCENARIOS } from '../geminiService';
 import { getProjectCreditSummary } from '../services/tokenConsumptionService';
 import { generateUniqueFolderId } from '../utils/idGenerator';
-import { deductExportCredits, canPerformAction, deductProjectCredits } from '../services/creditService';
+import { deductExportCredits, canPerformAction, canPerformActionLocal, deductProjectCredits } from '../services/creditService';
 import { downloadExcel, downloadCsv } from '../utils/exportUtils';
 import { logActivity } from '../services/activityService';
 import { addDeletedIds, getDeletedIds, getScenarioMetrics } from '../services/projectService';
-import { deleteFolderFromFirestore } from '../services/folderPersistenceService';
-import { saveProjectBackup } from '../services/storageBackupService';
+import { saveProjectBackup, writeLocalProjectBackup } from '../services/storageBackupService';
 import { ragEnrichPrompt, indexSingleItem } from '../services/ragService';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { VectorSearchResult } from '../types';
@@ -59,6 +58,7 @@ import { ScreenshotGallery } from './ScreenshotGallery';
 import { loadXlsxWorkbook, parseCsvRows, rowsToJson, worksheetToJson, worksheetToRows } from '../utils/spreadsheetUtils';
 import { maskPasswordText } from './TestCaseManager';
 import { parseDocumentFile, sanitizeAndExtractDocContent } from '../utils/docParser';
+import { isUnreadableDocumentError } from '../utils/documentReadability';
 
 export { sanitizeAndExtractDocContent };
 
@@ -80,6 +80,22 @@ const captureUrlUi = async (url: string): Promise<any> => {
     signal: AbortSignal.timeout(URL_UI_CAPTURE_TIMEOUT_MS)
   });
   return response.json();
+};
+
+/** The live capture is a JPEG/PNG (or SVG fallback) data URL; store it like an uploaded screenshot. */
+const capturedScreenshotFile = (dataUrl: string): ScreenshotFile => {
+  const match = /^data:([^;,]+)(;base64)?,/.exec(dataUrl || '');
+  const mimeType = match?.[1] || 'image/jpeg';
+  const extension = mimeType.includes('svg') ? 'svg' : mimeType.includes('png') ? 'png' : 'jpg';
+  const data = match?.[2] ? dataUrl.slice(match[0].length) : dataUrl;
+  return {
+    id: 'url-capture-' + Date.now(),
+    name: `website-capture.${extension}`,
+    data,
+    mimeType,
+    previewUrl: dataUrl,
+    size: Math.round(data.length * 0.75)
+  };
 };
 
 const ScenarioGenerator: React.FC<ScenarioGeneratorProps> = ({ project, user, onUpdateProject, onRunFolder, onNavigateTab }) => {
@@ -175,6 +191,26 @@ interface LastInputDetails {
   const [showCreateFolderInline, setShowCreateFolderInline] = useState(false);
   const [inlineNewFolderName, setInlineNewFolderName] = useState('');
   const [inlineFolderError, setInlineFolderError] = useState<string | null>(null);
+  // A failed cloud save leaves its new folder on this page; trying again reuses it.
+  const unsavedFolderRef = useRef<{ id: string; name: string; projectId: string } | null>(null);
+  const getRetryFolder = (name: string): TestScenario | undefined => {
+    const unsaved = unsavedFolderRef.current;
+    if (unsaved?.projectId !== project.id || unsaved.name !== name.toLowerCase()) return undefined;
+    return scenarios.find(s => s.id === unsaved.id);
+  };
+  // The page already shows the saved folder, so the dialog does not wait for the
+  // cloud. If the cloud save fails, the scenarios can be saved again.
+  const finishFolderSave = (cloudSave: Promise<void>, folder: { id: string; name: string; isNew: boolean }, savedIds: Set<string>, activity: string) => {
+    cloudSave.then(() => {
+      if (unsavedFolderRef.current?.id === folder.id) unsavedFolderRef.current = null;
+      logActivity(user.email, user.name, activity, project.id, project.name).catch(err => console.error('Error logging activity:', err));
+    }, error => {
+      console.error('Folder save to the cloud failed:', error);
+      if (folder.isNew) unsavedFolderRef.current = { id: folder.id, name: folder.name.toLowerCase(), projectId: project.id };
+      setNewlyGeneratedScenarios(prev => prev.map(s => savedIds.has(s.id) && s.folderId === folder.id ? { ...s, saved: false } : s));
+      toast.error(`Folder "${folder.name}" could not be saved to the cloud. Please save the scenarios to the folder again.`);
+    });
+  };
   const [scenariosToApproveAndSave, setScenariosToApproveAndSave] = useState<TestScenario[]>([]);
   const [scenariosToMoveWithoutApprove, setScenariosToMoveWithoutApprove] = useState<TestScenario[]>([]);
   const [ragEnabled, setRagEnabled] = useState(true);
@@ -267,6 +303,37 @@ interface LastInputDetails {
     return () => { isCurrent = false; };
   }, [project.id, project.name]);
 
+  // A plan change or renewal must unblock this page without a refresh. The
+  // server check itself announces plan updates, so only one runs at a time.
+  useEffect(() => {
+    if (scenarioCreditPermission.loading || scenarioCreditPermission.allowed) return;
+    let isCurrent = true;
+    let isChecking = false;
+    const recheckCredits = async () => {
+      if (isChecking || !canPerformActionLocal(project.id, 'generateScenariosFromInput', 'analysis', project.name).allowed) return;
+      isChecking = true;
+      try {
+        const permission = await canPerformAction(project.id, 'generateScenariosFromInput', 'analysis', project.name);
+        if (isCurrent && permission.allowed) {
+          setScenarioCreditPermission({
+            loading: false,
+            allowed: true,
+            remainingCredits: permission.remainingCredits,
+            requiredCredits: permission.cost || 10,
+            reason: undefined
+          });
+        }
+      } finally {
+        isChecking = false;
+      }
+    };
+    window.addEventListener('project-plan-updated', recheckCredits);
+    return () => {
+      isCurrent = false;
+      window.removeEventListener('project-plan-updated', recheckCredits);
+    };
+  }, [project.id, project.name, scenarioCreditPermission.loading, scenarioCreditPermission.allowed]);
+
   const scenarios = useMemo(() => (project.scenarios || []).filter(s => !isApiTestingScenario(s)), [project.scenarios]);
 
   // AI providers and older saved records use both singular and legacy field names.
@@ -314,10 +381,11 @@ interface LastInputDetails {
     );
   }, [isApiTestingScenario]);
 
-  const isScenarioFolderNameTaken = (name: string): boolean => {
+  const isScenarioFolderNameTaken = (name: string, ignoreFolderId = ''): boolean => {
     const normalizedName = name.trim().toLowerCase();
     return scenarios.some(s =>
       isScenarioFolder(s) &&
+      s.id !== ignoreFolderId &&
       (s.title || '').trim().toLowerCase() === normalizedName
     );
   };
@@ -916,14 +984,7 @@ interface LastInputDetails {
             const captureData = await captureUrlUi(appUrl.trim());
             if (captureData.success) {
               if (captureData.screenshot && generationScreenshots.length === 0) {
-                const capturedScreenshot = {
-                  id: 'url-capture-' + Date.now(),
-                  name: 'url-ui-mockup.svg',
-                  data: captureData.screenshot,
-                  mimeType: 'image/svg+xml',
-                  previewUrl: captureData.screenshot,
-                  size: captureData.screenshot.length
-                } as ScreenshotFile;
+                const capturedScreenshot = capturedScreenshotFile(captureData.screenshot);
                 generationScreenshots = [capturedScreenshot];
                 setScreenshots(generationScreenshots);
               }
@@ -959,14 +1020,7 @@ interface LastInputDetails {
             const captureData = await captureUrlUi(analysisUrl.trim());
             if (captureData.success) {
               if (captureData.screenshot && screenshots.length === 0) {
-                generationScreenshots = [{
-                  id: 'url-capture-' + Date.now(),
-                  name: 'url-ui-mockup.svg',
-                  data: captureData.screenshot,
-                  mimeType: 'image/svg+xml',
-                  previewUrl: captureData.screenshot,
-                  size: captureData.screenshot.length
-                } as ScreenshotFile];
+                generationScreenshots = [capturedScreenshotFile(captureData.screenshot)];
                 setScreenshots(generationScreenshots);
               }
               const inputsDesc = (captureData.elements?.inputs || [])
@@ -1282,6 +1336,7 @@ interface LastInputDetails {
             {
               aiInstructions,
               screenshots,
+              isMultiStoryPerItem: true,
               skipCreditLogging: true,
               targetUrl: targetWebsiteUrl,
               featureDescription: description.trim(),
@@ -1447,7 +1502,7 @@ interface LastInputDetails {
           };
         });
 
-        const cleanedNewScenarios = normalizeAndDeduplicateScenarios(rawNewScenarios, 5);
+        const cleanedNewScenarios = normalizeAndDeduplicateScenarios(rawNewScenarios, MAX_SCREENSHOT_SCENARIOS); // the service already applied the count plan
 
         // Ensure 100% unique scenario IDs across all generated scenarios and existing project scenarios
         const usedIds = new Set<string>();
@@ -1934,7 +1989,7 @@ interface LastInputDetails {
     }
   };
 
-  const handleSaveScenariosWithoutApprove = async () => {
+  const handleSaveScenariosWithoutApprove = () => {
     if (scenariosToMoveWithoutApprove.length === 0) return;
     
     try {
@@ -1957,12 +2012,13 @@ interface LastInputDetails {
           return;
         }
 
-        if (isScenarioFolderNameTaken(trimmedInlineName)) {
+        const retryFolder = getRetryFolder(trimmedInlineName);
+        if (isScenarioFolderNameTaken(trimmedInlineName, retryFolder?.id)) {
           setInlineFolderError('This folder name is already in use.');
           return;
         }
 
-        const newFolderId = `folder_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+        const newFolderId = retryFolder?.id || `folder_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
         const newFolder: TestScenario = {
           id: newFolderId,
           scenarioId: 'SCENARIO_FOLDER',
@@ -1977,7 +2033,7 @@ interface LastInputDetails {
           saved: true,
           testCases: [],
           createdAt: new Date().toISOString(),
-          memberScenarioIds: targetIds
+          memberScenarioIds: Array.from(new Set([...(retryFolder?.memberScenarioIds || []), ...targetIds]))
         };
 
         // Remove target scenarios from all existing folders
@@ -1991,7 +2047,7 @@ interface LastInputDetails {
           return s;
         });
 
-        updatedScenariosList = [newFolder, ...updatedScenariosList];
+        updatedScenariosList = [newFolder, ...updatedScenariosList.filter(s => s.id !== newFolderId)];
         finalFolderId = newFolderId;
         finalFolderName = trimmedInlineName;
       } else {
@@ -2056,10 +2112,7 @@ interface LastInputDetails {
       const fullScenariosList = [...updatedScenariosList, ...apiScenarios];
 
       // Update the project
-      await Promise.resolve(onUpdateProject({ ...project, scenarios: fullScenariosList }, { immediate: true }));
-      try {
-        localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify({ ...project, scenarios: fullScenariosList }));
-      } catch (err) {}
+      const cloudSave = Promise.resolve(onUpdateProject({ ...project, scenarios: fullScenariosList }, { immediate: true }));
 
       // Update newlyGeneratedScenarios if present
       setNewlyGeneratedScenarios(prev => prev.map(s => {
@@ -2097,13 +2150,7 @@ interface LastInputDetails {
 
       toast.success(count === 1 ? `Scenario saved to folder "${finalFolderName}" successfully!` : `${count} scenarios saved to folder "${finalFolderName}" successfully!`);
 
-      logActivity(
-        user.email, 
-        user.name, 
-        activityMsg, 
-        project.id, 
-        project.name
-      ).catch(err => console.error("Error logging activity:", err));
+      finishFolderSave(cloudSave, { id: finalFolderId, name: finalFolderName, isNew: showCreateFolderInline }, targetIdSet, activityMsg);
 
       setActiveView('folders');
     } catch (error) {
@@ -2190,19 +2237,14 @@ interface LastInputDetails {
 
     const count = selectedIds.size;
     const tombstonesToAdd: string[] = [];
-    const deletedFolderIds: string[] = [];
 
     selectedIds.forEach(id => {
-      tombstonesToAdd.push(id, id.toLowerCase(), `folder-${id}`, `folder-${id.toLowerCase()}`);
+      tombstonesToAdd.push(id);
       const s = scenarios.find(item => item.id === id);
       if (s) {
-        const isFolder = isScenarioFolder(s) || s.scenarioId === 'SCENARIO_FOLDER' || s.folderType === 'scenario';
-        if (isFolder) {
-          deletedFolderIds.push(id);
-        }
         if (Array.isArray(s.testCases)) {
           s.testCases.forEach(tc => {
-            if (tc?.id) tombstonesToAdd.push(tc.id, tc.id.toLowerCase());
+            if (tc?.id) tombstonesToAdd.push(tc.id);
           });
         }
       }
@@ -2211,71 +2253,15 @@ interface LastInputDetails {
     addDeletedIds(tombstonesToAdd, project.id);
     const tombstoneSet = new Set(tombstonesToAdd.map(t => t.toLowerCase()));
 
-    const apiScenarios = (project.scenarios || []).filter(s => isApiTestingScenario(s));
-
-    let updatedScenarios = scenarios.filter(s => 
-      !selectedIds.has(s.id) && 
-      !tombstoneSet.has(s.id.toLowerCase())
-    );
-    
-    const deletedFolderIdSet = new Set(deletedFolderIds);
-    updatedScenarios = updatedScenarios.map(s => {
-      if (s.folderId && (deletedFolderIdSet.has(s.folderId) || tombstoneSet.has(s.folderId.toLowerCase()))) {
-        return { ...s, folderId: "", folderName: "", testCaseFolderId: undefined, isRemovedFromIndividual: false };
-      }
-      if (isScenarioFolder(s)) {
-        const nextMembers = (s.memberScenarioIds || []).filter(mId => !selectedIds.has(mId) && !tombstoneSet.has(mId.toLowerCase()));
-        return { ...s, memberScenarioIds: nextMembers };
-      }
-      return s;
-    });
-
     setNewlyGeneratedScenarios(prev => prev.filter(s => 
       !selectedIds.has(s.id) && 
       !tombstoneSet.has(s.id.toLowerCase())
     ));
 
-    const existingDeleted = Array.isArray(project.deletedItemIds) ? project.deletedItemIds : [];
-    const mergedDeleted = Array.from(new Set([...existingDeleted, ...tombstonesToAdd]));
-
-    const updatedProject: Project = {
-      ...project,
-      scenarios: [...updatedScenarios, ...apiScenarios],
-      deletedItemIds: mergedDeleted
-    };
-
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-      const cached = localStorage.getItem('automatiqa_projects_cache');
-      if (cached) {
-        const list = JSON.parse(cached);
-        const next = list.map((p: any) => p.id === project.id ? updatedProject : p);
-        localStorage.setItem('automatiqa_projects_cache', JSON.stringify(next));
-      }
-    } catch (e) {}
-
-    saveProjectBackup(updatedProject);
-
     // Update UI and close modal immediately
     setSelectedScenarioIds(new Set());
     setShowBulkDeleteConfirm(false);
     toast.success(`Deleted ${count} items successfully!`);
-
-    Promise.resolve(onUpdateProject(updatedProject, { immediate: true })).catch(e => console.warn("Update project notice:", e));
-
-    // Clean deleted folders in backend & Firestore
-    deletedFolderIds.forEach(fId => {
-      deleteFolderFromFirestore(project.id, fId).catch(() => {});
-      fetch(`/api/projects/${encodeURIComponent(project.id)}/folders/${encodeURIComponent(fId)}`, {
-        method: 'DELETE'
-      }).catch(() => {});
-    });
-
-    fetch(`/api/projects/backup/${encodeURIComponent(project.id)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedProject)
-    }).catch(() => {});
 
     logActivity(user.email, user.name, `Bulk deleted ${count} items`, project.id, project.name);
   };
@@ -2284,12 +2270,11 @@ interface LastInputDetails {
     const target = scenarios.find(s => s.id === id);
     const isTargetFolder = Boolean(target && (isScenarioFolder(target) || target.scenarioId === 'SCENARIO_FOLDER' || target.folderType === 'scenario'));
 
-    const tombstonesToAdd: string[] = [id, id.toLowerCase(), `folder-${id}`, `folder-${id.toLowerCase()}`];
+    const tombstonesToAdd: string[] = [id];
     if (Array.isArray(target?.testCases)) {
       target.testCases.forEach(tc => {
         if (tc?.id) {
           tombstonesToAdd.push(tc.id);
-          tombstonesToAdd.push(tc.id.toLowerCase());
         }
       });
     }
@@ -2297,58 +2282,7 @@ interface LastInputDetails {
     addDeletedIds(tombstonesToAdd, project.id);
     const tombstoneSet = new Set(tombstonesToAdd.map(t => t.toLowerCase()));
 
-    const apiScenarios = (project.scenarios || []).filter(s => isApiTestingScenario(s));
-
-    let updatedScenarios = scenarios.filter(s => {
-      if (s.id === id) return false;
-      if (tombstoneSet.has(s.id.toLowerCase())) return false;
-      return true;
-    });
-
-    if (isTargetFolder) {
-      const memberIds = new Set(target?.memberScenarioIds || []);
-      updatedScenarios = updatedScenarios.map(s => {
-        const isMember = memberIds.has(s.id) || 
-          s.folderId === id;
-        if (isMember) {
-          return { ...s, folderId: "", folderName: "", testCaseFolderId: undefined, isRemovedFromIndividual: false };
-        }
-        return s;
-      });
-    } else {
-      updatedScenarios = updatedScenarios.map(s => {
-        if (isScenarioFolder(s) && s.memberScenarioIds?.includes(id)) {
-          return {
-            ...s,
-            memberScenarioIds: s.memberScenarioIds.filter(mId => mId !== id && !tombstoneSet.has(mId.toLowerCase()))
-          };
-        }
-        return s;
-      });
-    }
-
     setNewlyGeneratedScenarios(prev => prev.filter(s => s.id !== id && !tombstoneSet.has(s.id.toLowerCase())));
-
-    const existingDeleted = Array.isArray(project.deletedItemIds) ? project.deletedItemIds : [];
-    const mergedDeleted = Array.from(new Set([...existingDeleted, ...tombstonesToAdd]));
-
-    const updatedProject: Project = {
-      ...project,
-      scenarios: [...updatedScenarios, ...apiScenarios],
-      deletedItemIds: mergedDeleted
-    };
-
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-      const cached = localStorage.getItem('automatiqa_projects_cache');
-      if (cached) {
-        const list = JSON.parse(cached);
-        const next = list.map((p: any) => p.id === project.id ? updatedProject : p);
-        localStorage.setItem('automatiqa_projects_cache', JSON.stringify(next));
-      }
-    } catch (e) {}
-
-    saveProjectBackup(updatedProject);
 
     // Close popup and update local state immediately
     setDeleteTargetId(null);
@@ -2364,27 +2298,7 @@ interface LastInputDetails {
       setExpandedItems(nextExp);
     }
 
-    toast.success(isTargetFolder ? "Folder deleted permanently" : "Scenario deleted successfully");
-
-    Promise.resolve(onUpdateProject(updatedProject, { immediate: true })).catch(e => console.warn("Update project notice:", e));
-
-    if (isTargetFolder) {
-      // 1. Delete folder and subcollections in Firestore
-      deleteFolderFromFirestore(project.id, id).catch(err => {
-        console.warn("deleteFolderFromFirestore notice:", err);
-      });
-      // 2. Delete folder in server backend
-      fetch(`/api/projects/${encodeURIComponent(project.id)}/folders/${encodeURIComponent(id)}`, {
-        method: 'DELETE'
-      }).catch(() => {});
-    }
-
-    // 3. Sync disk backup file on server
-    fetch(`/api/projects/backup/${encodeURIComponent(project.id)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedProject)
-    }).catch(() => {});
+    toast.success(isTargetFolder ? "Folder deleted" : "Scenario deleted successfully");
 
     logActivity(user.email, user.name, `Deleted ${isTargetFolder ? 'folder' : 'scenario'} ${target?.title || id}`, project.id, project.name);
   };
@@ -2860,6 +2774,16 @@ interface LastInputDetails {
     setJobProgressStage('Uploading file...');
     setCanResumeJob(false);
 
+    // A rejected document must not stay attached: generation would then run
+    // on its file name or placeholder text and the AI would invent test cases.
+    const clearRejectedDocument = () => {
+      setDocFileName('');
+      setDocContent('');
+      setUploadedFileId('');
+      setUploadedFileSize(0);
+      setJobProgressStage('');
+    };
+
     try {
       // Extract client-side text content immediately so content is available even if server job is skipped or falls back
       try {
@@ -2868,6 +2792,11 @@ interface LastInputDetails {
           setDocContent(parsed.trim());
         }
       } catch (parseErr) {
+        if (isUnreadableDocumentError(parseErr)) {
+          clearRejectedDocument();
+          toast.error((parseErr as Error).message);
+          return;
+        }
         console.warn('Client doc parsing notice:', parseErr);
       }
 
@@ -2901,7 +2830,7 @@ interface LastInputDetails {
     } catch (uploadErr: any) {
       console.error('File upload failure:', uploadErr);
       toast.error(uploadErr.message || 'File upload failed. Please try again.');
-      setJobProgressStage('');
+      clearRejectedDocument();
     } finally {
       setIsUploadingFile(false);
     }
@@ -3152,11 +3081,11 @@ interface LastInputDetails {
     setIsCreatingFolder(false);
   };
 
-  const handleSaveScenariosToFolder = async () => {
+  const handleSaveScenariosToFolder = () => {
     try {
       let finalFolderId = selectedFolderIdForSave;
-      // Filter out artifacts like INPUT_SOURCE so only real scenarios are stored
-      const targetScenarios = newlyGeneratedScenarios.filter(s => s.scenarioId !== 'INPUT_SOURCE');
+      // Only real scenarios are stored, and ones already saved stay in their folder
+      const targetScenarios = newlyGeneratedScenarios.filter(s => s.scenarioId !== 'INPUT_SOURCE' && !s.saved);
       const targetIds = targetScenarios.map(s => s.id);
       const targetIdSet = new Set(targetIds);
 
@@ -3177,12 +3106,13 @@ interface LastInputDetails {
           return;
         }
 
-        if (isScenarioFolderNameTaken(trimmedInlineName)) {
+        const retryFolder = getRetryFolder(trimmedInlineName);
+        if (isScenarioFolderNameTaken(trimmedInlineName, retryFolder?.id)) {
           setInlineFolderError('This folder name is already in use.');
           return;
         }
 
-        const newFolderId = generateUniqueFolderId('folder');
+        const newFolderId = retryFolder?.id || generateUniqueFolderId('folder');
         targetFolderName = trimmedInlineName;
 
         const newFolder: TestScenario = {
@@ -3198,7 +3128,7 @@ interface LastInputDetails {
           folderType: 'scenario',
           testCases: [],
           createdAt: new Date().toISOString(),
-          memberScenarioIds: targetIds
+          memberScenarioIds: Array.from(new Set([...(retryFolder?.memberScenarioIds || []), ...targetIds]))
         };
 
         // Remove target scenarios from all other folders
@@ -3212,7 +3142,7 @@ interface LastInputDetails {
           return s;
         });
 
-        updatedScenariosList = [newFolder, ...updatedScenariosList];
+        updatedScenariosList = [newFolder, ...updatedScenariosList.filter(s => s.id !== newFolderId)];
         finalFolderId = newFolderId;
       } else {
         if (!finalFolderId) {
@@ -3267,7 +3197,7 @@ interface LastInputDetails {
       const fullScenariosList = [...updatedScenariosList, ...apiScenarios];
 
       // Update the project
-      await Promise.resolve(onUpdateProject({ ...project, scenarios: fullScenariosList }, { immediate: true }));
+      const cloudSave = Promise.resolve(onUpdateProject({ ...project, scenarios: fullScenariosList }, { immediate: true }));
 
       // Update the newlyGeneratedScenarios state to reflect saved status
       setNewlyGeneratedScenarios(prev => prev.map(s => targetIdSet.has(s.id) ? ({
@@ -3288,13 +3218,15 @@ interface LastInputDetails {
 
       toast.success(`Successfully saved ${targetIds.length} scenario${targetIds.length === 1 ? '' : 's'} to folder "${targetFolderName}"!`);
 
-      logActivity(user.email, user.name, `Saved ${targetIds.length} scenarios into folder "${targetFolderName}"`, project.id, project.name).catch(err => console.error('Error logging activity:', err));
+      finishFolderSave(cloudSave, { id: finalFolderId, name: targetFolderName, isNew: showCreateFolderInline }, targetIdSet, `Saved ${targetIds.length} scenarios into folder "${targetFolderName}"`);
 
       setActiveView('folders');
     } catch (error) {
       toast.error('Failed to save scenarios. Please try again.');
     }
   };
+
+  const allNewScenariosSaved = newlyGeneratedScenarios.every(s => s.saved || s.scenarioId === 'INPUT_SOURCE');
 
   const isGenerateDisabled = useMemo(() => {
     return isGenerating;
@@ -3596,7 +3528,7 @@ interface LastInputDetails {
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-100 text-indigo-700 rounded-full text-[10px] font-black uppercase tracking-widest">
                   <Sparkles size={11} className="text-indigo-600" /> Latest Generation Result
                 </span>
-                {newlyGeneratedScenarios[0].saved ? (
+                {allNewScenariosSaved ? (
                   <span className="inline-flex items-center gap-1 px-3 py-1 bg-emerald-100 text-emerald-800 rounded-full text-[10px] font-black uppercase tracking-widest border border-emerald-200 shadow-sm animate-pulse">
                     Saved to Folder
                   </span>
@@ -3613,7 +3545,7 @@ interface LastInputDetails {
             </div>
 
             <div className="flex items-center gap-3">
-              {!newlyGeneratedScenarios[0].saved ? (
+              {!allNewScenariosSaved ? (
                 <button
                   onClick={() => {
                     setShowCreateFolderInline(false);
@@ -3797,23 +3729,25 @@ interface LastInputDetails {
                                     )}
                                   </div>
                                   <div className="flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        e.preventDefault();
-                                        setScenariosToMoveWithoutApprove([ns]);
-                                        setSelectedFolderIdForSave(ns.folderId || '');
-                                        setShowCreateFolderInline(false);
-                                        setInlineNewFolderName('');
-                                        setInlineFolderError(null);
-                                        setSearchFolderQuery('');
-                                      }}
-                                      className="flex items-center gap-1 px-3 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all shadow-xs active:scale-95 border bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 border-indigo-200/80 cursor-pointer"
-                                      title="Save scenario to folder"
-                                    >
-                                      <FolderPlus size={13} /> Save to Folder
-                                    </button>
+                                    {!ns.saved && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          e.preventDefault();
+                                          setScenariosToMoveWithoutApprove([ns]);
+                                          setSelectedFolderIdForSave(ns.folderId || '');
+                                          setShowCreateFolderInline(false);
+                                          setInlineNewFolderName('');
+                                          setInlineFolderError(null);
+                                          setSearchFolderQuery('');
+                                        }}
+                                        className="flex items-center gap-1 px-3 py-1.5 rounded-xl font-black text-[10px] uppercase tracking-wider transition-all shadow-xs active:scale-95 border bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 border-indigo-200/80 cursor-pointer"
+                                        title="Save scenario to folder"
+                                      >
+                                        <FolderPlus size={13} /> Save to Folder
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={(e) => handleApproveScenario(ns.id, e)}
@@ -5305,7 +5239,7 @@ interface LastInputDetails {
             <div className="pt-6 border-t border-slate-100 flex gap-3 shrink-0">
               <button 
                 onClick={handleSaveScenariosToFolder}
-                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 shadow-xl shadow-indigo-100 active:scale-95 transition-all flex items-center justify-center gap-2"
+                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 shadow-xl shadow-indigo-100 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <CheckCircle2 size={16} /> Confirm Save
               </button>
@@ -5451,7 +5385,7 @@ interface LastInputDetails {
             <div className="pt-6 border-t border-slate-100 flex gap-3 shrink-0">
               <button 
                 onClick={handleSaveScenariosWithoutApprove}
-                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 shadow-xl shadow-indigo-100 active:scale-95 transition-all flex items-center justify-center gap-2"
+                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 shadow-xl shadow-indigo-100 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <FolderPlus size={16} /> Save to Folder
               </button>

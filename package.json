@@ -11,7 +11,8 @@
     "start": "node dist/server.cjs",
     "test:backup:emulator": "npx --yes firebase-tools@15.37.0 emulators:exec --project demo-automatiqa --only firestore,auth,storage \"node tests/backup-emulator.test.mjs\"",
     "test:approval-email": "tsx --test tests/email-workflow.test.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && npm run build:playback-agent",
+    "build:playback-agent": "esbuild playback-agent/index.ts --bundle --platform=node --target=node18 --format=cjs --external:playwright-core --outfile=dist/playback-agent.cjs",
     "preview": "vite preview --host 0.0.0.0",
     "lint": "tsc --noEmit"
   },
@@ -32,7 +33,7 @@
     "exceljs": "^4.4.0",
     "express": "^5.2.1",
     "file-saver": "^2.0.5",
-    "firebase": "^12.8.0",
+    "firebase": "^12.19.0",
     "firebase-admin": "^14.0.0",
     "framer-motion": "12.38.0",
     "google-auth-library": "^10.5.0",

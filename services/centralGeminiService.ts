@@ -21,7 +21,8 @@ import crypto from "crypto";
 import firebaseConfig from "../firebase-applet-config.json";
 import { logger } from "./appLogger";
 import { defaultThinkingConfigFor, markLegacyThinkingModel, isThinkingConfigRejection } from "../utils/geminiThinking";
-import { runWithModelFallback } from "../utils/geminiResilience";
+import { runWithModelFallback, type ModelAttempt } from "../utils/geminiResilience";
+import { generateContentStreamed } from "../utils/geminiStream";
 
 // ==============================================================================
 // 1. CONFIGURATION & ENVIRONMENT VERIFICATION
@@ -40,8 +41,8 @@ export const AI_CONFIG = {
   REGION: process.env.GEMINI_REGION || "us-central1",
   
   // Concurrency & Rate Limiting Controls
-  MAX_CONCURRENT_REQUESTS: Math.max(1, parseInt(process.env.GEMINI_MAX_CONCURRENT_REQUESTS || "2", 10)),
-  REQUESTS_PER_MINUTE: Math.max(1, parseInt(process.env.GEMINI_REQUESTS_PER_MINUTE || "15", 10)),
+  MAX_CONCURRENT_REQUESTS: Math.max(1, parseInt(process.env.GEMINI_MAX_CONCURRENT_REQUESTS || "5", 10)),
+  REQUESTS_PER_MINUTE: Math.max(1, parseInt(process.env.GEMINI_REQUESTS_PER_MINUTE || "30", 10)),
   MAX_RETRIES: Math.max(0, parseInt(process.env.GEMINI_MAX_RETRIES || "2", 10)),
   RETRY_BASE_DELAY_MS: Math.max(500, parseInt(process.env.GEMINI_RETRY_BASE_DELAY_MS || "2000", 10)),
   JOB_POLL_TIMEOUT_MS: 45000,
@@ -87,7 +88,11 @@ export function getGeminiClient(): GoogleGenAI {
     const callTimeoutMs = Math.max(30000, Number(process.env.GEMINI_MODEL_CALL_TIMEOUT_MS) || 90000);
     models.generateContent = async (request: any) => {
       const callerSetThinking = Boolean(request?.config?.thinkingConfig);
-      const callModel = async (model: string) => {
+      // JSON answers (document sections, for example) can be long: stream them
+      // so the time limit applies to silence, not to the length of the answer.
+      const isJsonRequest = request?.config?.responseMimeType === 'application/json' && !request?.config?.tools;
+      const callModel = async (model: string, modelAttempt: ModelAttempt) => {
+        if (isJsonRequest) return generateContentStreamed(models, { ...request, model }, modelAttempt);
         const attempt = { ...request, model, config: { ...(request?.config || {}) } };
         if (!callerSetThinking) attempt.config.thinkingConfig = defaultThinkingConfigFor(model);
         try {
@@ -530,7 +535,8 @@ export class AIJobManager {
           }
         }
         delete firestoreData.args; // Don't bloat Firestore with huge raw input args
-        await this.adminDb.collection("ai_jobs").doc(job.jobId).set(firestoreData, { merge: true });
+        // Firestore rejects undefined fields, which a finished job has (error, errorCode).
+        await this.adminDb.collection("ai_jobs").doc(job.jobId).set(JSON.parse(JSON.stringify(firestoreData)), { merge: true });
       } catch (err: any) {
         console.warn(`[AI Job Queue] Failed to persist job ${job.jobId} to Firestore:`, err.message || err);
       }
@@ -564,7 +570,8 @@ export class AIJobManager {
         const snap = await this.adminDb.collection("ai_jobs").doc(jobId).get();
         if (snap.exists) {
           const loaded = snap.data() as AIJob;
-          this.jobs.set(jobId, loaded);
+          // Another server is still running this job: read it again next time.
+          if (loaded.status !== "QUEUED" && loaded.status !== "PROCESSING") this.jobs.set(jobId, loaded);
           return loaded;
         }
       } catch (err) {
@@ -598,8 +605,6 @@ export class AIJobManager {
 
         if (!snap.empty) {
           const job = snap.docs[0].data() as AIJob;
-          this.jobs.set(job.jobId, job);
-          this.activeJobsByIdempotencyKey.set(idempotencyKey, job.jobId);
           return job;
         }
       } catch {

@@ -63,14 +63,15 @@ import remarkGfm from 'remark-gfm';
 import { compressImage } from '../services/apiUtils';
 import { logActivity } from '../services/activityService';
 import { canPerformAction, deductExportCredits, deductProjectCredits } from '../services/creditService';
-import { saveReportArtifacts, hydrateReportArtifacts, hydrateAllReports, saveVideoBlob, getVideoBlob, resolveVideoPlayableUrl } from '../services/artifactStorage';
+import { saveReportArtifacts, hydrateReportArtifacts, hydrateAllReports, replaceTrimMarker, saveVideoBlob, getVideoBlob, resolveVideoPlayableUrl } from '../services/artifactStorage';
 import { ScreenshotImage, ScreenshotPreviewModalContent } from './ScreenshotViewer';
 import { VideoSizeAlertModal } from './VideoSizeAlertModal';
 import { UITestingFolder, UITestingInput, UITestingReport, FigmaDesignReview, UIComparisonReport, Project, StandardRequirementData, RequirementFormatType } from '../types';
 import mammoth from 'mammoth';
 import { generateUniqueFolderId } from '../utils/idGenerator';
 import { addDeletedIds } from '../services/projectService';
-import { deleteFolderFromFirestore } from '../services/folderPersistenceService';
+import { FIGMA_PREVIEW_UNAVAILABLE } from '../utils/figmaPreview';
+import { isContrastDefectItem, readSyncedUiIssues, syncUiReportIssues, uiIssueDetail } from '../utils/uiReportIssues';
 
 interface UITestingProps {
   project: Project;
@@ -1538,7 +1539,8 @@ const UITesting: React.FC<UITestingProps> = ({ project, user, onUpdateProject })
       rawSavedReports,
       rawSavedFigmaReviews,
       rawSavedComparisonReports,
-      rawSavedInputs
+      rawSavedInputs,
+      project.id
     ).then(res => {
       if (!isCancelled && res) {
         setHydratedReports(prev => {
@@ -1633,6 +1635,8 @@ const UITesting: React.FC<UITestingProps> = ({ project, user, onUpdateProject })
     originalImage: string;
     issueHighlightedImage: string;
     issueHighlightedCount: number;
+    /** The contrast screenshot also shows the UI design issues. */
+    issueIncludesUi?: boolean;
     visualDefectsImage: string;
     visualDefectsCount: number;
     correctedVisualDefectsImage?: string;
@@ -2475,7 +2479,7 @@ ${bodyHtml}
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
 
       const res = await fetch('/api/capture-figma-url', {
         method: 'POST',
@@ -2745,23 +2749,6 @@ ${bodyHtml}
       return 'alignment';
     }
     return 'ui';
-  };
-
-  // Helper: Check whether an item is specifically a color contrast defect to prevent mingling with visual defects
-  const isContrastDefectItem = (item: { category?: string; component?: string; detail?: string }): boolean => {
-    if (item.category === 'contrast') return true;
-    const combined = `${item.component || ''} ${item.detail || ''}`.toLowerCase();
-    return (
-      combined.includes('contrast') ||
-      combined.includes('color contrast') ||
-      combined.includes('contrast ratio') ||
-      combined.includes('color ratio') ||
-      combined.includes('fail aa') ||
-      combined.includes('pass aa') ||
-      combined.includes('wcag contrast') ||
-      /\b\d+(?:\.\d+)?:\s*1\b/.test(combined) ||
-      ((combined.includes('wcag') || combined.includes('luminance')) && (combined.includes('color') || combined.includes('ratio') || combined.includes('background') || combined.includes('foreground') || combined.includes('text')))
-    );
   };
 
   // Helper: Assign smart canvas region based on component name, detail, and explicit location hints
@@ -3245,6 +3232,8 @@ ${bodyHtml}
     component: string;
     detail: string;
     isCorrected?: boolean;
+    /** Names the list a number belongs to when one screenshot shows two lists. */
+    listName?: string;
   }
 
   // Helper: Draw pinpoint defect highlights with directional callout arrows without overlapping
@@ -3282,7 +3271,8 @@ ${bodyHtml}
       ctx.restore();
     });
 
-    const isHighDensity = items.length > 5;
+    // Full cards would cover each other on narrow (phone) screenshots.
+    const isHighDensity = items.length > 5 || (items.length > 1 && canvasWidth < 640);
     const fontSize = Math.max(10, Math.min(11, Math.floor(canvasWidth / 85)));
     const lineHeight = fontSize + 4;
 
@@ -3297,10 +3287,10 @@ ${bodyHtml}
         const shortComp = cleanComp.length > 22 ? cleanComp.substring(0, 20) + '…' : cleanComp;
 
         ctx.font = `bold ${fontSize}px sans-serif`;
-        const badgeNumText = `#${item.defectNumber}`;
+        const badgeNumText = `${item.listName ? `${item.listName} ` : ''}#${item.defectNumber}`;
         const labelText = `${item.categoryIcon} ${badgeNumText} ${shortComp}`;
         const textWidth = ctx.measureText(labelText).width;
-        const pillW = Math.max(80, Math.min(220, textWidth + 16));
+        const pillW = Math.max(80, Math.min(item.listName ? 270 : 220, textWidth + 16));
         const pillH = 22;
 
         // Try candidate positions around the bounding box
@@ -3343,30 +3333,20 @@ ${bodyHtml}
           }
         }
 
-        // If all candidates collide, step vertically or horizontally to avoid overlap
+        // If all candidates collide, use the nearest free place so every number stays visible
         if (!found) {
-          let stepY = Math.max(headerHeight + 6, Math.min(canvasHeight - pillH - 6, item.boxY - 4));
-          let stepX = Math.max(6, Math.min(canvasWidth - pillW - 6, item.boxX + item.boxW + 6));
-          let attempts = 0;
-          while (attempts < 12) {
-            const testRect = { x: stepX, y: stepY, w: pillW, h: pillH };
-            const collides = placedPills.some(p => !(
-              testRect.x + testRect.w + 2 <= p.x ||
-              testRect.x >= p.x + p.w + 2 ||
-              testRect.y + testRect.h + 2 <= p.y ||
-              testRect.y >= p.y + p.h + 2
-            ));
-            if (!collides) {
-              chosenX = stepX;
-              chosenY = stepY;
-              break;
+          chosenX = Math.max(6, Math.min(canvasWidth - pillW - 6, chosenX));
+          chosenY = Math.max(headerHeight + 6, Math.min(canvasHeight - pillH - 6, chosenY));
+          let nearest = Infinity;
+          for (let y = headerHeight + 6; y <= canvasHeight - pillH - 6; y += 6) {
+            for (let x = 6; x <= canvasWidth - pillW - 6; x += 12) {
+              const distance = Math.hypot(x + pillW / 2 - item.targetX, y + pillH / 2 - item.targetY);
+              if (distance >= nearest) continue;
+              if (placedPills.some(p => x < p.x + p.w + 2 && x + pillW + 2 > p.x && y < p.y + p.h + 2 && y + pillH + 2 > p.y)) continue;
+              nearest = distance;
+              chosenX = x;
+              chosenY = y;
             }
-            stepY = Math.max(headerHeight + 6, Math.min(canvasHeight - pillH - 6, stepY + 24));
-            if (stepY + pillH >= canvasHeight - 6) {
-              stepY = headerHeight + 6 + (attempts % 5) * 24;
-              stepX = Math.max(6, Math.min(canvasWidth - pillW - 6, stepX - 30));
-            }
-            attempts++;
           }
         }
 
@@ -3427,7 +3407,7 @@ ${bodyHtml}
       ctx.font = `bold ${fontSize}px sans-serif`;
       const tagText = item.isCorrected
         ? `✅ RESOLVED #${item.defectNumber}`
-        : `${item.categoryIcon} ${item.categoryLabel} #${item.defectNumber}`;
+        : `${item.categoryIcon} ${item.categoryLabel} ${item.listName ? `— ${item.listName} ` : ''}#${item.defectNumber}`;
       const tagW = ctx.measureText(tagText).width + 14;
 
       const rawText = item.detail || item.component || '';
@@ -3521,6 +3501,7 @@ ${bodyHtml}
       ];
 
       let foundCandidate: { x: number; y: number } | null = null;
+      let freePlace: { x: number; y: number } | null = null;
 
       for (const cand of candidates) {
         if (
@@ -3536,6 +3517,19 @@ ${bodyHtml}
           }
         }
       }
+
+      // Nearest free place, so no card hides another
+      let nearest = Infinity;
+      for (let y = headerHeight + 10; !foundCandidate && y <= canvasHeight - ch - 10; y += 8) {
+        for (let x = 12; x <= canvasWidth - cw - 12; x += 12) {
+          const distance = Math.hypot(x + cw / 2 - item.targetX, y + ch / 2 - item.targetY);
+          if (distance < nearest && !placedCards.some((p) => collides({ x, y, w: cw, h: ch }, p, 4))) {
+            nearest = distance;
+            freePlace = { x, y };
+          }
+        }
+      }
+      foundCandidate = foundCandidate || freePlace;
 
       if (!foundCandidate) {
         const slotCol = idx % 2;
@@ -3702,6 +3696,49 @@ ${bodyHtml}
     }
 
     const targetPageNum = pageIndex + 1;
+
+    // App UI reports carry one numbered issue list; the screenshots must show exactly that list.
+    const synced = tabType === 'ui' ? readSyncedUiIssues(reportText) : null;
+    if (synced) {
+      const visual = synced.visual.filter(issue => issue.page === targetPageNum).map((issue, idx): UIDefectItem => {
+        const { cleanText, coords } = parseCoordinatesAndClean(issue.component);
+        const component = cleanText || 'UI Component';
+        const detail = uiIssueDetail(issue);
+        const category = categorizeDefect(`${detail} ${issue.fix}`, component);
+        return {
+          id: issue.id,
+          category: category === 'contrast' ? 'ui' : category,
+          component,
+          detail,
+          severity: issue.severity.replace(/[*_~`]/g, '').replace(/^-$/, '') || 'Medium',
+          fix: issue.fix,
+          expected: issue.expected,
+          actual: issue.observation,
+          region: assignDefectRegion(component, detail, idx),
+          coordinates: coords,
+          isCorrected: isCorrectedReport
+        };
+      });
+      const contrast = synced.contrast.filter(issue => issue.page === targetPageNum).map((issue, idx) => {
+        const { cleanText, coords } = parseCoordinatesAndClean(issue.element);
+        const element = cleanText || 'UI element';
+        const detail = [
+          `${element}: ${issue.foreground !== '-' || issue.background !== '-' ? `${issue.foreground} on ${issue.background}` : 'low contrast'}`,
+          issue.ratio !== '-' ? `measured ratio ${issue.ratio}` : '',
+          issue.requirement !== '-' ? `required ${issue.requirement}` : '',
+          issue.recommendation !== '-' ? `Recommendation: ${issue.recommendation}` : ''
+        ].filter(Boolean).join('. ').replace(/[*_~`]/g, '');
+        return {
+          id: issue.id,
+          label: 'FAIL AA',
+          detail,
+          severity: 'High',
+          region: assignDefectRegion(element, detail, idx),
+          coordinates: coords as any
+        };
+      });
+      return { visualDefects: visual, contrastIssues: contrast, isClean: visual.length === 0 && contrast.length === 0 };
+    }
 
     // 1. Try to segment the report into page-specific sections
     // Matches headers like: PAGE 1: ..., #### [SCREEN 1: ...], ### Frame 1:, ### Keyframe 1:, ### Walkthrough Page 1:,
@@ -4358,7 +4395,15 @@ ${bodyHtml}
     appName: string = 'AutomatiQA App',
     includeContrast: boolean = false
   ): string => {
-    const { visualDefects, contrastIssues } = extractDefectsFromReport(fullReport);
+    const synced = readSyncedUiIssues(fullReport);
+    const pageTotal = synced ? Math.max(1, ...synced.visual.map(issue => issue.page), ...synced.contrast.map(issue => issue.page)) : 1;
+    // Marker numbers restart on every screenshot, so multi-page reports name the page too.
+    const onPage = (pageNumber: number) => pageTotal > 1 ? `[Page ${pageNumber}] ` : '';
+    const pages = synced
+      ? Array.from({ length: pageTotal }, (_, index) => extractPageSpecificDefects(fullReport, index, '', pageTotal, 'ui'))
+      : [extractDefectsFromReport(fullReport)];
+    const visualDefects = pages.flatMap((pageIssues, index) => pageIssues.visualDefects.map(d => ({ ...d, component: `${onPage(index + 1)}${d.component}` })));
+    const contrastIssues = pages.flatMap((pageIssues, index) => pageIssues.contrastIssues.map(c => ({ ...c, detail: `${onPage(index + 1)}${c.detail}` })));
     const dateStr = new Date().toLocaleDateString();
 
     let md = `# 🐛 UI Visual Defects Audit Report\n**Application:** ${appName}\n**Generated Date:** ${dateStr}\n**Total Defects Highlighted in defects.png:** ${visualDefects.length}\n`;
@@ -4382,13 +4427,92 @@ ${bodyHtml}
     return md;
   };
 
-  // 1A. Canvas-based WCAG Color Contrast & Accessibility Issue Highlighted Screenshot Generator
+  const buildVisualDefectMarkers = (visualIssues: UIDefectItem[], width: number, height: number, isCorrected: boolean): DefectToDraw[] => {
+    return visualIssues.map((box, index): DefectToDraw => {
+      const geom = resolveDefectGeometry(
+        box.component,
+        box.detail,
+        box.region,
+        index,
+        visualIssues.length,
+        width,
+        height,
+        (box as any).coordinates
+      );
+
+      let strokeColor = '#F59E0B';
+      let badgeBg = '#D97706';
+      let categoryIcon = '📐';
+      let categoryLabel = 'ALIGNMENT';
+
+      if (isCorrected) {
+        strokeColor = '#10B981';
+        badgeBg = '#059669';
+        categoryIcon = '✅';
+        categoryLabel = 'RESOLVED';
+      } else {
+        switch (box.category) {
+          case 'spelling':
+            strokeColor = '#EF4444';
+            badgeBg = '#DC2626';
+            categoryIcon = '🔤';
+            categoryLabel = 'SPELLING ERROR';
+            break;
+          case 'missing':
+            strokeColor = '#E11D48';
+            badgeBg = '#BE123C';
+            categoryIcon = '🔲';
+            categoryLabel = 'MISSING ELEMENT';
+            break;
+          case 'typography':
+            strokeColor = '#6366F1';
+            badgeBg = '#4F46E5';
+            categoryIcon = '🔠';
+            categoryLabel = 'TYPOGRAPHY';
+            break;
+          case 'alignment':
+            strokeColor = '#F59E0B';
+            badgeBg = '#D97706';
+            categoryIcon = '📐';
+            categoryLabel = 'ALIGNMENT';
+            break;
+          case 'ui':
+          default:
+            strokeColor = '#0284C7';
+            badgeBg = '#0369A1';
+            categoryIcon = '⚠️';
+            categoryLabel = 'UI DEFECT';
+            break;
+        }
+      }
+
+      return {
+        targetX: geom.targetX,
+        targetY: geom.targetY,
+        boxX: geom.boxX,
+        boxY: geom.boxY,
+        boxW: geom.boxW,
+        boxH: geom.boxH,
+        strokeColor,
+        badgeBg,
+        categoryIcon,
+        categoryLabel,
+        defectNumber: index + 1,
+        component: box.component,
+        detail: box.detail,
+        isCorrected
+      };
+    });
+  };
+
+  // 1A. Color contrast screenshot. It also shows the UI design issues passed in uiDefects.
   const generateIssueHighlightedScreenshot = (
     originalDataUrl: string,
     pageTitle: string,
     customIssues?: Array<{ id: number; label: string; detail: string; severity: string; region?: string; coordinates?: { x: number; y: number; width: number; height: number } | null }>,
     pageIndex: number = 0,
-    isCorrected: boolean = false
+    isCorrected: boolean = false,
+    uiDefects: UIDefectItem[] = []
   ): Promise<{ highlightedUrl: string; issuesCount: number }> => {
     return new Promise((resolve) => {
       const img = new Image();
@@ -4412,8 +4536,10 @@ ${bodyHtml}
         ctx.drawImage(img, 0, 0, width, height);
 
         const contrastIssues = customIssues || [];
+        const uiIssues = uiDefects.filter(box => !isContrastDefectItem(box));
+        const totalIssues = contrastIssues.length + uiIssues.length;
 
-        const defectsToDraw: DefectToDraw[] = contrastIssues.map((box, index) => {
+        const contrastMarkers: DefectToDraw[] = contrastIssues.map((box, index) => {
           const geom = resolveDefectGeometry(
             box.detail.split(':')[0] || 'Text Element',
             box.detail,
@@ -4438,24 +4564,29 @@ ${bodyHtml}
             defectNumber: box.id || index + 1,
             component: box.detail.split(':')[0] || 'Text Element',
             detail: box.detail,
-            isCorrected
+            isCorrected,
+            listName: uiIssues.length > 0 ? 'Contrast' : undefined
           };
         });
+        const defectsToDraw = [
+          ...contrastMarkers,
+          ...buildVisualDefectMarkers(uiIssues, width, height, isCorrected).map(marker => ({ ...marker, listName: 'UI' }))
+        ];
 
         // Clean Header Banner
         const headerH = Math.max(32, Math.floor(height / 18));
         ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
         ctx.fillRect(0, 0, width, headerH);
 
-        ctx.fillStyle = isCorrected ? '#34D399' : (contrastIssues.length === 0 ? '#34D399' : '#F87171');
+        ctx.fillStyle = isCorrected ? '#34D399' : (totalIssues === 0 ? '#34D399' : '#F87171');
         const headerFont = Math.max(11, Math.floor(width / 68));
         ctx.font = `bold ${headerFont}px sans-serif`;
 
         const bannerTitle = isCorrected
           ? `✓ WCAG 2.1 AA/AAA COLOR CONTRAST RESOLVED — ${pageTitle.toUpperCase()} — ALL RATIOS PASS`
-          : (contrastIssues.length === 0
+          : (totalIssues === 0
             ? `✓ WCAG 2.1 AA COLOR CONTRAST AUDIT — ${pageTitle.toUpperCase()} — PASSED (0 ISSUES)`
-            : `CHECK COLOR CONTRAST IN UI — ${pageTitle.toUpperCase()} — ${contrastIssues.length} ISSUES HIGHLIGHTED`);
+            : `COLOR CONTRAST ISSUES: ${contrastIssues.length}${uiIssues.length > 0 ? ` + UI DESIGN ISSUES: ${uiIssues.length}` : ''} — ${pageTitle.toUpperCase()}`);
         ctx.fillText(bannerTitle, 14, headerH - 10);
 
         // Draw collision-free defect highlights
@@ -4463,7 +4594,7 @@ ${bodyHtml}
 
         resolve({
           highlightedUrl: canvas.toDataURL('image/jpeg', 0.85),
-          issuesCount: isCorrected ? 0 : contrastIssues.length
+          issuesCount: isCorrected ? 0 : totalIssues
         });
       };
 
@@ -4505,81 +4636,7 @@ ${bodyHtml}
         // Strictly filter out any color contrast defects so they NEVER mingle on the visual defects screenshot
         const visualIssues = rawIssues.filter(box => !isContrastDefectItem(box));
 
-        const defectsToDraw: DefectToDraw[] = visualIssues.map((box, index) => {
-          const geom = resolveDefectGeometry(
-            box.component,
-            box.detail,
-            box.region,
-            index,
-            visualIssues.length,
-            width,
-            height,
-            (box as any).coordinates
-          );
-
-          let strokeColor = '#F59E0B';
-          let badgeBg = '#D97706';
-          let categoryIcon = '📐';
-          let categoryLabel = 'ALIGNMENT';
-
-          if (isCorrected) {
-            strokeColor = '#10B981';
-            badgeBg = '#059669';
-            categoryIcon = '✅';
-            categoryLabel = 'RESOLVED';
-          } else {
-            switch (box.category) {
-              case 'spelling':
-                strokeColor = '#EF4444';
-                badgeBg = '#DC2626';
-                categoryIcon = '🔤';
-                categoryLabel = 'SPELLING ERROR';
-                break;
-              case 'missing':
-                strokeColor = '#E11D48';
-                badgeBg = '#BE123C';
-                categoryIcon = '🔲';
-                categoryLabel = 'MISSING ELEMENT';
-                break;
-              case 'typography':
-                strokeColor = '#6366F1';
-                badgeBg = '#4F46E5';
-                categoryIcon = '🔠';
-                categoryLabel = 'TYPOGRAPHY';
-                break;
-              case 'alignment':
-                strokeColor = '#F59E0B';
-                badgeBg = '#D97706';
-                categoryIcon = '📐';
-                categoryLabel = 'ALIGNMENT';
-                break;
-              case 'ui':
-              default:
-                strokeColor = '#0284C7';
-                badgeBg = '#0369A1';
-                categoryIcon = '⚠️';
-                categoryLabel = 'UI DEFECT';
-                break;
-            }
-          }
-
-          return {
-            targetX: geom.targetX,
-            targetY: geom.targetY,
-            boxX: geom.boxX,
-            boxY: geom.boxY,
-            boxW: geom.boxW,
-            boxH: geom.boxH,
-            strokeColor,
-            badgeBg,
-            categoryIcon,
-            categoryLabel,
-            defectNumber: index + 1,
-            component: box.component,
-            detail: box.detail,
-            isCorrected
-          };
-        });
+        const defectsToDraw = buildVisualDefectMarkers(visualIssues, width, height, isCorrected);
 
         // Clean Header Banner
         const headerH = Math.max(32, Math.floor(height / 18));
@@ -5242,6 +5299,7 @@ ${bodyHtml}
         timestamp: new Date().toISOString(),
         folderId: targetFolderId,
         category: 'APP UI REVIEW',
+        contrastIncludesUi: isReportWithContrast && contrastOutputs.some(o => o.issueIncludesUi),
         companyStandards: appCompanyStandards.trim() || undefined,
         standardRequirement: appStandardRequirement,
       };
@@ -5679,13 +5737,14 @@ ${bodyHtml}
     setSelectedRepoItem({ type, item });
     setIsEditingRepoItem(false);
     setEditedItemName(item.name || '');
-    setEditedItemContent(type === 'report' ? item.report || '' : type === 'figma' ? item.analysisReport || '' : item.comparisonReport || '');
-    setEditedItemCorrected(item.correctedReport || item.resolutionGuide || '');
+    // Never show the internal storage marker, even before hydration finishes.
+    setEditedItemContent(replaceTrimMarker(type === 'report' ? item.report || '' : type === 'figma' ? item.analysisReport || '' : item.comparisonReport || ''));
+    setEditedItemCorrected(replaceTrimMarker(item.correctedReport || item.resolutionGuide || ''));
     setEditedItemStandards(item.companyStandards || '');
     setRepoModalTab('all');
 
     // 2. Perform hydration in background and enrich images/videos asynchronously
-    hydrateReportArtifacts(item).then((hydrated) => {
+    hydrateReportArtifacts(item, project.id).then((hydrated) => {
       if (hydrated) {
         const primaryField = type === 'report' ? 'report' : type === 'figma' ? 'analysisReport' : 'comparisonReport';
         const correctedField = type === 'comparison' ? 'resolutionGuide' : 'correctedReport';
@@ -5810,15 +5869,17 @@ ${bodyHtml}
         }
 
         const corrImgObj = corrlist.find((c: any) => c.originalImage === orig || c.pageTitle === pageTitle);
+        const pageIssues = extractPageSpecificDefects(item.report || '', idx, pageTitle, Math.max(origs.length, vislist.length, highlist.length), 'ui', false);
 
         return {
           id: Math.random().toString(36).substring(2, 9),
           pageTitle,
           originalImage: orig,
           issueHighlightedImage: highlist[idx] || orig,
-          issueHighlightedCount: highlist[idx] ? 1 : 0,
+          issueHighlightedCount: highlist[idx] ? pageIssues.contrastIssues.length + (item.contrastIncludesUi ? pageIssues.visualDefects.length : 0) : 0,
+          issueIncludesUi: !!item.contrastIncludesUi,
           visualDefectsImage: vislist[idx] || orig,
-          visualDefectsCount: vislist[idx] ? 1 : 0,
+          visualDefectsCount: vislist[idx] ? pageIssues.visualDefects.length : 0,
           correctedVisualDefectsImage: corrImgObj?.correctedImage || item.correctedImage || undefined,
           activeMode: (highlist.length > 0 && isWithContrast) ? 'issues' as const : 'visual_defects' as const
         };
@@ -6179,10 +6240,14 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         }
       );
 
-      const reportContent = result?.report?.trim();
-      if (!reportContent) {
+      const aiReport = result?.report?.trim();
+      if (!aiReport) {
         throw new Error('No UI analysis report could be generated. Please check your inputs and try again.');
       }
+      const analyzedPages = appInputMode === 'screenshot' ? screenshots.length
+        : appInputMode === 'video' ? activeVideoFrames.length
+        : appInputMode === 'doc' ? appDocs.length : 1;
+      const reportContent = syncUiReportIssues(aiReport, analyzedPages, !!checkColorContrast);
 
       const creditDeduction = await deductProjectCredits(
         project.id,
@@ -6206,6 +6271,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         originalImage: string;
         issueHighlightedImage: string;
         issueHighlightedCount: number;
+        issueIncludesUi?: boolean;
         visualDefectsImage: string;
         visualDefectsCount: number;
         activeMode?: 'issues' | 'visual_defects';
@@ -6219,7 +6285,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
           const pageDefects = extractPageSpecificDefects(reportContent, i, pageTitle, totalScreens, 'ui', false);
 
           const issueRes = checkColorContrast
-            ? await generateIssueHighlightedScreenshot(src, pageTitle, pageDefects.contrastIssues, i, false)
+            ? await generateIssueHighlightedScreenshot(src, pageTitle, pageDefects.contrastIssues, i, false, pageDefects.visualDefects)
             : await generateVisualDefectsAuditScreenshot(src, pageTitle, pageDefects.visualDefects, i, false);
           const visualRes = await generateVisualDefectsAuditScreenshot(src, pageTitle, pageDefects.visualDefects, i, false);
 
@@ -6231,6 +6297,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
             issueHighlightedCount: issueRes.issuesCount,
             visualDefectsImage: visualRes.highlightedUrl,
             visualDefectsCount: visualRes.issuesCount,
+            issueIncludesUi: !!checkColorContrast,
             activeMode: checkColorContrast ? 'issues' : 'visual_defects'
           });
         }
@@ -6242,7 +6309,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
           const pageDefects = extractPageSpecificDefects(reportContent, i, pageTitle, totalFrames, 'ui', false);
 
           const issueRes = checkColorContrast
-            ? await generateIssueHighlightedScreenshot(vf.image, pageTitle, pageDefects.contrastIssues, i, false)
+            ? await generateIssueHighlightedScreenshot(vf.image, pageTitle, pageDefects.contrastIssues, i, false, pageDefects.visualDefects)
             : await generateVisualDefectsAuditScreenshot(vf.image, pageTitle, pageDefects.visualDefects, i, false);
           const visualRes = await generateVisualDefectsAuditScreenshot(vf.image, pageTitle, pageDefects.visualDefects, i, false);
 
@@ -6254,6 +6321,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
             issueHighlightedCount: issueRes.issuesCount,
             visualDefectsImage: visualRes.highlightedUrl,
             visualDefectsCount: visualRes.issuesCount,
+            issueIncludesUi: !!checkColorContrast,
             activeMode: checkColorContrast ? 'issues' : 'visual_defects'
           });
         }
@@ -6266,7 +6334,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
           const pageDefects = extractPageSpecificDefects(reportContent, i, pageTitle, totalDocs, 'ui', false);
 
           const issueRes = checkColorContrast
-            ? await generateIssueHighlightedScreenshot(docOriginal, pageTitle, pageDefects.contrastIssues, i, false)
+            ? await generateIssueHighlightedScreenshot(docOriginal, pageTitle, pageDefects.contrastIssues, i, false, pageDefects.visualDefects)
             : await generateVisualDefectsAuditScreenshot(docOriginal, pageTitle, pageDefects.visualDefects, i, false);
           const visualRes = await generateVisualDefectsAuditScreenshot(docOriginal, pageTitle, pageDefects.visualDefects, i, false);
 
@@ -6278,6 +6346,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
             issueHighlightedCount: issueRes.issuesCount,
             visualDefectsImage: visualRes.highlightedUrl,
             visualDefectsCount: visualRes.issuesCount,
+            issueIncludesUi: !!checkColorContrast,
             activeMode: checkColorContrast ? 'issues' : 'visual_defects'
           });
         }
@@ -6287,7 +6356,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         const pageDefects = extractPageSpecificDefects(reportContent, 0, pageTitle, 1, 'ui', false);
 
         const issueRes = checkColorContrast
-          ? await generateIssueHighlightedScreenshot(urlOriginal, pageTitle, pageDefects.contrastIssues, 0, false)
+          ? await generateIssueHighlightedScreenshot(urlOriginal, pageTitle, pageDefects.contrastIssues, 0, false, pageDefects.visualDefects)
           : await generateVisualDefectsAuditScreenshot(urlOriginal, pageTitle, pageDefects.visualDefects, 0, false);
         const visualRes = await generateVisualDefectsAuditScreenshot(urlOriginal, pageTitle, pageDefects.visualDefects, 0, false);
 
@@ -6299,7 +6368,8 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
           issueHighlightedCount: issueRes.issuesCount,
           visualDefectsImage: visualRes.highlightedUrl,
           visualDefectsCount: visualRes.issuesCount,
-          activeMode: checkColorContrast ? 'issues' : 'visual_defects'
+          issueIncludesUi: !!checkColorContrast,
+            activeMode: checkColorContrast ? 'issues' : 'visual_defects'
         });
       }
 
@@ -6580,9 +6650,8 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         if (!activeFigmaCapturedData || activeFigmaCapturedData.url !== figmaUrl.trim() || !activeFigmaCapturedData.screenshot) {
           activeFigmaCapturedData = await captureFigmaUrl(figmaUrl.trim());
         }
-        if (activeFigmaCapturedData?.screenshot) {
-          activeImages = [activeFigmaCapturedData.screenshot];
-        }
+        if (!activeFigmaCapturedData?.screenshot) throw new Error(FIGMA_PREVIEW_UNAVAILABLE);
+        activeImages = [activeFigmaCapturedData.screenshot];
       }
 
       const response = await performFigmaDesignReview(
@@ -6997,9 +7066,12 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         if (!activeFigmaCapturedData || activeFigmaCapturedData.url !== activeFigmaUrl || !activeFigmaCapturedData.screenshot) {
           activeFigmaCapturedData = await captureFigmaUrl(activeFigmaUrl);
         }
-        if (activeFigmaCapturedData?.screenshot) {
-          activeFigmaImages = [activeFigmaCapturedData.screenshot];
+        if (!activeFigmaCapturedData?.screenshot) {
+          setCompError(FIGMA_PREVIEW_UNAVAILABLE);
+          setIsComparing(false);
+          return;
         }
+        activeFigmaImages = [activeFigmaCapturedData.screenshot];
       }
     }
 
@@ -7315,7 +7387,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
     const targetFolder = folders.find(f => f.id === folderId);
     const targetName = targetFolder ? targetFolder.name : 'Folder';
 
-    // Collect all child IDs to permanently tombstone
+    // Everything in the folder is deleted with it
     const childReports = savedReports.filter(r => r.folderId === folderId);
     const childFigma = savedFigmaReviews.filter(f => f.folderId === folderId);
     const childComps = savedComparisonReports.filter(c => c.folderId === folderId);
@@ -7328,30 +7400,9 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
       ...childInputs.map(i => i.id)
     ];
 
-    const tombstones = [
-      folderId,
-      `folder-${folderId}`,
-      folderId.toLowerCase(),
-      `folder-${folderId.toLowerCase()}`,
-      targetName,
-      targetName.toLowerCase(),
-      `folder-${targetName.toLowerCase()}`,
-      ...childIds
-    ];
+    addDeletedIds([folderId, ...childIds], project.id);
 
-    // Record in in-memory & localStorage tombstones
-    addDeletedIds(tombstones, project.id);
-
-    // Call Firestore delete and backend delete endpoint
-    if (project?.id) {
-      deleteFolderFromFirestore(project.id, folderId).catch(err => console.warn('[deleteFolderFromFirestore]:', err));
-      try {
-        fetch(`/api/projects/${project.id}/folders/${folderId}`, { method: 'DELETE' }).catch(() => {});
-      } catch (e) {}
-    }
-
-    // Completely remove the folder and all its contents (reports, figma reviews, comparisons, inputs)
-    const updatedFolders = folders.filter(f => f.id !== folderId);
+    // Remove the folder's contents from this page's loaded copies
     const updatedReports = savedReports.filter(r => r.folderId !== folderId);
     const updatedFigma = savedFigmaReviews.filter(f => f.folderId !== folderId);
     const updatedComparisons = savedComparisonReports.filter(c => c.folderId !== folderId);
@@ -7363,36 +7414,6 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
     setHydratedComparisonReports(updatedComparisons);
     setHydratedInputs(updatedInputs);
 
-    const existingDeleted = Array.isArray(project.deletedItemIds) ? project.deletedItemIds : [];
-    const nextDeleted = Array.from(new Set([...existingDeleted, ...tombstones].filter(Boolean)));
-
-    // Clean local backup directly
-    try {
-      const localBackupStr = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (localBackupStr) {
-        const localBackup = JSON.parse(localBackupStr);
-        if (localBackup) {
-          localBackup.uiTestingFolders = updatedFolders;
-          localBackup.uiTestingReports = updatedReports;
-          localBackup.figmaDesignReviews = updatedFigma;
-          localBackup.uiComparisonReports = updatedComparisons;
-          localBackup.uiTestingInputs = updatedInputs;
-          localBackup.deletedItemIds = nextDeleted;
-          localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(localBackup));
-        }
-      }
-    } catch (e) {}
-
-    onUpdateProject({
-      ...project,
-      uiTestingFolders: updatedFolders,
-      uiTestingReports: updatedReports,
-      figmaDesignReviews: updatedFigma,
-      uiComparisonReports: updatedComparisons,
-      uiTestingInputs: updatedInputs,
-      deletedItemIds: nextDeleted
-    });
-
     if (selectedFolderId === folderId) {
       setSelectedFolderId('');
     }
@@ -7403,47 +7424,15 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
       setSelectedRepoItem(null);
     }
 
-    toast.success(`Folder "${targetName}" and all its contents were completely removed.`);
+    toast.success(`Folder "${targetName}" and its contents were deleted.`);
   };
 
   const executeDeleteItem = (type: 'input' | 'report' | 'figma' | 'comparison', id: string) => {
     addDeletedIds([id], project.id);
-    const existingDeleted = Array.isArray(project.deletedItemIds) ? project.deletedItemIds : [];
-    const nextDeleted = Array.from(new Set([...existingDeleted, id].filter(Boolean)));
-
-    if (type === 'input') {
-      const next = savedInputs.filter(i => i.id !== id);
-      setHydratedInputs(next);
-      onUpdateProject({
-        ...project,
-        uiTestingInputs: next,
-        deletedItemIds: nextDeleted
-      });
-    } else if (type === 'report') {
-      const next = savedReports.filter(r => r.id !== id);
-      setHydratedReports(next);
-      onUpdateProject({
-        ...project,
-        uiTestingReports: next,
-        deletedItemIds: nextDeleted
-      });
-    } else if (type === 'figma') {
-      const next = savedFigmaReviews.filter(f => f.id !== id);
-      setHydratedFigmaReviews(next);
-      onUpdateProject({
-        ...project,
-        figmaDesignReviews: next,
-        deletedItemIds: nextDeleted
-      });
-    } else {
-      const next = savedComparisonReports.filter(c => c.id !== id);
-      setHydratedComparisonReports(next);
-      onUpdateProject({
-        ...project,
-        uiComparisonReports: next,
-        deletedItemIds: nextDeleted
-      });
-    }
+    if (type === 'input') setHydratedInputs(savedInputs.filter(i => i.id !== id));
+    else if (type === 'report') setHydratedReports(savedReports.filter(r => r.id !== id));
+    else if (type === 'figma') setHydratedFigmaReviews(savedFigmaReviews.filter(f => f.id !== id));
+    else setHydratedComparisonReports(savedComparisonReports.filter(c => c.id !== id));
     toast.success('Item deleted successfully');
   };
 
@@ -8211,7 +8200,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                                     ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
                                     : 'bg-rose-50 text-rose-600 border-rose-100'
                               }`}>
-                                {itemMode === 'corrected' ? 'RESOLVED' : `${activeCount} ${itemMode === 'visual_defects' || !isReportWithContrast ? 'DEFECTS AUDITED' : 'CONTRAST ISSUES'}`}
+                                {itemMode === 'corrected' ? 'RESOLVED' : `${activeCount} ${itemMode === 'visual_defects' || !isReportWithContrast ? 'DEFECTS AUDITED' : (item.issueIncludesUi ? 'CONTRAST + UI ISSUES' : 'CONTRAST ISSUES')}`}
                               </span>
                             </div>
                           </div>
@@ -8775,8 +8764,8 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                             <span className="text-xs font-black text-slate-800 uppercase tracking-tight">
                               {figmaUrlCaptureData.pageTitle || 'Figma Reference Design'}
                             </span>
-                            <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full text-[9px] font-black uppercase tracking-wider">
-                              ● FIGMA LIVE CAPTURED
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider ${figmaUrlCaptureData.screenshot ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-700'}`}>
+                              {figmaUrlCaptureData.screenshot ? '● FIGMA LIVE CAPTURED' : 'NO DESIGN IMAGE'}
                             </span>
                           </div>
                           <p className="text-[10px] font-mono text-slate-400 truncate max-w-md">
@@ -8799,8 +8788,8 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                         <div className="relative group w-full md:w-56 h-32 rounded-xl overflow-hidden border border-slate-200 bg-slate-900 shrink-0">
                           <img 
                             src={figmaUrlCaptureData.screenshot} 
-                            alt="Figma Design Preview" 
-                            className="w-full h-full object-cover" 
+                            alt="Figma Design Preview"
+                            className="w-full h-full object-contain"
                           />
                           <div className="absolute inset-0 bg-slate-900/60 opacity-0 group-hover:opacity-100 transition-all flex items-center justify-center">
                             <button
@@ -8816,7 +8805,9 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                             </button>
                           </div>
                         </div>
-                      ) : null}
+                      ) : (
+                        <p className="w-full md:w-56 shrink-0 text-xs font-bold text-rose-600">{FIGMA_PREVIEW_UNAVAILABLE}</p>
+                      )}
 
                       {figmaUrlCaptureData.figmaEmbedUrl && (
                         <div className="w-full h-48 rounded-xl overflow-hidden border border-slate-200">
@@ -10953,7 +10944,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                     </button>
                     <button
                       onClick={() => {
-                        const content = selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport;
+                        const content = replaceTrimMarker((selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport) || '');
                         downloadDocx(content, `${selectedRepoItem.item.name.replace(/\s+/g, '_')}_Report.docx`);
                       }}
                       className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all border border-slate-700"
@@ -11043,7 +11034,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                       {!isEditingRepoItem && (
                         <button
                           onClick={() => {
-                            const content = selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport;
+                            const content = replaceTrimMarker((selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport) || '');
                             downloadDocx(content, `${selectedRepoItem.item.name.replace(/\s+/g, '_')}_Report.docx`);
                           }}
                           className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[9px] font-bold uppercase flex items-center gap-1"
@@ -11063,7 +11054,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                     ) : (
                       <div className="markdown-dark text-slate-200 text-sm leading-relaxed overflow-x-auto">
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport}
+                          {replaceTrimMarker((selectedRepoItem.type === 'report' ? selectedRepoItem.item.report : selectedRepoItem.type === 'figma' ? selectedRepoItem.item.analysisReport : selectedRepoItem.item.comparisonReport) || '')}
                         </ReactMarkdown>
                       </div>
                     )}
@@ -11102,7 +11093,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                       ) : (
                         <div className="markdown-dark text-slate-200 text-sm leading-relaxed overflow-x-auto">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {selectedRepoItem.item.correctedReport || selectedRepoItem.item.resolutionGuide}
+                            {replaceTrimMarker(selectedRepoItem.item.correctedReport || selectedRepoItem.item.resolutionGuide || '')}
                           </ReactMarkdown>
                         </div>
                       )}

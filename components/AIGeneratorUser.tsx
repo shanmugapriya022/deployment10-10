@@ -41,6 +41,7 @@ import { formatAcceptanceCriteria } from '../services/apiUtils';
 import { JiraUserStoryExportModal } from './JiraUserStoryExportModal';
 import { generateUserStoriesFromDoc, extractRequestedUserStoryCount, isNonFunctionalMetadataTitle } from '../geminiService';
 import { parseDocumentFile } from '../utils/docParser';
+import { isUnreadableDocumentError } from '../utils/documentReadability';
 import { ScreenshotUploader, ScreenshotFile } from './ScreenshotUploader';
 import { ScreenshotGallery } from './ScreenshotGallery';
 import { calculateCapacityAndEstimates, getProjectCreditSummary } from '../services/tokenConsumptionService';
@@ -56,11 +57,10 @@ import {
   saveStoriesBatchToFirestore,
   loadFolderDataFromFirestore,
   loadAllProjectFoldersAndStories,
-  deleteFolderFromFirestore,
-  deleteStoryFromFirestore,
   removeStoryFromFolderInFirestore,
   renameFolderInFirestore
 } from '../services/folderPersistenceService';
+import { nextStoryEditTime } from '../utils/userStoryEdits';
 
 interface AIGeneratorUserProps {
   project: Project;
@@ -521,6 +521,13 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
         try {
           extractedDocText = await parseDocumentFile(selectedFile);
         } catch (docErr) {
+          // Never generate from a corrupted document: the AI would invent content.
+          if (isUnreadableDocumentError(docErr)) {
+            toast.dismiss('ai-gen');
+            toast.error((docErr as Error).message);
+            setIsGenerating(false);
+            return;
+          }
           console.warn("Client parseDocumentFile notice:", docErr);
         }
         // Always try to load base64 content for downloadability if file is under 6MB
@@ -892,52 +899,6 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
     }
     addDeletedIds(idsToDelete, project.id);
 
-    // Also delete from Firestore subcollections asynchronously
-    if (isFolder) {
-      deleteFolderFromFirestore(project.id, storyId).catch(err => console.warn('Folder subcollection delete notice:', err));
-    } else {
-      deleteStoryFromFirestore(project.id, targetStory?.folderId, storyId).catch(err => console.warn('Story subcollection delete notice:', err));
-    }
-
-    try {
-      const localBackupStr = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (localBackupStr) {
-        const localBackup = JSON.parse(localBackupStr);
-        if (localBackup && Array.isArray(localBackup.userStories)) {
-          localBackup.userStories = localBackup.userStories.filter((s: any) => !idsToDelete.includes(s.id));
-          localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(localBackup));
-        }
-      }
-    } catch (e) {}
-
-    let updatedStories: UserStory[];
-    if (isFolder) {
-      // If deleting a folder, permanently delete the folder itself and all its member stories
-      const memberIds = targetStory?.memberStoryIds || [];
-      updatedStories = activeStoriesList.filter(s => s.id !== storyId && !memberIds.includes(s.id));
-    } else {
-      // Otherwise just delete this user story
-      updatedStories = activeStoriesList.filter(s => s.id !== storyId);
-      // Also remove it from any folder reference lists and persist updated folder
-      updatedStories = updatedStories.map(s => {
-        if (s.storyId === 'USERSTORY_FOLDER' && s.memberStoryIds?.includes(storyId)) {
-          const cleanFolder = {
-            ...s,
-            memberStoryIds: s.memberStoryIds.filter(id => id !== storyId)
-          };
-          saveFolderToFirestore(project.id, cleanFolder).catch(() => {});
-          return cleanFolder;
-        }
-        return s;
-      });
-    }
-
-    const updatedProject = {
-      ...project,
-      userStories: updatedStories
-    };
-
-    onUpdateProject(updatedProject);
     if (selectedStory?.id === storyId || (isFolder && targetStory?.memberStoryIds?.includes(selectedStory?.id || ''))) {
       closeStoryDetails();
     } else {
@@ -958,7 +919,7 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
     }
 
     setDeleteTargetId(null);
-    toast.success(isFolder ? 'Folder deleted permanently' : 'User story deleted successfully');
+    toast.success(isFolder ? 'Folder deleted' : 'User story deleted successfully');
     
     await logActivity(
       user.email,
@@ -999,12 +960,17 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
       summary: formSummary.trim(),
       description: formDescription.trim(),
       acceptanceCriteria: formatAcceptanceCriteria(formAcceptanceCriteria.trim()),
-      createdAt: editingStory ? editingStory.createdAt : new Date().toISOString()
+      createdAt: editingStory ? editingStory.createdAt : new Date().toISOString(),
+      contentUpdatedAt: nextStoryEditTime(editingStory)
     };
 
     let updatedStories: UserStory[];
     if (editingStory) {
-      updatedStories = activeStoriesList.map(s => s.id === editingStory.id ? savedStory : s);
+      // A story edited right after generation may not be in this page's
+      // project copy yet; keep the edit instead of dropping it.
+      updatedStories = activeStoriesList.some(s => s.id === editingStory.id)
+        ? activeStoriesList.map(s => s.id === editingStory.id ? savedStory : s)
+        : [savedStory, ...activeStoriesList];
     } else {
       updatedStories = [...activeStoriesList, savedStory];
     }
@@ -1032,6 +998,11 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
       toast.warning('Story updated on this device, but could not queue cloud sync.');
     }
     toast.success(editingStory ? 'User story updated successfully' : 'User story created manually');
+
+    // These lists hold their own copies of newly generated stories.
+    const withSavedStory = (stories: UserStory[]) => stories.map(s => s.id === savedStory.id ? savedStory : s);
+    setNewlyGeneratedStories(withSavedStory);
+    setStoriesBeingSaved(withSavedStory);
 
     if (selectedStory?.id === savedStory.id) {
       setSelectedStory(savedStory);
@@ -1582,47 +1553,8 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
   // Delete a subfolder and restore its stories to parent folder
   const handleDeleteSubfolder = (subfolder: UserStory, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    // Its stories are shown in the parent folder while the subfolder is deleted.
     addDeletedIds([subfolder.id], project.id);
-
-    try {
-      const localBackupStr = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (localBackupStr) {
-        const localBackup = JSON.parse(localBackupStr);
-        if (localBackup && Array.isArray(localBackup.userStories)) {
-          localBackup.userStories = localBackup.userStories.filter((s: any) => s.id !== subfolder.id);
-          localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(localBackup));
-        }
-      }
-    } catch (e) {}
-
-    const memberIds = subfolder.memberStoryIds || [];
-    const parentId = subfolder.parentFolderId;
-
-    for (const mId of memberIds) {
-      removeStoryFromFolderInFirestore(project.id, subfolder.id, mId, parentId || '').catch(() => {});
-    }
-
-    const updatedStories = activeStoriesList
-      .filter(s => s.id !== subfolder.id)
-      .map(s => {
-        if (s.id === parentId) {
-          return {
-            ...s,
-            memberStoryIds: (s.memberStoryIds || []).filter(id => id !== subfolder.id)
-          };
-        }
-        if (memberIds.includes(s.id)) {
-          return {
-            ...s,
-            folderId: parentId || '',
-            parentFolderId: parentId || '',
-            isRemovedFromIndividual: Boolean(parentId)
-          };
-        }
-        return s;
-      });
-
-    onUpdateProject({ ...project, userStories: updatedStories });
     toast.success(`Subfolder "${subfolder.summary}" deleted and stories restored to parent folder.`);
   };
 
@@ -1777,20 +1709,6 @@ const AIGeneratorUser: React.FC<AIGeneratorUserProps> = ({ project, user, onUpda
   const performBulkDelete = async () => {
     const selectedIds = Array.from(selectedStoryIds);
     addDeletedIds(selectedIds, project.id);
-
-    try {
-      const localBackupStr = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (localBackupStr) {
-        const localBackup = JSON.parse(localBackupStr);
-        if (localBackup && Array.isArray(localBackup.userStories)) {
-          localBackup.userStories = localBackup.userStories.filter((s: any) => !selectedStoryIds.has(s.id));
-          localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(localBackup));
-        }
-      }
-    } catch (e) {}
-
-    const updatedStories = activeStoriesList.filter(s => !selectedStoryIds.has(s.id));
-    onUpdateProject({ ...project, userStories: updatedStories });
     const countDeleted = selectedStoryIds.size;
     setSelectedStoryIds(new Set());
     setShowBulkDeleteConfirm(false);

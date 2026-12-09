@@ -58,7 +58,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { deductProjectCredits, deductExportCredits, canPerformAction } from '../services/creditService';
-import { checkAiGenerationPermission, addTokenLog } from '../services/tokenConsumptionService';
+import { addTokenLog } from '../services/tokenConsumptionService';
 import { downloadExcel, downloadCsv } from '../utils/exportUtils';
 import { loadXlsxWorkbook, parseCsvRows, rowsToJson, worksheetToJson } from '../utils/spreadsheetUtils';
 import { 
@@ -79,8 +79,15 @@ import {
 } from '../types';
 import { VideoInputUploader, VideoWalkthroughData } from './VideoInputUploader';
 import { FolderVideoPlayer } from './FolderVideoPlayer';
-import { uploadAndPersistVideo } from '../services/artifactStorage';
+import { uploadAndPersistVideo, persistImageArtifact } from '../services/artifactStorage';
+import { appendGeneratedCases } from '../utils/generatedCaseAppend';
+import { validateAppUrlFormat, type AppUrlCheckResult } from '../utils/appUrlCheck';
+import { orderTestCasesNaturally } from '../utils/testCaseOrder';
+import { waitForCloudSync } from '../utils/cloudSync';
+import { pollDocumentJob } from '../utils/documentJobPoll';
+import { insertRefineText, REFINE_INSTRUCTIONS_LIMIT } from '../utils/refineText';
 import { ScreenshotUploader, ScreenshotFile } from './ScreenshotUploader';
+import { ScreenshotGallery } from './ScreenshotGallery';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { generateTestCasesFromScenario, analyzeTestCaseInstructions } from '../geminiService';
 import {
@@ -96,7 +103,6 @@ import {
 import { RequestedFieldsView } from './RequestedFieldsView';
 import { logActivity } from '../services/activityService';
 import { addDeletedIds, getDeletedIds, getAiTestCasesWithScenario, saveScenariosToFirestore } from '../services/projectService';
-import { deleteFolderFromFirestore } from '../services/folderPersistenceService';
 import { JiraBugModal } from './JiraBugModal';
 import { createVideoFramesThumbnails } from '../utils/videoExtractor';
 import { generateUniqueFolderId } from '../utils/idGenerator';
@@ -160,6 +166,196 @@ export const renderStepWithFrameTags = (
   return parts.length > 0 ? <>{parts}</> : masked;
 };
 
+// Script Generator's own automation folders (legacy ones have no type and no
+// platform). Record & Play flow/script folders carry a type or platform.
+const isScriptGeneratorAutomationFolder = (folder: { type?: string; platform?: string }) =>
+  folder.type === 'script_generator' || (!folder.type && !folder.platform);
+
+/**
+ * Draws an image file onto a canvas no larger than maxDim and returns a data
+ * URL. Returns '' when the browser cannot decode it, so the caller can fall back.
+ */
+const downscaleImageFile = (file: File, maxDim: number, quality: number): Promise<string> =>
+  new Promise(resolve => {
+    if (typeof document === 'undefined' || /svg/i.test(file.type)) {
+      resolve('');
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    const finish = (value: string) => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(value);
+    };
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        canvas.height = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return finish('');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const keepPng = /png|gif/i.test(file.type) && file.size < 400 * 1024;
+        const dataUrl = canvas.toDataURL(keepPng ? 'image/png' : 'image/jpeg', quality);
+        canvas.width = 0;
+        canvas.height = 0;
+        finish(dataUrl);
+      } catch {
+        finish('');
+      }
+    };
+    img.onerror = () => finish('');
+    img.src = objectUrl;
+  });
+
+/**
+ * Checks an App URL before generation: format in the browser, reachability on
+ * the server. Returns the normalized URL, or null with a user-facing message.
+ * If the check itself cannot run (offline API), generation is not blocked.
+ */
+const verifyAppUrlBeforeGeneration = async (rawUrl: string): Promise<{ url: string | null; error?: string }> => {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { url: '' };
+  const format = validateAppUrlFormat(trimmed);
+  if (!format.ok) return { url: null, error: format.error };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    const response = await fetch('/api/check-app-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: format.normalizedUrl }),
+      signal: controller.signal
+    }).finally(() => clearTimeout(timer));
+    if (!response.ok) return { url: format.normalizedUrl };
+    const result = await response.json() as AppUrlCheckResult;
+    if (!result.ok) return { url: null, error: result.error || 'The application URL could not be reached.' };
+    return { url: result.normalizedUrl || format.normalizedUrl };
+  } catch {
+    return { url: format.normalizedUrl };
+  }
+};
+
+/**
+ * Captures a screenshot and visible elements of the App URL. Bounded so a slow
+ * or hanging site cannot keep test case generation loading indefinitely; on
+ * timeout, generation continues without the live capture.
+ */
+const captureAppUrlUi = async (url: string, timeoutMs = 45000): Promise<any> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch('/api/capture-url-ui', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: controller.signal
+    });
+    return await response.json();
+  } catch (err: any) {
+    console.warn('[AI Test Cases] Live URL capture skipped:', err?.name === 'AbortError' ? `no response within ${timeoutMs / 1000}s` : err?.message || err);
+    return { success: false };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Maps an AI or document intent value to the stored TestIntent. */
+const toTestIntent = (value: unknown, fallback: unknown = ''): TestIntent => {
+  const raw = String(value || fallback || '').toLowerCase();
+  if (raw.startsWith('neg')) return TestIntent.NEGATIVE;
+  if (raw.startsWith('edge') || raw.includes('boundary')) return TestIntent.EDGE;
+  return TestIntent.POSITIVE;
+};
+
+/** Positive / Negative / Edge label shown on every generated case. */
+const TestIntentBadge: React.FC<{ intent?: string }> = ({ intent }) => {
+  const value = toTestIntent(intent);
+  const styles = value === TestIntent.NEGATIVE
+    ? 'bg-rose-50 text-rose-700 border border-rose-200'
+    : value === TestIntent.EDGE
+      ? 'bg-violet-50 text-violet-700 border border-violet-200'
+      : 'bg-emerald-50 text-emerald-700 border border-emerald-200';
+  return (
+    <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase shrink-0 ${styles}`} title={`${value} test case`}>
+      {value}
+    </span>
+  );
+};
+
+/**
+ * Asks the server whether the captured App URL page and the requirement
+ * document describe the same product. Null when the check could not run.
+ */
+const checkUrlMatchesDocument = async (
+  url: string,
+  metadata: { title?: string; headings?: string[]; buttons?: string[]; inputs?: string[]; textSnippets?: string[] },
+  doc: { name: string; content?: string; fileId?: string }
+): Promise<{ mismatch: boolean; reason?: string } | null> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+  try {
+    const durable = String(doc.content || '').startsWith('[Durable file on server:');
+    const response = await fetch('/api/ai/testcases/check-url-doc-match', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileId: doc.fileId,
+        fileName: doc.name,
+        docText: durable ? '' : String(doc.content || '').slice(0, 12000),
+        page: { url, ...metadata }
+      }),
+      signal: controller.signal
+    });
+    const data = await response.json();
+    return data?.success ? { mismatch: Boolean(data.mismatch), reason: data.reason } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** The displayable image source of an attached screenshot. */
+const screenshotToImageSource = (s: ScreenshotFile): string => {
+  if (s.previewUrl) return s.previewUrl;
+  if (!s.data) return '';
+  return s.data.startsWith('data:') || s.data.startsWith('http') ? s.data : `data:${s.mimeType || 'image/png'};base64,${s.data}`;
+};
+
+const withTimeoutFallback = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  new Promise(resolve => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise.then(
+      value => { clearTimeout(timer); resolve(value); },
+      () => { clearTimeout(timer); resolve(fallback); }
+    );
+  });
+
+/**
+ * Stores the screenshot inputs of a generation so the saved folder can show
+ * them like its walkthrough video. Each image is uploaded to durable storage;
+ * when that is unavailable a compressed copy is kept instead, small enough for
+ * the folder's Firestore document.
+ */
+const persistInputScreenshots = async (images: string[], projectId: string, folderId: string): Promise<string[]> => {
+  const results = await Promise.all(images.slice(0, 10).map(async (image, index) => {
+    if (!image) return '';
+    if (/^https?:\/\//.test(image) || image.startsWith('/')) return image;
+    const compact = await withTimeoutFallback(compressImage(image, 1024, 1024, 0.7), 4000, image);
+    const stored = await withTimeoutFallback(
+      persistImageArtifact(`tc_input_${folderId}_${Date.now()}_${index}`, compact, { projectId, folderId, category: 'ai_test_case_input' }),
+      20000,
+      ''
+    );
+    if (stored && !stored.startsWith('ui_screenshot_id:')) return stored;
+    // Inline fallback: keep the folder document well under Firestore's 1 MiB limit.
+    return withTimeoutFallback(compressImage(compact, 480, 480, 0.5), 4000, '');
+  }));
+  return results.filter(Boolean);
+};
+
 interface TestCaseManagerProps {
   project: Project;
   user: User;
@@ -220,6 +416,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
   // Generation Context States
   const [defaultAppUrl, setDefaultAppUrl] = useState('');
+  const [appUrlError, setAppUrlError] = useState('');
   const [defaultUsername, setDefaultUsername] = useState('');
   const [defaultPassword, setDefaultPassword] = useState('');
   const [reqDocFile, setReqDocFile] = useState<{ name: string; content: string; size: number; fileId?: string } | null>(null);
@@ -345,6 +542,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       file?: File;
       videoBlob?: any;
     } | null;
+    /** Screenshot inputs used for this generation (data URLs or stored URLs). */
+    inputScreenshots?: string[];
   } | null>(null);
   const [isSavingGeneratedCases, setIsSavingGeneratedCases] = useState<boolean>(false);
 
@@ -603,9 +802,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   // Script Generator folders list (derived from automationFolders, script_generator scenario folders, and test cases)
   const scriptGeneratorFolders = useMemo(() => {
     const foldersMap = new Map<string, { id: string; name: string; count: number }>();
+    const deletedFolderIds = getDeletedIds(project.id);
 
-    // 1. From project.automationFolders
-    (project.automationFolders || []).filter(f => !f.isImported).forEach(f => {
+    // 1. From project.automationFolders: only Script Generator folders. Record &
+    // Play flow/script folders and deleted folders must never be offered here;
+    // approving into them hides the cases (deleted) or damages R&P folders.
+    (project.automationFolders || []).filter(f => !f.isImported && isScriptGeneratorAutomationFolder(f) && !deletedFolderIds.has(f.id)).forEach(f => {
       if (f.name && f.name.trim()) {
         foldersMap.set(f.name.trim().toLowerCase(), {
           id: f.id || `folder-${f.name.trim().toLowerCase().replace(/\s+/g, '-')}`,
@@ -617,7 +819,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
     // 2. From project.scenarios where folderType === 'script_generator' or scenarioId === 'SCRIPT_GENERATOR_FOLDER'
     (project.scenarios || []).forEach(s => {
-      if ((s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') && s.title) {
+      if ((s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') && s.title && !deletedFolderIds.has(s.id)) {
         const key = s.title.trim().toLowerCase();
         const existing = foldersMap.get(key);
         const count = (s.testCases || []).length;
@@ -636,7 +838,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     // 3. From test cases that have scriptGeneratorFolderName
     (project.scenarios || []).forEach(s => {
       (s.testCases || []).forEach(tc => {
-        if (tc.scriptGeneratorFolderName && tc.scriptGeneratorFolderName.trim()) {
+        if (tc.scriptGeneratorFolderName && tc.scriptGeneratorFolderName.trim() && !(tc.scriptGeneratorFolderId && deletedFolderIds.has(tc.scriptGeneratorFolderId))) {
           const key = tc.scriptGeneratorFolderName.trim().toLowerCase();
           const existing = foldersMap.get(key);
           if (existing) {
@@ -661,7 +863,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       seenIds.add(fid);
       return { ...f, id: fid };
     });
-  }, [project.automationFolders, project.scenarios]);
+  }, [project.id, project.automationFolders, project.scenarios]);
 
   // Set of all test case IDs and testCaseIds currently saved inside any test case folder
   const folderTestCaseIds = useMemo(() => {
@@ -1607,6 +1809,16 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     const selectedCases: TestCase[] = [];
     const seenIds = new Set<string>();
 
+    // Folder cases first, in the order the folders show them.
+    allFolderCases.forEach(testCase => {
+      if (
+        (selectedIds.has(testCase.id) || (testCase.testCaseId && selectedIds.has(testCase.testCaseId))) &&
+        !seenIds.has(testCase.id)
+      ) {
+        seenIds.add(testCase.id);
+        selectedCases.push(testCase);
+      }
+    });
     (project.scenarios || []).forEach(scen => {
       const isFolderSelected = selectedIds.has(scen.id) || selectedIds.has(`TC-${scen.id}`);
       (scen.testCases || []).forEach(tc => {
@@ -1616,15 +1828,6 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           selectedCases.push(tc);
         }
       });
-    });
-    allFolderCases.forEach(testCase => {
-      if (
-        (selectedIds.has(testCase.id) || (testCase.testCaseId && selectedIds.has(testCase.testCaseId))) &&
-        !seenIds.has(testCase.id)
-      ) {
-        seenIds.add(testCase.id);
-        selectedCases.push(testCase);
-      }
     });
 
     if (selectedCases.length === 0) {
@@ -1650,7 +1853,10 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   // Confirm Approval and Assign / Link Test Cases into Script Generator Folder
   const handleConfirmApproveToScriptGenerator = async () => {
     if (!approveScriptModal) return;
-    const { testCases, folderMode, selectedFolderId, selectedFolderName, newFolderName, newFolderDescription } = approveScriptModal;
+    const { folderMode, selectedFolderId, selectedFolderName, newFolderName, newFolderDescription } = approveScriptModal;
+    // Script Generator lists folder cases in stored order: store them in
+    // natural test case ID order, not in the order they were collected.
+    const testCases = orderTestCasesNaturally(approveScriptModal.testCases || []);
 
     if (!testCases || testCases.length === 0) {
       toast.error('No test cases selected for approval');
@@ -1660,6 +1866,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
     let finalFolderId = '';
     let finalFolderName = '';
+    // Deleted folders stay in the project data but are hidden everywhere; a
+    // folder reused from them makes the approved cases invisible in Script Generator.
+    const deletedFolderIds = getDeletedIds(project.id);
 
     if (folderMode === 'new') {
       const trimmedName = newFolderName.trim();
@@ -1668,9 +1877,11 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         return;
       }
       finalFolderName = trimmedName;
-      // Check if folder with this name already exists in automationFolders
+      // Reuse only a live Script Generator folder with this name
       const existingInAutomation = (project.automationFolders || []).find(
-        f => f.name.trim().toLowerCase() === trimmedName.toLowerCase()
+        f => f.name.trim().toLowerCase() === trimmedName.toLowerCase() &&
+          isScriptGeneratorAutomationFolder(f) &&
+          !deletedFolderIds.has(f.id)
       );
       finalFolderId = existingInAutomation ? existingInAutomation.id : generateUniqueFolderId('sg-folder');
     } else {
@@ -1688,6 +1899,19 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         finalFolderId = selectedFolderId || generateUniqueFolderId('sg-folder');
         finalFolderName = selectedFolderName || 'General Scripts';
       }
+    }
+
+    // Resolve the destination before tagging cases with it: prefer a live
+    // Script Generator folder with this ID or name; never use a deleted ID.
+    const liveSgFolder = (project.scenarios || []).find(s =>
+      (s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') &&
+      !deletedFolderIds.has(s.id) &&
+      (s.id === finalFolderId || (s.title || '').trim().toLowerCase() === finalFolderName.toLowerCase())
+    );
+    if (liveSgFolder) {
+      finalFolderId = liveSgFolder.id;
+    } else if (!finalFolderId || deletedFolderIds.has(finalFolderId)) {
+      finalFolderId = generateUniqueFolderId('sg-folder');
     }
 
     const approvingCaseIdSet = new Set(testCases.map(c => c.id));
@@ -1737,6 +1961,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     // 2. Ensure Script Generator folder exists in project.scenarios and contains the approved test cases
     const existingSgScenarioIndex = updatedScenarios.findIndex(
       s => (s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') &&
+           !deletedFolderIds.has(s.id) &&
            (s.id === finalFolderId || s.title.trim().toLowerCase() === finalFolderName.toLowerCase())
     );
 
@@ -1759,7 +1984,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       finalScenariosList[existingSgScenarioIndex] = {
         ...targetSgFolder,
         isApproved: true,
-        testCases: Array.from(mergedCasesMap.values()),
+        testCases: orderTestCasesNaturally(Array.from(mergedCasesMap.values())),
         saved: true
       };
     } else {
@@ -1792,6 +2017,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     // They must not appear under Script Generator -> Scripts automatically until a script is actually generated/saved.
     // Clean up any stale empty automationFolders entry with this name that had 0 scripts:
     let updatedAutomationFolders = (project.automationFolders || []).filter(f => {
+      // Only Script Generator folders are cleaned up here; Record & Play
+      // flow/script folders with the same name must never be removed.
+      if (!isScriptGeneratorAutomationFolder(f)) return true;
       const fName = (f.name || '').trim().toLowerCase();
       if (fName === finalFolderName.toLowerCase() || f.id === finalFolderId) {
         const hasScripts = (project.automationScripts || []).some(
@@ -1805,7 +2033,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     // De-duplicate any script_generator scenario folders by normalized title
     const seenSgTitles = new Set<string>();
     finalScenariosList = finalScenariosList.filter(s => {
-      if (s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') {
+      // Deleted (hidden) folders are left as they are and must not claim the
+      // title, or the live folder with the same name would be dropped here.
+      if ((s.folderType === 'script_generator' || s.scenarioId === 'SCRIPT_GENERATOR_FOLDER') && !deletedFolderIds.has(s.id)) {
         const norm = (s.title || '').trim().toLowerCase();
         if (seenSgTitles.has(norm)) return false;
         seenSgTitles.add(norm);
@@ -1814,20 +2044,29 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     });
 
     // De-duplicate automationFolders by normalized name
+    // Only among Script Generator folders: Record & Play web/mobile folders may
+    // legitimately share a name and must not be dropped by an approval.
     const seenAutoNames = new Set<string>();
     updatedAutomationFolders = updatedAutomationFolders.filter(f => {
+      if (!isScriptGeneratorAutomationFolder(f)) return true;
       const norm = (f.name || '').trim().toLowerCase();
       if (seenAutoNames.has(norm)) return false;
       seenAutoNames.add(norm);
       return true;
     });
 
-    // 4. Update project state
-    onUpdateProject({
-      ...project,
-      scenarios: finalScenariosList,
-      automationFolders: updatedAutomationFolders
-    });
+    // 4. Update project state. Wait for it: navigating first opened Script
+    // Generator on the old project, which does not contain the new folder yet.
+    try {
+      await onUpdateProject({
+        ...project,
+        scenarios: finalScenariosList,
+        automationFolders: updatedAutomationFolders
+      });
+    } catch (error: any) {
+      toast.error(`Approval could not be saved${error?.message ? `: ${error.message}` : ''}. Please try again.`);
+      return;
+    }
 
     // 5. Clean up selection and close modal
     setSelectedCaseIds(new Set());
@@ -1864,87 +2103,29 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     const idsToDelete = new Set([...selectedCaseIds, ...selectedScenarioIds]);
     const tombstonesToAdd: string[] = Array.from(idsToDelete);
 
-    const updatedScenarios = (project.scenarios || []).map(scen => {
+    (project.scenarios || []).forEach(scen => {
       const isFolder = isAnyFolder(scen) ||
                        isTestCaseFolder(scen) ||
                        scen.scenarioId === 'SCENARIO_FOLDER' || 
                        scen.scenarioId === 'TESTCASE_FOLDER' || 
                        scen.scenarioId === 'MANUAL_FOLDER';
-
-      if (isFolder) {
-        const remainingDirectCases = (scen.testCases || []).filter(tc => !idsToDelete.has(tc.id));
-        return {
-          ...scen,
-          testCases: remainingDirectCases
-        };
-      } else {
-        const virtualCaseId = `TC-${scen.id}`;
-        const isVirtualDeleted = idsToDelete.has(virtualCaseId) || idsToDelete.has(scen.id);
-        const hadExplicitCases = scen.testCases && scen.testCases.length > 0;
-
-        if (hadExplicitCases) {
-          const remainingCases = (scen.testCases || []).filter(tc => !idsToDelete.has(tc.id));
-          if (remainingCases.length === 0 || isVirtualDeleted) {
-            tombstonesToAdd.push(scen.id, virtualCaseId);
-            return {
-              ...scen,
-              testCases: [],
-              isApproved: false,
-              isRemovedFromIndividual: true
-            };
-          }
-          return {
-            ...scen,
-            testCases: remainingCases
-          };
-        } else {
-          // No explicit test cases - scenario was represented by virtual case
-          if (isVirtualDeleted) {
-            tombstonesToAdd.push(scen.id, virtualCaseId);
-            return {
-              ...scen,
-              isApproved: false,
-              isRemovedFromIndividual: true
-            };
-          }
-          return scen;
-        }
+      if (isFolder) return;
+      // A scenario is deleted together with its last test case.
+      const virtualCaseId = `TC-${scen.id}`;
+      const isVirtualDeleted = idsToDelete.has(virtualCaseId) || idsToDelete.has(scen.id);
+      const cases = scen.testCases || [];
+      if (isVirtualDeleted || (cases.length > 0 && cases.every(tc => idsToDelete.has(tc.id)))) {
+        tombstonesToAdd.push(scen.id, virtualCaseId);
       }
-    });
-
-    // Clean up memberScenarioIds in folders if referenced scenarios were removed
-    const existingActiveScenarioIds = new Set(updatedScenarios.filter(s => !s.isRemovedFromIndividual && !idsToDelete.has(s.id)).map(s => s.id));
-    const finalScenarios = updatedScenarios.map(scen => {
-      if (scen.memberScenarioIds && scen.memberScenarioIds.length > 0) {
-        return {
-          ...scen,
-          memberScenarioIds: scen.memberScenarioIds.filter(id => existingActiveScenarioIds.has(id))
-        };
-      }
-      return scen;
     });
 
     const tombstoneSet = new Set(tombstonesToAdd.map(t => t.toLowerCase().trim()));
-    const remainingScripts = (project.automationScripts || []).filter(s => {
-      if (tombstoneSet.has(s.id.toLowerCase())) return false;
-      if (s.testCaseIds && s.testCaseIds.length > 0) {
-        const remaining = s.testCaseIds.filter(id => !tombstoneSet.has(id.toLowerCase().trim()));
-        if (remaining.length === 0) {
-          tombstonesToAdd.push(s.id);
-          return false;
-        }
-      }
-      return true;
+    (project.automationScripts || []).forEach(s => {
+      // A script is deleted when every test case it was made from is deleted.
+      if (s.testCaseIds?.length && s.testCaseIds.every(id => tombstoneSet.has(id.toLowerCase().trim()))) tombstonesToAdd.push(s.id);
     });
 
-    // Record all deleted IDs in tombstones
     addDeletedIds(tombstonesToAdd, project.id);
-
-    try {
-      localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify({ ...project, scenarios: finalScenarios, automationScripts: remainingScripts }));
-    } catch (e) {}
-
-    onUpdateProject({ ...project, scenarios: finalScenarios, automationScripts: remainingScripts });
     const count = bulkDeleteInfo.count;
     const label = bulkDeleteInfo.itemType;
     toast.success(`Deleted ${count} ${label}`);
@@ -2096,66 +2277,11 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       if (tc.id) tombstonesToAdd.push(tc.id);
     });
 
-    const tombstonesSet = new Set(tombstonesToAdd.map(id => id.trim().toLowerCase()));
-
-    // Automation scripts to delete if belonging directly to this folder
-    const remainingScripts = (project.automationScripts || []).filter(s => {
-      if (tombstonesSet.has(s.id.toLowerCase())) return false;
-      if (s.folderId && (tombstonesSet.has(s.folderId.toLowerCase()) || s.folderId === folderId)) return false;
-      return true;
+    // Scripts saved in this folder are deleted with it
+    (project.automationScripts || []).forEach(s => {
+      if (s.folderId === folderId) tombstonesToAdd.push(s.id);
     });
-
-    // Automation folders to delete
-    const remainingFolders = (project.automationFolders || []).filter(f => {
-      if (f.id === folderId || tombstonesSet.has(f.id.toLowerCase())) return false;
-      return true;
-    });
-
-    // Record tombstones to permanently prevent resurrection of this folder
     addDeletedIds(tombstonesToAdd, project.id);
-
-    if (project?.id) {
-      deleteFolderFromFirestore(project.id, folderId).catch(() => {});
-      try {
-        fetch(`/api/projects/${project.id}/folders/${folderId}`, { method: 'DELETE' }).catch(() => {});
-      } catch (e) {}
-    }
-
-    // Remove the folder only; keep member scenarios safe by un-associating their folderId
-    const updatedScenarios = (project.scenarios || [])
-      .filter(s => s.id !== folderId)
-      .map(s => {
-        if (s.folderId === folderId || s.testCaseFolderId === folderId) {
-          return { ...s, folderId: "", testCaseFolderId: "", isRemovedFromIndividual: false };
-        }
-        return s;
-      });
-
-    const existingDeleted = Array.isArray(project.deletedItemIds) ? project.deletedItemIds : [];
-    const nextDeleted = Array.from(new Set([...existingDeleted, ...tombstonesToAdd].filter(Boolean)));
-
-    // Clean local backup directly
-    try {
-      const localBackupStr = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-      if (localBackupStr) {
-        const localBackup = JSON.parse(localBackupStr);
-        if (localBackup) {
-          localBackup.scenarios = updatedScenarios;
-          localBackup.automationScripts = remainingScripts;
-          localBackup.automationFolders = remainingFolders;
-          localBackup.deletedItemIds = nextDeleted;
-          localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(localBackup));
-        }
-      }
-    } catch (e) {}
-
-    onUpdateProject({
-      ...project,
-      scenarios: updatedScenarios,
-      automationScripts: remainingScripts,
-      automationFolders: remainingFolders,
-      deletedItemIds: nextDeleted
-    });
     toast.success(`Folder "${target?.title || 'Folder'}" deleted`);
     setDeleteFolderTarget(null);
     if (selectedScenarioId === folderId) {
@@ -2441,96 +2567,69 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   };
 
   // Paste Screenshot Handler
+  // Clipboard button: read the image and hand it to the same pipeline as an
+  // upload (size limits, 10-image cap, compression). Pasting full-resolution
+  // images straight into state could exhaust tab memory ("Aw, Snap!").
   const handlePasteScreenshot = async () => {
-    let pastedAny = false;
+    const dataUrlToFile = async (dataUrl: string): Promise<File | null> => {
+      try {
+        const blob = await (await fetch(dataUrl)).blob();
+        if (!blob.type.startsWith('image/')) return null;
+        return new File([blob], `pasted-image-${Date.now()}.${blob.type.split('/')[1] || 'png'}`, { type: blob.type });
+      } catch {
+        return null;
+      }
+    };
 
-    // 1. Attempt direct async clipboard.read() (Image Blob)
+    // 1. Async clipboard API (image blob, or an image embedded in copied HTML)
     try {
       if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
         const clipboardItems = await navigator.clipboard.read();
+        const files: File[] = [];
         for (const item of clipboardItems) {
           const imageType = item.types.find(type => type.startsWith('image/'));
           if (imageType) {
             const blob = await item.getType(imageType);
-            const reader = new FileReader();
-            reader.onload = () => {
-              const dataUrl = reader.result as string;
-              const newScreenshot: ScreenshotFile = {
-                id: Math.random().toString(36).substr(2, 9),
-                name: `pasted-image-${Date.now()}.${imageType.split('/')[1] || 'png'}`,
-                data: '',
-                mimeType: imageType,
-                previewUrl: dataUrl,
-                size: blob.size
-              };
-              setScreenshots(prev => [...prev, newScreenshot]);
-              setVisualInputMode('screenshots');
-              toast.success('Screenshot pasted from clipboard!');
-            };
-            reader.readAsDataURL(blob);
-            pastedAny = true;
-            return;
+            files.push(new File([blob], `pasted-image-${Date.now()}-${files.length}.${imageType.split('/')[1] || 'png'}`, { type: imageType }));
+            continue;
           }
-
-          // Check if HTML clipboard data contains an embedded image
           if (item.types.includes('text/html')) {
             try {
-              const htmlBlob = await item.getType('text/html');
-              const htmlText = await htmlBlob.text();
-              const imgMatch = htmlText.match(/<img[^>]+src=["']([^"']+)["']/i);
-              if (imgMatch && imgMatch[1]) {
-                const src = imgMatch[1];
-                if (src.startsWith('data:image/')) {
-                  const mimeType = src.substring(5, src.indexOf(';')) || 'image/png';
-                  setScreenshots(prev => [...prev, {
-                    id: Math.random().toString(36).substr(2, 9),
-                    name: `pasted-image-${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-                    data: '',
-                    mimeType,
-                    previewUrl: src,
-                    size: Math.round(src.length * 0.75)
-                  }]);
-                  setVisualInputMode('screenshots');
-                  toast.success('Screenshot pasted from clipboard!');
-                  pastedAny = true;
-                  return;
-                }
-              }
+              const htmlText = await (await item.getType('text/html')).text();
+              const src = htmlText.match(/<img[^>]+src=["'](data:image\/[^"']+)["']/i)?.[1];
+              const file = src ? await dataUrlToFile(src) : null;
+              if (file) files.push(file);
             } catch (htmlErr) {
               console.warn('HTML clipboard parsing error:', htmlErr);
             }
           }
+        }
+        if (files.length > 0) {
+          await processUploadedImageFiles(files);
+          return;
         }
       }
     } catch (clipboardReadErr) {
       console.warn('Direct clipboard.read failed or blocked by iframe permissions:', clipboardReadErr);
     }
 
-    // 2. Attempt reading clipboard text (data URL, image URL, or base64)
+    // 2. Clipboard text holding an image data URL
     try {
-      if (!pastedAny && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-        const text = await navigator.clipboard.readText();
-        if (text && text.trim().startsWith('data:image/')) {
-          const trimmed = text.trim();
-          const mimeType = trimmed.substring(5, trimmed.indexOf(';')) || 'image/png';
-          setScreenshots(prev => [...prev, {
-            id: Math.random().toString(36).substr(2, 9),
-            name: `pasted-image-${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-            data: '',
-            mimeType,
-            previewUrl: trimmed,
-            size: Math.round(trimmed.length * 0.75)
-          }]);
-          setVisualInputMode('screenshots');
-          toast.success('Screenshot pasted from clipboard!');
-          return;
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = (await navigator.clipboard.readText())?.trim();
+        if (text && text.startsWith('data:image/')) {
+          const file = await dataUrlToFile(text);
+          if (file) {
+            await processUploadedImageFiles([file]);
+            return;
+          }
         }
       }
     } catch (readTextErr) {
       console.warn('Clipboard readText failed:', readTextErr);
     }
 
-    // 3. Fallback: Open interactive Paste Capture Modal where user presses Ctrl+V natively
+    // 3. Fallback: open the paste modal where the user presses Ctrl+V natively
     setIsPasteModalOpen(true);
   };
 
@@ -2601,36 +2700,36 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       // Process sequentially to avoid keeping several full-resolution data URLs
       // and canvas buffers alive at the same time.
       for (const file of selectedImages) {
-        const screenshot = await new Promise<ScreenshotFile>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = async () => {
-            const rawDataUrl = reader.result as string;
-            const mimeType = file.type || 'image/png';
-            let finalDataUrl = rawDataUrl;
-            try {
-              finalDataUrl = await compressImage(rawDataUrl, 1600, 1600, 0.85);
-            } catch (cErr) {
-              console.warn('Image compression fallback:', cErr);
-            }
-            if (!finalDataUrl || !finalDataUrl.startsWith('data:image/')) {
-              reject(new Error(`Could not process image: ${file.name}`));
-              return;
-            }
-            resolve({
-              id: Math.random().toString(36).substring(2, 9),
-              name: file.name,
-              // Keep one image payload in memory; previewUrl is also used for
-              // AI generation, so a second base64 copy is unnecessary.
-              data: '',
-              mimeType: mimeType,
-              previewUrl: finalDataUrl,
-              size: file.size
-            });
-          };
-          reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
-          reader.readAsDataURL(file);
+        // Decode from an object URL and draw at a bounded size, so a large
+        // screenshot never exists as a full-resolution base64 string.
+        let finalDataUrl = await downscaleImageFile(file, 1600, 0.85);
+        if (!finalDataUrl) {
+          finalDataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = async () => {
+              try {
+                resolve(await compressImage(reader.result as string, 1600, 1600, 0.85));
+              } catch {
+                resolve(reader.result as string);
+              }
+            };
+            reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+            reader.readAsDataURL(file);
+          });
+        }
+        if (!finalDataUrl || !finalDataUrl.startsWith('data:image/')) {
+          throw new Error(`Could not process image: ${file.name}`);
+        }
+        newScreenshots.push({
+          id: Math.random().toString(36).substring(2, 9),
+          name: file.name,
+          // Keep one image payload in memory; previewUrl is also used for
+          // AI generation, so a second base64 copy is unnecessary.
+          data: '',
+          mimeType: file.type || 'image/png',
+          previewUrl: finalDataUrl,
+          size: file.size
         });
-        newScreenshots.push(screenshot);
       }
       if (newScreenshots.length > 0) {
         setScreenshots(prev => [...prev, ...newScreenshots]);
@@ -2655,6 +2754,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
   // Global window paste listener for capturing screenshots anywhere on the page
   useEffect(() => {
     const handleGlobalPaste = (e: ClipboardEvent) => {
+      // The drop zone and the paste modal handle their own paste events;
+      // processing it here as well attached every image twice.
+      if (e.defaultPrevented) return;
       const activeEl = document.activeElement;
       const isTyping = activeEl && (
         activeEl.tagName === 'INPUT' ||
@@ -2787,11 +2889,20 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
     // Validate credit requirement: Exactly 20 credits for the generation action
     const perm = await canPerformAction(project.id, 'ai_test_cases', 'analysis', project.name);
-    const localPerm = checkAiGenerationPermission(user?.email, 'ai_test_cases', project.id, project.name);
-    if (!perm.allowed || !localPerm.allowed) {
-      const creditMsg = perm.reason || localPerm.reason || 'Insufficient project credits for AI Test Cases generation (20 credits required).';
+    if (!perm.allowed) {
+      const creditMsg = perm.reason || 'Insufficient project credits for AI Test Cases generation (20 credits required).';
       toast.error(creditMsg);
       return;
+    }
+
+    const urlsToCheck = Array.from(new Set(targetScenarios.map(s => (s.appUrl || defaultAppUrl || '').trim()).filter(Boolean)));
+    for (const urlToCheck of urlsToCheck) {
+      const urlCheck = await verifyAppUrlBeforeGeneration(urlToCheck);
+      if (urlCheck.url === null) {
+        toast.error(urlCheck.error || `The application URL ${urlToCheck} could not be reached.`);
+        if (urlToCheck === defaultAppUrl.trim()) setAppUrlError(urlCheck.error || '');
+        return;
+      }
     }
 
     setIsModalGenerating(true);
@@ -2847,15 +2958,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         const scenAppUrl = scen.appUrl || defaultAppUrl;
         if (screenshots.length > 0) {
           contextPayload.screenshots = screenshots.map(s => s.previewUrl || `data:${s.mimeType};base64,${s.data}`);
+          // Upload order and file names, so test cases follow the screenshot order.
+          contextPayload.screenshotNames = screenshots.map(s => s.name || "");
         } else if (scenAppUrl && scenAppUrl.trim() && (!videoData || !videoData.frames || videoData.frames.length === 0)) {
           try {
             toast.info(`Capturing and analyzing live UI elements from ${scenAppUrl.trim()}...`);
-            const captureRes = await fetch('/api/capture-url-ui', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ url: scenAppUrl.trim() })
-            });
-            const captureData = await captureRes.json();
+            const captureData = await captureAppUrlUi(scenAppUrl.trim());
             if (captureData.success) {
               contextPayload.screenshots = [captureData.screenshot];
               contextPayload.targetUrlMetadata = {
@@ -2898,7 +3006,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
               status: TestStatus.NOT_EXECUTED,
               isApproved: false,
               testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
-              testIntent: tc.testIntent === 'Negative' ? TestIntent.NEGATIVE : TestIntent.POSITIVE,
+              testIntent: toTestIntent(tc.testIntent),
               priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
               testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : [],
               source: 'ai_synthesis',
@@ -2982,7 +3090,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           duration: firstTarget.videoDuration,
           videoUrl: firstTarget.videoUrl,
           frames: firstTarget.videoFrames
-        } : undefined
+        } : undefined,
+        inputScreenshots: screenshots.map(screenshotToImageSource).filter(Boolean)
       });
 
       setSelectedCaseIds(new Set());
@@ -3135,6 +3244,11 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         videoSize: attachedVideo?.fileSize || videoData?.fileSize
       } : {};
 
+      // Screenshot inputs are kept on the folder and shown like the walkthrough video.
+      const storedInputScreenshots = (saveGeneratedCasesModal.inputScreenshots || []).length > 0
+        ? await persistInputScreenshots(saveGeneratedCasesModal.inputScreenshots || [], project.id, targetFolderId)
+        : [];
+
       const newFolderObj: TestScenario | null = isNewFolderCreation ? {
         id: targetFolderId,
         scenarioId: 'TESTCASE_FOLDER',
@@ -3150,6 +3264,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         testCases: cases,
         memberScenarioIds: targetSourceIds,
         createdAt: new Date().toISOString(),
+        ...(storedInputScreenshots.length > 0 ? { attachments: storedInputScreenshots } : {}),
         ...videoFieldsToSave
       } : null;
 
@@ -3158,16 +3273,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         // Target existing folder: append new test cases, memberScenarioIds, and video walkthrough
         if (!isNewFolderCreation && s.id === targetFolderId) {
           const existingCases = s.testCases || [];
-          const existingIds = new Set(existingCases.map((c: any) => c.id));
-          const existingCaseIds = new Set(existingCases.map((c: any) => (c.testCaseId || '').trim().toLowerCase()).filter(Boolean));
-          
-          const uniqueNew = cases.filter(c => {
-            if (existingIds.has(c.id)) return false;
-            const tcKey = (c.testCaseId || '').trim().toLowerCase();
-            if (tcKey && existingCaseIds.has(tcKey)) return false;
-            return true;
-          });
+          // A regeneration for the same scenario reuses the same numbered IDs
+          // (TC-<scenario>-01...). Those are new cases, not duplicates: renumber
+          // them instead of dropping them. Only identical content is skipped.
+          const uniqueNew = appendGeneratedCases(existingCases, cases);
           targetFolderCasesToPersist = uniqueNew;
+          const mergedAttachments = Array.from(new Set([...(s.attachments || []), ...storedInputScreenshots]));
 
           const mergedMemberIds = Array.from(new Set([...(s.memberScenarioIds || []), ...targetSourceIds]));
           return {
@@ -3179,6 +3290,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             isApproved: s.isApproved || false,
             testCases: [...existingCases, ...uniqueNew],
             memberScenarioIds: mergedMemberIds,
+            ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
             ...(attachedVideo ? {
               videoFileName: attachedVideo.fileName || s.videoFileName,
               videoUrl: availableVideoUrl || s.videoUrl,
@@ -3258,19 +3370,20 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         });
 
       await Promise.resolve(onUpdateProject({ ...project, scenarios: updatedScenarios }, { localOnly: true }));
-      let persistenceTimeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          saveScenariosToFirestore(project.id, scenariosToPersist, [], { partial: true }),
-          new Promise<void>((_, reject) => {
-            persistenceTimeout = setTimeout(
-              () => reject(new Error('Saving test cases timed out while syncing with Firestore. Check your connection and retry.')),
-              45000
-            );
-          })
-        ]);
-      } finally {
-        if (persistenceTimeout) clearTimeout(persistenceTimeout);
+      // The folder is already saved on this device (and its backups). A slow
+      // Firestore write keeps running after the wait below, so a long sync is
+      // not a failure: the dialog closes and only a real write error is shown.
+      const firestoreSave = saveScenariosToFirestore(project.id, scenariosToPersist, [], { partial: true });
+      const syncOutcome = await waitForCloudSync(firestoreSave, 20000);
+      if (syncOutcome === 'pending') {
+        const pendingFolderTitle = targetFolderTitle;
+        firestoreSave.then(
+          () => toast.success(`Folder "${pendingFolderTitle}" finished syncing to the cloud.`),
+          (syncError: any) => {
+            console.error('Background Firestore sync of generated test cases failed:', syncError);
+            toast.error(`Test cases in "${pendingFolderTitle}" are saved on this device but could not sync to the cloud. Open the folder and save again when your connection is back.`);
+          }
+        );
       }
       if (videoUploadPromise) {
         void videoUploadPromise.then(uploadedUrl => {
@@ -3299,7 +3412,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       setScreenshots([]);
       setIsSavingGeneratedCases(false);
       setSaveGeneratedCasesModal(null);
-      toast.success(`Successfully saved ${cases.length} AI test cases into folder "${targetFolderTitle}"!`);
+      toast.success(`Successfully saved ${targetFolderCasesToPersist.length} AI test cases into folder "${targetFolderTitle}"!`);
       logActivity(user.email, user.name, `Saved ${cases.length} AI Test Cases into folder: ${targetFolderTitle}`, project.id, project.name).catch(() => {});
     } catch (err: any) {
       console.error('Error saving generated test cases to folder:', err);
@@ -3338,7 +3451,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             priority: caseForm.priority || TestPriority.MEDIUM,
             testType: caseForm.testType || TestType.FUNCTIONAL,
             testIntent: caseForm.testIntent || TestIntent.POSITIVE,
-            testDataSets: (caseForm.testDataSets || []).filter(d => d.trim().length > 0)
+            testDataSets: (caseForm.testDataSets || []).filter(d => d.trim().length > 0),
+            // Edit time lets every device keep the newest version when merging.
+            updatedAt: new Date().toISOString()
           });
         });
         return { ...scen, testCases: updatedCases };
@@ -3436,6 +3551,22 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       return;
     }
 
+    // An invalid or unreachable App URL must not be copied into the generated
+    // steps: stop before any credits are checked or AI requests are made.
+    if (defaultAppUrl.trim()) {
+      setIsSynthesizing(true);
+      setSynthesisStep('Checking that the application URL is reachable...');
+      const urlCheck = await verifyAppUrlBeforeGeneration(defaultAppUrl);
+      setIsSynthesizing(false);
+      setSynthesisStep('');
+      if (urlCheck.url === null) {
+        setAppUrlError(urlCheck.error || 'The application URL could not be reached.');
+        toast.error(urlCheck.error || 'The application URL could not be reached.');
+        return;
+      }
+      setAppUrlError('');
+    }
+
     // Generation must follow the analyzed instructions. If the text changed
     // since the last analysis (or was never analyzed), analyze it first.
     let activeAnalysis: InstructionAnalysis | null = null;
@@ -3460,10 +3591,9 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
     // 1. Validate credit balance BEFORE setting synthesis lock or making AI calls
     const perm = await canPerformAction(project.id, 'ai_test_cases', 'analysis', project.name);
-    const localPerm = checkAiGenerationPermission(user?.email, 'ai_test_cases', project.id, project.name);
 
-    if (!perm.allowed || !localPerm.allowed) {
-      const creditMsg = perm.reason || localPerm.reason || 'Insufficient project credits for AI Test Cases generation.';
+    if (!perm.allowed) {
+      const creditMsg = perm.reason || 'Insufficient project credits for AI Test Cases generation.';
       toast.error(creditMsg);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('credit-limit-exceeded', {
@@ -3471,7 +3601,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             functionName: 'generateTestCasesFromScenario',
             userEmail: user?.email,
             reason: creditMsg,
-            remainingCredits: perm.remainingCredits ?? localPerm.remainingCredits ?? 0
+            remainingCredits: perm.remainingCredits ?? 0
           }
         }));
       }
@@ -3540,15 +3670,12 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       // Add Screenshots / Capture Live URL input dynamically
       if (screenshots.length > 0) {
         contextPayload.screenshots = screenshots.map(s => s.previewUrl || `data:${s.mimeType};base64,${s.data}`);
+        // Upload order and file names, so test cases follow the screenshot order.
+        contextPayload.screenshotNames = screenshots.map(s => s.name || "");
       } else if (defaultAppUrl && defaultAppUrl.trim() && (!videoData || !videoData.frames || videoData.frames.length === 0)) {
         try {
           setSynthesisStep('Connecting and capturing live UI elements from App URL...');
-          const captureRes = await fetch('/api/capture-url-ui', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: defaultAppUrl.trim() })
-          });
-          const captureData = await captureRes.json();
+          const captureData = await captureAppUrlUi(defaultAppUrl.trim());
           if (captureData.success) {
             contextPayload.screenshots = [captureData.screenshot];
             contextPayload.targetUrlMetadata = {
@@ -3561,6 +3688,23 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           }
         } catch (captureErr) {
           console.warn('URL capture error inside test case generation:', captureErr);
+        }
+      }
+
+      // App URL and requirement document from different products produce
+      // test cases that match neither. Ask before generating from them.
+      if (reqDocFile && contextPayload.targetUrlMetadata && defaultAppUrl.trim()) {
+        setSynthesisStep('Checking that the App URL matches the requirement document...');
+        const match = await checkUrlMatchesDocument(defaultAppUrl.trim(), contextPayload.targetUrlMetadata, reqDocFile);
+        if (match?.mismatch) {
+          const proceed = window.confirm(
+            `The App URL does not appear to match the requirement document "${reqDocFile.name}".\n\n${match.reason || ''}\n\nGenerate test cases anyway? Choose Cancel to correct the URL or the document.`
+          );
+          if (!proceed) {
+            setAppUrlError(`This URL does not match "${reqDocFile.name}". ${match.reason || ''}`.trim());
+            toast.error('Generation cancelled: the App URL and the requirement document describe different applications.');
+            return;
+          }
         }
       }
 
@@ -3604,39 +3748,37 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
             const jobId = startData.jobId;
             setSynthesisStep(startData.stage || 'Analyzing document...');
 
-            const resultScenarios: TestScenario[] = await new Promise((resolve, reject) => {
-              const pollInterval = setInterval(async () => {
-                try {
-                  const statusRes = await fetch(`/api/ai/testcases/job-status/${jobId}`);
-                  const statusApiRes = await parseApiResponse(statusRes);
-                  if (!statusApiRes.ok || !statusApiRes.data?.success) return;
-                  const statusData = statusApiRes.data;
-
-                  if (statusData.stage) setSynthesisStep(statusData.stage);
-
-                  if (statusData.status === 'COMPLETED') {
-                    clearInterval(pollInterval);
-                    // The job charged this click's 20 credits server-side;
-                    // reflect the new balance in the header immediately.
-                    if (statusData.creditResult?.logRecord) addTokenLog(statusData.creditResult.logRecord);
-                    if (statusData.creditResult?.plan) {
-                      window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: statusData.creditResult.plan }));
-                    }
-                    resolve(statusData.scenarios || []);
-                  } else if (statusData.status === 'FAILED') {
-                    clearInterval(pollInterval);
-                    reject(new Error(statusData.error || 'Document test case generation failed'));
-                  }
-                } catch (pErr) {
-                  console.warn('Poll error:', pErr);
-                }
-              }, 1500);
-
-              setTimeout(() => {
-                clearInterval(pollInterval);
-                reject(new Error('Document generation polling timed out.'));
-              }, 15 * 60 * 1000);
+            const finalStatus = await pollDocumentJob({
+              jobId,
+              fetchStatus: async (id) => {
+                const statusRes = await fetch(`/api/ai/testcases/job-status/${id}`);
+                const statusApiRes = await parseApiResponse(statusRes);
+                return { httpStatus: statusRes.status, data: statusApiRes.data };
+              },
+              // A stalled job continues from its unfinished sections with the
+              // same instructions and login context.
+              resume: async (id) => {
+                const resumeRes = await fetch(`/api/ai/testcases/resume-job/${id}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    loginContext: cleanLoginContext,
+                    aiInstructions: focusDirectives.trim(),
+                    instructionAnalysis: activeAnalysis || undefined
+                  })
+                });
+                const resumeApiRes = await parseApiResponse(resumeRes);
+                return Boolean(resumeApiRes.ok && resumeApiRes.data?.success);
+              },
+              onStage: setSynthesisStep
             });
+            // The job charged this click's credits server-side; reflect the
+            // new balance in the header immediately.
+            if (finalStatus.creditResult?.logRecord) addTokenLog(finalStatus.creditResult.logRecord);
+            if (finalStatus.creditResult?.plan) {
+              window.dispatchEvent(new CustomEvent('project-plan-updated', { detail: finalStatus.creditResult.plan }));
+            }
+            const resultScenarios: TestScenario[] = finalStatus.scenarios || [];
 
             const allExtractedCases: any[] = [];
             resultScenarios.forEach((sc) => {
@@ -3653,7 +3795,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                   steps: Array.isArray(tc.steps) && tc.steps.length > 0 ? tc.steps : [tc.title || 'Execute verification step'],
                   expectedResult: tc.expectedResult || sc.expectedResults || 'Action verified successfully.',
                   testType: tc.type === 'Non-functional' || tc.type === 'Non-Functional' ? 'Non-Functional' : tc.type === 'UI' ? 'UI' : 'Functional',
-                  testIntent: tc.testIntent || (sc.scenarioCategory === 'Negative' ? 'Negative' : 'Positive'),
+                  testIntent: toTestIntent(tc.testIntent, sc.scenarioCategory),
                   priority: tc.priority || sc.priority || 'Medium',
                   testDataSets: Array.isArray(tc.testDataSets) ? tc.testDataSets : []
                 });
@@ -3667,7 +3809,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                   steps: Array.isArray(sc.steps) && sc.steps.length > 0 ? sc.steps : [sc.description || `Verify scenario: ${sc.title}`],
                   expectedResult: sc.expectedResults || 'Action completed successfully.',
                   testType: String(sc.type || '').toLowerCase().includes('non-functional') ? 'Non-Functional' : 'Functional',
-                  testIntent: sc.scenarioCategory === 'Negative' ? 'Negative' : 'Positive',
+                  testIntent: toTestIntent(sc.scenarioCategory),
                   priority: sc.priority || 'Medium',
                   testDataSets: ['As specified in the PRD']
                 });
@@ -3686,22 +3828,39 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         }
       }
 
-      if (hasVisualInput) {
-        // Durable documents are analyzed by the large-file job above. Their
-        // client-side content may only be a placeholder, so do not pass that
-        // placeholder into the visual analysis prompt.
-        if (reqDocFile?.fileId && !documentJobCompleted && reqDocFile.content?.startsWith('[Durable file on server:')) {
-          throw new Error(`Document analysis failed: ${documentJobError || 'Please retry the document upload and generation.'}`);
-        }
+      // Durable documents are analyzed by the large-file job above. Their
+      // client-side content may only be a placeholder, and generating from a
+      // placeholder would charge credits for cases unrelated to the document.
+      if (reqDocFile?.fileId && !documentJobCompleted && reqDocFile.content?.startsWith('[Durable file on server:') && !hasVisualInput) {
+        throw new Error(`Document analysis failed: ${documentJobError || 'Please retry the document upload and generation.'}`);
+      }
+      if (reqDocFile?.fileId && !documentJobCompleted && hasVisualInput) {
+        toast.warning(`The requirement document could not be analyzed (${documentJobError || 'unknown error'}). Generating from the screenshots/video only.`);
+      }
 
+      if (hasVisualInput) {
         const visualContext = { ...contextPayload };
         if (reqDocFile?.fileId) {
           delete visualContext.docContent;
           delete visualContext.docFileName;
         }
         setSynthesisStep(videoData?.frames?.length ? 'Analyzing video frames and document requirements...' : 'Analyzing screenshots and document requirements...');
-        const visualCases = await generateTestCasesFromScenario(targetScenario, visualContext);
-        generatedCases = [...generatedCases, ...(Array.isArray(visualCases) ? visualCases : [])];
+        try {
+          const visualCases = await generateTestCasesFromScenario(targetScenario, visualContext);
+          generatedCases = [...generatedCases, ...(Array.isArray(visualCases) ? visualCases : [])];
+        } catch (visualErr: any) {
+          // With every input filled, a failed screenshot/video pass used to
+          // discard the completed document cases and fail the whole run.
+          if (!documentJobCompleted || generatedCases.length === 0) throw visualErr;
+          console.warn('[AI TestCaseManager] Visual analysis notice:', visualErr?.message || visualErr);
+          toast.warning(`Screenshot/video analysis failed (${visualErr?.message || 'AI error'}). Showing the test cases generated from "${reqDocFile?.name}".`);
+          // The document job deferred its charge to the visual request, which
+          // failed; charge this click's single generation once here.
+          await deductProjectCredits(project.id, 'ai_test_cases', 'analysis', { name: user?.name, email: user?.email }, {
+            projectName: project.name,
+            details: `AI test cases from ${reqDocFile?.name || 'document'} (visual analysis unavailable)`
+          }).catch(creditErr => console.warn('[AI TestCaseManager] Credit deduction notice:', creditErr));
+        }
       } else if (!Array.isArray(generatedCases) || generatedCases.length === 0) {
         setSynthesisStep('Synthesizing test cases directly with AI engine...');
         // A completed document job has already charged this click's 20
@@ -3795,7 +3954,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
         status: TestStatus.NOT_EXECUTED,
         isApproved: false,
         testType: tc.testType === 'Non-Functional' ? TestType.NON_FUNCTIONAL : tc.testType === 'UI' ? TestType.UI : TestType.FUNCTIONAL,
-        testIntent: tc.testIntent === 'Negative' ? TestIntent.NEGATIVE : TestIntent.POSITIVE,
+        testIntent: toTestIntent(tc.testIntent),
         priority: tc.priority === 'High' ? TestPriority.HIGH : tc.priority === 'Low' ? TestPriority.LOW : TestPriority.MEDIUM,
         testDataSets: Array.isArray(tc.testDataSets)
           ? tc.testDataSets.filter((value: any) => typeof value === 'string' && value.trim())
@@ -3859,7 +4018,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           duration: targetScenario.videoDuration,
           videoUrl: targetScenario.videoUrl,
           frames: targetScenario.videoFrames
-        } : undefined
+        } : undefined,
+        inputScreenshots: screenshots.map(screenshotToImageSource).filter(Boolean)
       });
 
       toast.success(`Generated ${formattedCases.length} AI test cases! 20 credit points deducted. Please choose a folder to save.`);
@@ -4054,11 +4214,27 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
               <input
                 type="text"
                 value={defaultAppUrl}
-                onChange={(e) => setDefaultAppUrl(e.target.value)}
+                onChange={(e) => {
+                  setDefaultAppUrl(e.target.value);
+                  if (appUrlError) setAppUrlError('');
+                }}
+                onBlur={() => {
+                  // Instant format feedback; reachability is checked on Generate.
+                  const trimmed = defaultAppUrl.trim();
+                  if (!trimmed) return;
+                  const format = validateAppUrlFormat(trimmed);
+                  setAppUrlError(format.ok ? '' : (format.error || 'Invalid application URL.'));
+                }}
                 placeholder="https://example.com"
-                className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-teal-500 focus:bg-white transition-all font-mono"
+                aria-invalid={Boolean(appUrlError)}
+                className={`w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white transition-all font-mono ${appUrlError ? 'border-rose-400 focus:border-rose-500' : 'border-slate-200 focus:border-teal-500'}`}
               />
             </div>
+            {appUrlError && (
+              <p className="mt-1.5 text-[11px] font-semibold text-rose-600 flex items-center gap-1.5" role="alert">
+                <AlertTriangle size={12} className="shrink-0" /> {appUrlError}
+              </p>
+            )}
           </div>
         </div>
 
@@ -4345,8 +4521,30 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                 {isAnalyzingInstructions ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
                 {isAnalyzingInstructions ? 'Analyzing' : 'Analyze'}
               </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const text = await navigator.clipboard.readText();
+                    if (!text) {
+                      toast.info('The clipboard has no text to paste.');
+                      return;
+                    }
+                    const { value, truncated } = insertRefineText(focusDirectives, text, focusDirectives.length, focusDirectives.length);
+                    setFocusDirectives(value);
+                    if (truncated) toast.warning(`Only the first ${REFINE_INSTRUCTIONS_LIMIT} characters of the instructions are kept.`);
+                  } catch {
+                    toast.info('Click in the instructions box and press Ctrl+V (Cmd+V on Mac) to paste.');
+                  }
+                }}
+                disabled={isSynthesizing}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-slate-100 hover:bg-slate-200 text-slate-600 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                title="Paste text from the clipboard"
+              >
+                <Clipboard size={12} /> Paste
+              </button>
               <span className="text-[11px] font-mono font-bold text-slate-400">
-                {focusDirectives.length}/5000
+                {focusDirectives.length}/{REFINE_INSTRUCTIONS_LIMIT}
               </span>
             </div>
           </div>
@@ -4354,8 +4552,25 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
           <textarea
             id="refine-instructions-input"
             value={focusDirectives}
-            maxLength={5000}
+            maxLength={REFINE_INSTRUCTIONS_LIMIT}
             onChange={(e) => setFocusDirectives(e.target.value)}
+            onPaste={(e) => {
+              // Paste the text ourselves: text copied from Word/Excel also
+              // carries an image, and page-level screenshot paste handlers
+              // must not take it. Over-long text is cut with a notice
+              // instead of the browser silently dropping it.
+              const text = e.clipboardData?.getData('text/plain') || '';
+              if (!text) return; // an image only: the screenshot handler attaches it
+              e.preventDefault();
+              e.stopPropagation();
+              const target = e.currentTarget;
+              const { value, truncated, caret } = insertRefineText(focusDirectives, text, target.selectionStart ?? focusDirectives.length, target.selectionEnd ?? focusDirectives.length);
+              setFocusDirectives(value);
+              requestAnimationFrame(() => {
+                try { target.setSelectionRange(caret, caret); } catch {}
+              });
+              if (truncated) toast.warning(`Only the first ${REFINE_INSTRUCTIONS_LIMIT} characters of the instructions are kept.`);
+            }}
             placeholder="e.g. 'Need only title and expected result' or '5 negative login test cases: empty email, invalid password, locked user, expired OTP, SQL injection'"
             rows={3}
             className="w-full p-3.5 bg-slate-50/70 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-teal-500 focus:bg-white transition-all resize-none leading-relaxed"
@@ -4976,6 +5191,13 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                         );
                       })()}
 
+                      {/* Screenshot inputs used to generate this folder's test cases */}
+                      {Array.isArray(folder.attachments) && folder.attachments.length > 0 && (
+                        <div className="bg-white border border-slate-200 rounded-2xl p-3">
+                          <ScreenshotGallery images={folder.attachments} title={`Input Screenshots (${folder.attachments.length})`} compact />
+                        </div>
+                      )}
+
                       {/* Scenarios in this folder */}
                       {(() => {
                         const memberScenariosForFolder = (project.scenarios || []).filter(s =>
@@ -5063,6 +5285,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                           {tc.priority || 'Medium'}
                                         </span>
                                         )}
+
+                                        {isFieldVisible(tc, 'testIntent') && <TestIntentBadge intent={tc.testIntent} />}
 
                                         {isFieldVisible(tc, 'testType') && (
                                         <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2 py-0.5 rounded uppercase">
@@ -5606,6 +5830,8 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                                         </span>
                                         )}
 
+                                        {isFieldVisible(tc, 'testIntent') && <TestIntentBadge intent={tc.testIntent} />}
+
                                         {isFieldVisible(tc, 'testType') && (
                                         <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2 py-0.5 rounded uppercase">
                                           {tc.testType || 'Functional'}
@@ -5982,6 +6208,67 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                   rows={2}
                   className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-teal-500 resize-none"
                 />
+              </div>
+
+              {/* Test Data: edit, add or remove individual data sets */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold text-slate-700">Test Data</label>
+                  <div className="flex items-center gap-3">
+                    {(caseForm.testDataSets || []).some(value => value.trim()) && (
+                      <button
+                        type="button"
+                        onClick={() => setCaseForm(prev => ({ ...prev, testDataSets: [] }))}
+                        className="text-[11px] font-bold text-rose-500 hover:text-rose-600 flex items-center gap-1"
+                        title="Remove all test data from this test case"
+                      >
+                        <Trash2 size={12} /> Clear All
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCaseForm(prev => ({ ...prev, testDataSets: [...(prev.testDataSets || []), ''] }))}
+                      className="text-[11px] font-bold text-teal-600 hover:text-teal-700 flex items-center gap-1"
+                    >
+                      <Plus size={12} /> Add Test Data
+                    </button>
+                  </div>
+                </div>
+                {(caseForm.testDataSets || []).length === 0 ? (
+                  <p className="text-[11px] text-slate-400 italic px-1">No test data. Use "Add Test Data" to add a data set.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {(caseForm.testDataSets || []).map((dataSet, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        <span className="text-xs font-mono text-slate-400 w-5">{idx + 1}.</span>
+                        <input
+                          type="text"
+                          value={dataSet}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setCaseForm(prev => {
+                              const updated = [...(prev.testDataSets || [])];
+                              updated[idx] = value;
+                              return { ...prev, testDataSets: updated };
+                            });
+                          }}
+                          placeholder={`e.g. username=standard_user, password=secret_sauce`}
+                          aria-label={`Test data ${idx + 1}`}
+                          className="flex-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setCaseForm(prev => ({ ...prev, testDataSets: (prev.testDataSets || []).filter((_, i) => i !== idx) }))}
+                          className="p-1 text-slate-400 hover:text-rose-500"
+                          title="Remove this test data"
+                          aria-label={`Remove test data ${idx + 1}`}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -6410,65 +6697,22 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                   const targetScenarioId = deleteTarget.scenarioId;
                   const tombstonesToAdd: string[] = [targetCaseId];
 
-                  const updatedScenarios = (project.scenarios || []).map(scen => {
-                    if (scen.id === targetScenarioId) {
-                      const virtualCaseId = `TC-${scen.id}`;
-                      const isVirtual = targetCaseId === virtualCaseId || targetCaseId === scen.id;
-                      const hadExplicitCases = scen.testCases && scen.testCases.length > 0;
-                      if (hadExplicitCases) {
-                        const remaining = (scen.testCases || []).filter(tc => tc.id !== targetCaseId);
-                        if (remaining.length === 0 || isVirtual) {
-                          tombstonesToAdd.push(scen.id, virtualCaseId);
-                          return { ...scen, testCases: [], isApproved: false, isRemovedFromIndividual: true };
-                        }
-                        return { ...scen, testCases: remaining };
-                      } else {
-                        tombstonesToAdd.push(scen.id, virtualCaseId);
-                        return { ...scen, testCases: [], isApproved: false, isRemovedFromIndividual: true };
-                      }
-                    }
+                  // A scenario is deleted together with its last test case.
+                  const scen = (project.scenarios || []).find(s => s.id === targetScenarioId);
+                  if (scen) {
+                    const virtualCaseId = `TC-${scen.id}`;
+                    const isVirtual = targetCaseId === virtualCaseId || targetCaseId === scen.id;
+                    const remaining = (scen.testCases || []).filter(tc => tc.id !== targetCaseId);
+                    if (isVirtual || remaining.length === 0) tombstonesToAdd.push(scen.id, virtualCaseId);
+                  }
 
-                    // Check if case belongs to this scenario or member scenario
-                    if (scen.testCases && scen.testCases.some(tc => tc.id === targetCaseId)) {
-                      const remaining = scen.testCases.filter(tc => tc.id !== targetCaseId);
-                      return { ...scen, testCases: remaining };
-                    }
-
-                    return scen;
-                  });
-
-                  // Record tombstones so other modules (and Script Generator) sync automatically
                   const tombstoneSet = new Set(tombstonesToAdd.map(t => t.toLowerCase().trim()));
-                  const remainingScripts = (project.automationScripts || []).filter(s => {
-                    if (tombstoneSet.has(s.id.toLowerCase())) return false;
-                    if (s.testCaseIds && s.testCaseIds.length > 0) {
-                      const remaining = s.testCaseIds.filter(id => !tombstoneSet.has(id.toLowerCase().trim()));
-                      if (remaining.length === 0) {
-                        tombstonesToAdd.push(s.id);
-                        return false;
-                      }
-                    }
-                    return true;
+                  (project.automationScripts || []).forEach(s => {
+                    // A script is deleted when every test case it was made from is deleted.
+                    if (s.testCaseIds?.length && s.testCaseIds.every(id => tombstoneSet.has(id.toLowerCase().trim()))) tombstonesToAdd.push(s.id);
                   });
 
                   addDeletedIds(tombstonesToAdd, project.id);
-
-                  const existingIds = new Set(updatedScenarios.map(s => s.id));
-                  const finalScenarios = updatedScenarios.map(scen => {
-                    if (scen.memberScenarioIds && scen.memberScenarioIds.length > 0) {
-                      return {
-                        ...scen,
-                        memberScenarioIds: scen.memberScenarioIds.filter(id => existingIds.has(id))
-                      };
-                    }
-                    return scen;
-                  });
-
-                  try {
-                    localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify({ ...project, scenarios: finalScenarios, automationScripts: remainingScripts }));
-                  } catch (e) {}
-
-                  onUpdateProject({ ...project, scenarios: finalScenarios, automationScripts: remainingScripts });
                   toast.success('Test case deleted');
                   setDeleteTarget(null);
                 }}
@@ -6900,6 +7144,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                           {tc.priority}
                         </span>
                       )}
+                      {isFieldVisible(tc, 'testIntent') && <TestIntentBadge intent={tc.testIntent} />}
                     </div>
                   ))}
                 </div>
@@ -7243,6 +7488,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                 }
                 if (imageFiles.length > 0) {
                   e.preventDefault();
+                  e.stopPropagation();
                   processUploadedImageFiles(imageFiles);
                   setVisualInputMode('screenshots');
                   setIsPasteModalOpen(false);

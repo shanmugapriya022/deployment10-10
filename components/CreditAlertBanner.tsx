@@ -65,24 +65,30 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
   const getResolvedEmail = () => {
     return (
       currentUserEmail || 
-      (typeof window !== 'undefined' ? (window as any).__automatiqa_user_email || localStorage.getItem('automatiqa_user_email') : '') || 
-      'sowbarnya@qaoncloud.com'
+      (typeof window !== 'undefined' ? (window as any).__automatiqa_user_email || localStorage.getItem('automatiqa_user_email') : '') ||
+      ''
     ).toLowerCase().trim();
   };
 
   const calculateCredits = () => {
     const email = getResolvedEmail();
-    let effectiveProjName = activeProject?.name || (activeProject as any)?.data?.name || (typeof window !== 'undefined' ? (window as any).__automatiqa_active_project_name || localStorage.getItem('automatiqa_active_project_name') : '') || undefined;
+    // The app passes activeProject explicitly; null means the user has no
+    // project assigned, so never fall back to a project remembered from an
+    // earlier session/user in this browser.
+    const noProjectAssigned = activeProject === null;
+    const storedName = noProjectAssigned || typeof window === 'undefined' ? '' : ((window as any).__automatiqa_active_project_name || localStorage.getItem('automatiqa_active_project_name') || '');
+    const storedId = noProjectAssigned || typeof window === 'undefined' ? '' : ((window as any).__automatiqa_active_project_id || localStorage.getItem('automatiqa_active_project_id') || '');
+    let effectiveProjName = activeProject?.name || (activeProject as any)?.data?.name || storedName || undefined;
     if (effectiveProjName === 'undefined' || effectiveProjName === 'UNDEFINED' || effectiveProjName === 'null') {
       effectiveProjName = undefined;
     }
-    let effectiveProjId = activeProject?.id || (typeof window !== 'undefined' ? (window as any).__automatiqa_active_project_id || localStorage.getItem('automatiqa_active_project_id') : '') || undefined;
+    let effectiveProjId = activeProject?.id || storedId || undefined;
 
-    if (!effectiveProjName && !effectiveProjId) {
+    if (!noProjectAssigned && !effectiveProjName && !effectiveProjId) {
       effectiveProjName = getActiveProjectName();
     }
     if (effectiveProjName === 'undefined' || effectiveProjName === 'UNDEFINED' || effectiveProjName === 'null') {
-      effectiveProjName = 'Project - Pradee';
+      effectiveProjName = undefined;
     }
 
     // If an active project is selected, calculate credits specifically for that project

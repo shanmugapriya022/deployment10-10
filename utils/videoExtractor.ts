@@ -257,26 +257,34 @@ export const compressFrameToThumbnail = async (
   });
 };
 
+/** Upper bound matching the extractor's own frame limit. */
+export const MAX_STORED_VIDEO_FRAMES = 32;
+
 /**
- * Batch compresses extracted video frames into ultra-lightweight micro-thumbnails (~2-3KB each)
- * for persistent database storage. Limits to max 8 sampled keyframes to completely prevent Firestore document size overflow.
+ * Compresses extracted video frames for persistent storage. Every extracted
+ * frame is kept (up to the extractor's 32-frame limit) so the saved folder
+ * shows the same frame count as the upload, and a later regeneration from the
+ * folder still has readable evidence. Each frame is stored in its own
+ * Firestore document (see saveScenariosToFirestore), so the count is not
+ * limited by the 1 MiB per-document cap.
  */
 export const createVideoFramesThumbnails = async (
-  frames: ExtractedVideoFrame[]
+  frames: ExtractedVideoFrame[],
+  options: { maxFrames?: number; maxDim?: number; quality?: number } = {}
 ): Promise<ExtractedVideoFrame[]> => {
   if (!Array.isArray(frames) || frames.length === 0) return [];
-  
-  // Downsample to max 8 keyframes if larger
+  const maxFrames = Math.max(1, options.maxFrames ?? MAX_STORED_VIDEO_FRAMES);
+
   let sampledFrames = frames;
-  if (frames.length > 8) {
-    const step = (frames.length - 1) / 7;
-    sampledFrames = Array.from({ length: 8 }, (_, i) => frames[Math.round(i * step)]);
+  if (frames.length > maxFrames) {
+    const step = (frames.length - 1) / (maxFrames - 1 || 1);
+    sampledFrames = Array.from({ length: maxFrames }, (_, i) => frames[Math.round(i * step)]);
   }
 
   return Promise.all(
     sampledFrames.map(async (f) => ({
       ...f,
-      image: await compressFrameToThumbnail(f.image, 130, 0.28)
+      image: await compressFrameToThumbnail(f.image, options.maxDim ?? 640, options.quality ?? 0.6)
     }))
   );
 };

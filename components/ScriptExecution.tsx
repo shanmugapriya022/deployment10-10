@@ -1312,6 +1312,11 @@ automation-project/
 
                       {/* Active File Content Viewer */}
                       <div className="p-4 sm:p-6 bg-[#030712]">
+                        {script.contentIncomplete && (
+                          <div className="mb-4 px-4 py-3 rounded-xl border border-rose-500/40 bg-rose-950/40 text-rose-200 text-xs leading-relaxed">
+                            The code for this script was lost by an older storage version and could not be recovered; only the file names remain. Regenerate it in Script Generator before running it.
+                          </div>
+                        )}
                         {isMarkdown ? (
                           <div className="p-5 max-h-[520px] overflow-y-auto custom-scrollbar font-mono text-xs text-slate-200 leading-relaxed bg-[#050c18] rounded-xl border border-slate-800/80">
                             <ReactMarkdown remarkPlugins={[remarkGfm]}>

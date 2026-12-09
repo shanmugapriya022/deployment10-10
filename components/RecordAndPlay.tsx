@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { applyDatasetRow, findRepeatStart, noMatchMessage } from '../utils/playbackDataset';
+import { findPlaybackAgent, PLAYBACK_AGENT_URL, type PlaybackAgentState } from '../utils/playbackAgent';
 import { createPortal } from 'react-dom';
 import { 
   Play, 
@@ -114,6 +116,7 @@ import {
 import { FormattedJsonViewer } from './FormattedJsonViewer';
 import { toast } from 'sonner';
 import { deductProjectCredits, deductExportCredits, canPerformAction, canPerformActionLocal } from '../services/creditService';
+import { replaceMobileSubset } from '../utils/mobileProjectBridge';
 import {
   detectExtension,
   configureExtensionBackend,
@@ -136,7 +139,6 @@ import { AllurePlaybackReport } from './AllurePlaybackReport';
 import { resolveVideoPlayableUrl } from '../services/artifactStorage';
 import { extractApkBundle } from '../services/apkExtractorService';
 import { detectAppArchetype } from '../services/mobileAppDefinitionService';
-import { addTokenLog } from '../services/tokenConsumptionService';
 import { addDeletedIds, getDeletedIds } from '../services/projectService';
 import { getProjectBackup, mergeRecordedFlowsWithBackup, saveProjectBackup } from '../services/storageBackupService';
 import { 
@@ -429,6 +431,9 @@ const PLAYBACK_BROWSER_OPTIONS: PlaybackBrowserOption[] = [
     features: ['Mobile Viewport (393x852)', 'iOS Touch Gestures', 'Mobile WebKit Engine']
   }
 ];
+
+// Origin of the embedded Mobile App recorder (see the mobile-apk-live-frame iframe).
+const MOBILE_APP_ORIGIN = 'https://automatiqa-mobile-410621921692.asia-south1.run.app';
 
 const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdateProject, isFullScreen, onToggleFullScreen, initialPlatform = 'web' }) => {
   const projectRef = useRef(project);
@@ -724,86 +729,6 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       setIsParsingPlaybackDataset(false);
       e.target.value = '';
     }
-  };
-
-  const applyPlaybackDatasetRow = (flow: RecordedFlow, row: Record<string, any>) => {
-    const normalizeKey = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const rowValues = new Map<string, string>();
-    Object.entries(row).forEach(([key, value]) => {
-      if (value !== null && value !== undefined) {
-        rowValues.set(normalizeKey(key), value instanceof Date ? value.toISOString() : String(value));
-      }
-    });
-
-    let replacedSteps = 0;
-    let firstReplacedStepIndex = -1;
-    let authenticationFlowDetected = false;
-    let authenticationSubmitPending = false;
-    let lastAuthenticationSubmitIndex = -1;
-    const authenticationFieldPattern = /user(?:name)?|e-?mail|password|passcode|otp|totp|verification code|one.?time.?code/i;
-    const authenticationSubmitPattern = /login|sign.?in|submit|verify|continue|proceed|confirm/i;
-    const steps = flow.steps.map((step, index) => {
-      const stepLabel = [
-        step.elementName,
-        step.placeholder,
-        step.locator?.primary?.value
-      ].filter((value): value is string => typeof value === 'string').join(' ');
-      if (authenticationFieldPattern.test(stepLabel)) {
-        authenticationFlowDetected = true;
-        authenticationSubmitPending = true;
-      }
-      if (
-        authenticationFlowDetected &&
-        authenticationSubmitPending &&
-        ['click', 'submit', 'press'].includes(step.action) &&
-        authenticationSubmitPattern.test(stepLabel)
-      ) {
-        lastAuthenticationSubmitIndex = index;
-        authenticationSubmitPending = false;
-      }
-
-      if (!['fill', 'type', 'select', 'selectOption'].includes(step.action) || typeof step.value !== 'string') return step;
-
-      let value = step.value;
-      let stepWasReplaced = false;
-      value = value.replace(/\{\{\s*([^{}]+?)\s*\}\}|\$\{\s*([^{}]+?)\s*\}/g, (match, braceName: string | undefined, dollarName: string | undefined) => {
-        const dataValue = rowValues.get(normalizeKey(braceName || dollarName || ''));
-        if (dataValue === undefined) return match;
-        stepWasReplaced = true;
-        return dataValue;
-      });
-
-      if (!stepWasReplaced) {
-        const primary = step.locator?.primary as any;
-        const structured = step.structuredLocator as any;
-        const primaryStructured = primary?.structuredLocator;
-        const fieldKeys = [
-          step.elementName,
-          step.placeholder,
-          primary?.name,
-          primaryStructured?.name,
-          structured?.name
-        ].filter((key): key is string => typeof key === 'string' && key.trim().length > 0);
-        const fieldAliases = fieldKeys.flatMap(key => [
-          normalizeKey(key),
-          ...key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^a-zA-Z0-9]+/).map(normalizeKey)
-        ]).filter(key => key.length >= 3);
-        const matchedKey = Array.from(rowValues.keys()).find(key => fieldAliases.includes(key));
-        if (matchedKey) {
-          value = rowValues.get(matchedKey)!;
-          stepWasReplaced = true;
-        }
-      }
-
-      if (!stepWasReplaced) return step;
-      replacedSteps++;
-      if (firstReplacedStepIndex < 0) firstReplacedStepIndex = index;
-      return { ...step, value };
-    });
-    const repeatFromStepIndex = lastAuthenticationSubmitIndex >= 0
-      ? lastAuthenticationSubmitIndex + 1
-      : firstReplacedStepIndex;
-    return { flow: { ...flow, steps }, replacedSteps, firstReplacedStepIndex: repeatFromStepIndex };
   };
 
   const handleDownloadSampleExcel = async () => {
@@ -1116,7 +1041,14 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
   const [otpValue, setOtpValue] = useState('');
   const [otpSubmitting, setOtpSubmitting] = useState(false);
   const [otpTimeoutMs, setOtpTimeoutMs] = useState(300000);
-  const [otpEntryMode, setOtpEntryMode] = useState<'popup' | 'live_browser'>('live_browser');
+  // Only a browser on this computer can be shown: from a local AutomatiQA server or from the playback agent.
+  const isLocalServer = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const [useAgent, setUseAgent] = useState(false);
+  const [agentState, setAgentState] = useState<PlaybackAgentState | 'checking' | null>(null);
+  const canShowPlaybackWindow = isLocalServer || useAgent;
+  // Where the current playback runs; '' is the AutomatiQA server.
+  const playbackBaseUrlRef = useRef('');
+  const [otpEntryMode, setOtpEntryMode] = useState<'popup' | 'live_browser'>(isLocalServer ? 'live_browser' : 'popup');
   const playbackSessionIdRef = useRef('');
   const playbackRepeatFromUrlRef = useRef('');
 
@@ -1297,11 +1229,89 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     setIsBrowserSelectModalOpen(true);
   };
 
+  const connectPlaybackAgent = async () => {
+    setAgentState('checking');
+    const state = await findPlaybackAgent();
+    setAgentState(state);
+    setUseAgent(state === 'connected');
+    setOtpEntryMode(state === 'connected' ? 'live_browser' : 'popup');
+  };
+
+  const handleToggleExecutionMode = () => {
+    if (isLocalServer) {
+      setIsHeadlessPlayback(!isHeadlessPlayback);
+    } else if (useAgent) {
+      setUseAgent(false);
+      setAgentState(null);
+      setOtpEntryMode('popup');
+    } else {
+      void connectPlaybackAgent();
+    }
+  };
+
+  // The Mobile App tab embeds the mobile recorder from another origin, so its
+  // own credit logging never reaches this project. It asks this page to charge
+  // the active project instead; only the embedded mobile frame is trusted, and
+  // the feature/cost for each action is decided here, never by the frame.
+  useEffect(() => {
+    const MOBILE_CREDIT_ACTIONS: Record<string, { featureKey: string; actionType: 'analysis' | 'copy' | 'download'; outputType: string }> = {
+      start_recording: { featureKey: 'record_play_mobile', actionType: 'analysis', outputType: 'Mobile App Recording Session (Start Recording)' },
+      copy_script: { featureKey: 'record_play_mobile', actionType: 'copy', outputType: 'Copy Mobile Script' },
+      download_script: { featureKey: 'record_play_mobile', actionType: 'download', outputType: 'Download Mobile Script' },
+      playback: { featureKey: 'record_playback', actionType: 'analysis', outputType: 'Mobile Recorded Playback Session' }
+    };
+
+    const handleMobileCreditRequest = async (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || data.type !== 'AUTOMATIQA_MOBILE_CREDIT_REQUEST' || typeof data.requestId !== 'string') return;
+      const frame = document.getElementById('mobile-apk-live-frame') as HTMLIFrameElement | null;
+      if (event.origin !== MOBILE_APP_ORIGIN || !frame?.contentWindow || event.source !== frame.contentWindow) return;
+
+      const reply = (result: { allowed: boolean; deducted?: number; remainingCredits?: number; error?: string }) => {
+        frame.contentWindow?.postMessage({ type: 'AUTOMATIQA_MOBILE_CREDIT_RESULT', requestId: data.requestId, ...result }, MOBILE_APP_ORIGIN);
+      };
+
+      const rule = MOBILE_CREDIT_ACTIONS[String(data.action)];
+      if (!rule) {
+        reply({ allowed: false, error: 'Unknown chargeable mobile action.' });
+        return;
+      }
+      try {
+        const permission = await canPerformAction(project.id, rule.featureKey, rule.actionType, project.name);
+        if (!permission.allowed) {
+          reply({ allowed: false, remainingCredits: permission.remainingCredits, error: permission.reason || 'Insufficient project credits.' });
+          return;
+        }
+        const details = typeof data.details === 'string' ? data.details.slice(0, 300) : rule.outputType;
+        const deduction = await deductProjectCredits(
+          project.id,
+          rule.featureKey,
+          rule.actionType,
+          { name: user.name, email: user.email },
+          { projectName: project.name, outputType: rule.outputType, details }
+        );
+        reply(deduction.success
+          ? { allowed: true, deducted: deduction.deducted, remainingCredits: deduction.remainingCredits }
+          : { allowed: false, remainingCredits: deduction.remainingCredits, error: deduction.error || 'Could not deduct project credits.' });
+      } catch (error: any) {
+        console.error('[RecordAndPlay] Mobile credit request failed:', error);
+        reply({ allowed: false, error: error?.message || 'Could not verify project credits. Please retry.' });
+      }
+    };
+
+    window.addEventListener('message', handleMobileCreditRequest);
+    return () => window.removeEventListener('message', handleMobileCreditRequest);
+  }, [project.id, project.name, user.name, user.email]);
+
   const chargePlaybackCredits = async (): Promise<boolean> => {
     if (playbackCreditChargeRef.current) return false;
     playbackCreditChargeRef.current = true;
     setIsChargingPlayback(true);
     try {
+      if (useAgent && await findPlaybackAgent() !== 'connected') {
+        toast.error('The AutomatiQA agent is not running on this computer. Start it and run the playback again. No credits were deducted.');
+        return false;
+      }
       const featureKey = 'record_playback';
       const permission = await canPerformAction(project.id, featureKey, 'analysis', project.name);
       if (!permission.allowed) {
@@ -1355,9 +1365,9 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         toast.error('The selected playback worksheet has no data rows.');
         return;
       }
-      const { replacedSteps, firstReplacedStepIndex } = applyPlaybackDatasetRow(activeFlow, playbackDataset.rows[0]);
+      const { replacedSteps } = applyDatasetRow(activeFlow, playbackDataset.rows[0]);
       if (replacedSteps === 0) {
-        toast.error('No recorded input steps match the dataset columns. Match a column to a field name/placeholder or use {{columnName}} in the recorded input value.');
+        toast.error(noMatchMessage(activeFlow, playbackDataset.headers), { duration: 15000 });
         return;
       }
       dataRun = {
@@ -1367,7 +1377,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         rowIndex: 0,
         passedRows: 0,
         failedRows: 0,
-        repeatFromStepIndex: firstReplacedStepIndex,
+        repeatFromStepIndex: findRepeatStart(activeFlow, playbackDataset.rows),
         reports: [],
         batchStartedAt: Date.now()
       };
@@ -1446,7 +1456,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       {
         timestamp: new Date().toLocaleTimeString(),
         level: 'info',
-        message: `🖥️ Environment Configured: Viewport ${playbackViewport} • Mode: ${otpEntryMode === 'live_browser' ? 'Headed Live Window (live OTP)' : isHeadlessPlayback ? 'Headless Driver' : 'Headed Live Window'} • Network: ${playbackNetwork}`
+        message: `🖥️ Environment Configured: Viewport ${playbackViewport} • Mode: ${!canShowPlaybackWindow ? 'Cloud Browser' : otpEntryMode === 'live_browser' ? 'Headed Live Window (live OTP)' : isHeadlessPlayback ? 'Headless Driver' : 'Headed Live Window'} • Network: ${playbackNetwork}`
       },
       {
         timestamp: new Date().toLocaleTimeString(),
@@ -1455,10 +1465,18 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       }
     ]);
     if (dataRun) {
+      const { usedColumns } = applyDatasetRow(activeFlow, dataRun.dataset.rows[0]);
+      const unusedColumns = dataRun.dataset.headers.filter(header => !usedColumns.includes(header));
       setPlaybackLogs(prev => [...prev, {
         timestamp: new Date().toLocaleTimeString(),
         level: 'info',
-        message: 'Login/setup runs on the first row. Later rows reuse that authenticated browser session and restart from the first dataset-matched input.'
+        message: dataRun.repeatFromStepIndex > 0
+          ? 'The OTP login runs once. Later data rows continue in the same logged-in browser.'
+          : 'Every data row runs the whole flow in a new browser.'
+      }, {
+        timestamp: new Date().toLocaleTimeString(),
+        level: unusedColumns.length > 0 ? 'warn' : 'info',
+        message: `File columns used: ${usedColumns.join(', ')}.${unusedColumns.length > 0 ? ` Not used (no matching field in this flow): ${unusedColumns.join(', ')}.` : ''}`
       }]);
     }
 
@@ -1472,7 +1490,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     if (!sourceFlow || !sourceFlow.steps || sourceFlow.steps.length === 0) return;
 
     const targetFlow = dataRun
-      ? applyPlaybackDatasetRow(sourceFlow, dataRun.dataset.rows[dataRun.rowIndex]).flow
+      ? applyDatasetRow(sourceFlow, dataRun.dataset.rows[dataRun.rowIndex]).flow
       : sourceFlow;
     const rowStartedAt = Date.now();
     const rowStepStatuses: Record<string, 'pending' | 'running' | 'passed' | 'failed' | 'skipped'> = {};
@@ -1760,7 +1778,8 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     };
 
     try {
-      const res = await fetch('/api/run-playback', {
+      playbackBaseUrlRef.current = useAgent ? PLAYBACK_AGENT_URL : '';
+      const res = await fetch(`${playbackBaseUrlRef.current}/api/run-playback`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
@@ -1771,10 +1790,10 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
           initialUrl: currentLiveUrl || targetUrl,
           browser: playbackSelectedBrowser,
           viewport: playbackViewport,
-          isHeadless: isHeadlessPlayback,
+          isHeadless: useAgent ? false : isHeadlessPlayback,
           stream: true,
           playbackSessionId: playbackSessionIdRef.current,
-          retainBrowserSession: Boolean(dataRun && dataRun.rowIndex < dataRun.dataset.rows.length - 1),
+          retainBrowserSession: Boolean(dataRun && dataRun.repeatFromStepIndex > 0 && dataRun.rowIndex < dataRun.dataset.rows.length - 1),
           startStepIndex: dataRun && dataRun.rowIndex > 0 && playbackRepeatFromUrlRef.current
             ? dataRun.repeatFromStepIndex
             : 0,
@@ -1783,9 +1802,12 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
           otpEntryMode,
           projectId: project?.id,
           projectName: project?.name,
-          jiraConfig: project?.jiraConfig,
-          githubConfig: project?.githubConfig,
-          slackConfig: project?.slackConfig,
+          // Access tokens stay on the AutomatiQA server.
+          ...(useAgent ? {} : {
+            jiraConfig: project?.jiraConfig,
+            githubConfig: project?.githubConfig,
+            slackConfig: project?.slackConfig
+          }),
           appUrl: project?.appUrl || targetUrl,
           syntheticUsers: project?.syntheticUsers
         })
@@ -1822,6 +1844,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
                     } else if (
                       eventData.type === 'repeat_boundary' &&
                       dataRun?.rowIndex === 0 &&
+                      dataRun.repeatFromStepIndex > 0 &&
                       eventData.stepIndex === dataRun.repeatFromStepIndex &&
                       eventData.url
                     ) {
@@ -1848,6 +1871,22 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
                       clearTimeout(prepTimer);
                       setIsPreparingPlayback(false);
                       setPendingOtp(null);
+                      if (useAgent && eventData.type === 'done' && project?.slackConfig?.enabled) {
+                        void fetch('/api/run-playback/notify', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            slackConfig: project.slackConfig,
+                            projectName: project.name,
+                            url: eventData.finalUrl || currentLiveUrl || targetUrl,
+                            totalSteps: steps.length,
+                            passedCount: eventData.passedCount,
+                            skippedCount: eventData.skippedCount,
+                            failedStep: eventData.failedAtStep,
+                            error: eventData.error
+                          })
+                        }).catch(error => console.error('[RecordAndPlay] Slack notification failed:', error));
+                      }
                       if (eventData.type === 'done' && !eventData.success && eventData.failedAtStep) {
                         hasFailed = true;
                         setPlaybackFailureInfo({
@@ -2313,14 +2352,14 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     playbackSessionIdRef.current = '';
     playbackRepeatFromUrlRef.current = '';
     if (playbackSessionId) {
-      void fetch('/api/run-playback/session/close', {
+      void fetch(`${playbackBaseUrlRef.current}/api/run-playback/session/close`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: playbackSessionId })
       }).catch(error => console.error('[RecordAndPlay] Failed to close playback browser session:', error));
     }
     if (pendingOtp?.sessionId) {
-      void fetch('/api/run-playback/otp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: pendingOtp.sessionId, cancel: true }) }).catch(() => {});
+      void fetch(`${playbackBaseUrlRef.current}/api/run-playback/otp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: pendingOtp.sessionId, cancel: true }) }).catch(() => {});
     }
     playbackCancelRef.current = true;
     playbackPauseRef.current = false;
@@ -2347,16 +2386,22 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
   };
 
   const handleSubmitPlaybackOtp = async () => {
-    if (!pendingOtp || (pendingOtp.mode !== 'live_browser' && !/^\d{6,8}$/.test(otpValue.trim()))) return;
+    if (!pendingOtp || (pendingOtp.mode !== 'live_browser' && !/^\d{4,8}$/.test(otpValue.trim()))) return;
     setOtpSubmitting(true);
     try {
-      const response = await fetch('/api/run-playback/otp', {
+      const sendOtp = () => fetch(`${playbackBaseUrlRef.current}/api/run-playback/otp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pendingOtp.mode === 'live_browser'
           ? { sessionId: pendingOtp.sessionId, continue: true }
           : { sessionId: pendingOtp.sessionId, otp: otpValue.trim() })
       });
+      let response = await sendOtp();
+      // 410: another cloud server answered, not the one that runs this playback.
+      for (let retry = 0; retry < 5 && response.status === 410; retry++) {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        response = await sendOtp();
+      }
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'Could not submit OTP. Replay playback if this session has ended.');
       setPlaybackLogs(prev => [...prev, { timestamp: new Date().toLocaleTimeString(), level: 'info', message: pendingOtp.mode === 'live_browser' ? 'Tester completed OTP in the live browser; code was not captured.' : 'Tester submitted OTP; code was not saved to playback logs.' }]);
@@ -3801,6 +3846,25 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
     setIsStartModalOpen(true);
   };
 
+  /** Charges one started web recording to the project; an uncharged recording is stopped. */
+  const chargeWebRecording = async (details: string, stopSession: () => Promise<unknown>) => {
+    const deduction = await deductProjectCredits(
+      project.id,
+      'record_play_web',
+      'analysis',
+      { name: user.name, email: user.email },
+      { projectName: project.name, userStoryId: 'REC-SESSION', details, outputType: 'Interactive Live Recording Session' }
+    );
+    if (!deduction.success) {
+      await stopSession().catch(error => console.error('[RecordAndPlay] Failed to stop uncharged recording:', error));
+      setSessionId(null);
+      sessionIdRef.current = null;
+      setShowLiveRecorder(false);
+      throw new Error(deduction.error || 'Could not deduct recording credits. Recording was stopped.');
+    }
+    toast.success(`Recording started! ${deduction.deducted} credits deducted. Remaining: ${deduction.remainingCredits}`);
+  };
+
   const confirmStartRecording = async (retryCount = 0) => {
     // Project-Level Credit Check (Trial: 200 credits, Paid: 1,000 credits)
     const recFeature = platform === 'mobile' ? 'Automation - Record and play - Mobile app' : 'Automation - Record and play - Web app';
@@ -4129,21 +4193,8 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         toast.success(`Extension recording started (${transport === 'direct' ? 'Direct' : 'Backend'} transport)`);
         toast.info('Interact with your application in the newly opened tab. Steps stream back here live.');
 
-        // Deduct 50 credits on START RECORDING click
-        addTokenLog({
-          user: user.name,
-          userEmail: user.email,
-          workspace: (user as any).company || 'AutomatiQA Workspace',
-          project: project.name,
-          userStoryId: 'REC-SESSION',
-          feature: 'Automation - Record and play - Web app',
-          inputModality: 'URL',
-          inputModalityDetails: `Web URL Recording (Extension): ${fullUrl}`,
-          outputType: 'Interactive Live Recording Session',
-          itemsGenerated: 1,
-          creditsConsumed: 50,
-          cached: false
-        });
+        // Charged after the tab opens: waiting first could make the browser block the new tab.
+        await chargeWebRecording(`Web URL Recording (Extension): ${fullUrl}`, () => stopExtensionRecording(started.sessionId));
 
         setIsStarting(false);
         return;
@@ -4258,21 +4309,11 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
             : 'Codegen';
           toast.success(`${modeLabel} recording started${modeInfo}`);
           
-          // Deduct 50 credits on START RECORDING click
-          addTokenLog({
-            user: user.name,
-            userEmail: user.email,
-            workspace: (user as any).company || 'AutomatiQA Workspace',
-            project: project.name,
-            userStoryId: 'REC-SESSION',
-            feature: 'Automation - Record and play - Web app',
-            inputModality: 'URL',
-            inputModalityDetails: `Web URL Recording: ${fullUrl}`,
-            outputType: 'Interactive Live Recording Session',
-            itemsGenerated: 1,
-            creditsConsumed: 50,
-            cached: false
-          });
+          await chargeWebRecording(`Web URL Recording: ${fullUrl}`, () => fetch('/api/stop-recording', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: data.sessionId })
+          }));
         } else if (recordingMode === 'manual') {
           // Manual recording mode resilience fallback
           const fallbackSessionId = `rec-${Date.now().toString(36)}-${Math.random().toString(36).substring(7)}`;
@@ -4280,21 +4321,8 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
           sessionIdRef.current = fallbackSessionId;
           toast.success('Manual recording started');
 
-          // Deduct 50 credits on START RECORDING click (manual fallback)
-          addTokenLog({
-            user: user.name,
-            userEmail: user.email,
-            workspace: (user as any).company || 'AutomatiQA Workspace',
-            project: project.name,
-            userStoryId: 'REC-SESSION',
-            feature: 'Automation - Record and play - Web app',
-            inputModality: 'URL',
-            inputModalityDetails: `Web URL Recording: ${fullUrl}`,
-            outputType: 'Interactive Live Recording Session',
-            itemsGenerated: 1,
-            creditsConsumed: 50,
-            cached: false
-          });
+          // This session exists only in the browser, so there is nothing to stop on the server.
+          await chargeWebRecording(`Web URL Recording: ${fullUrl}`, async () => {});
         } else {
           throw new Error(data.error || 'Failed to start session');
         }
@@ -5002,6 +5030,82 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
     return false;
   };
 
+  // --- Mobile App project bridge -------------------------------------------
+  // The embedded mobile recorder edits this project's mobile Record & Play
+  // flows, scripts and folders. This page stays the only writer: it sends the
+  // mobile subset to the frame and merges the frame's saves back through
+  // onUpdateProject, exactly like web saves. Web items are never touched.
+  const getMobileProjectSubset = (source: Project) => {
+    const mobileFlows = (source.recordedFlows || []).filter(f => f && f.id && getFlowPlatform(f) === 'mobile');
+    const mobileScripts = (source.automationScripts || []).filter(s => s && s.id && getScriptPlatform(s) === 'mobile' && isRecordPlayScript(s));
+    const referencedFolderIds = new Set([...mobileFlows, ...mobileScripts].map(item => item.folderId).filter(Boolean) as string[]);
+    const mobileFolders = (source.automationFolders || []).filter(f => f && f.id && (f.platform === 'mobile' || referencedFolderIds.has(f.id)));
+    return { recordedFlows: mobileFlows, automationScripts: mobileScripts, automationFolders: mobileFolders };
+  };
+
+  const postMobileProjectSnapshot = () => {
+    const frame = document.getElementById('mobile-apk-live-frame') as HTMLIFrameElement | null;
+    if (!frame?.contentWindow) return;
+    frame.contentWindow.postMessage({
+      type: 'AUTOMATIQA_HOST_PROJECT',
+      project: { id: project.id, name: project.name, ...getMobileProjectSubset(project) }
+    }, MOBILE_APP_ORIGIN);
+  };
+
+  // Keep the frame in step with every project change (including its own saves).
+  useEffect(() => {
+    postMobileProjectSnapshot();
+  }, [project]);
+
+  useEffect(() => {
+    const handleMobileProjectMessage = async (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || (data.type !== 'AUTOMATIQA_MOBILE_READY' && data.type !== 'AUTOMATIQA_MOBILE_PROJECT_UPDATE')) return;
+      const frame = document.getElementById('mobile-apk-live-frame') as HTMLIFrameElement | null;
+      if (event.origin !== MOBILE_APP_ORIGIN || !frame?.contentWindow || event.source !== frame.contentWindow) return;
+
+      if (data.type === 'AUTOMATIQA_MOBILE_READY') {
+        postMobileProjectSnapshot();
+        return;
+      }
+
+      const reply = (success: boolean, error?: string) => {
+        frame.contentWindow?.postMessage({ type: 'AUTOMATIQA_MOBILE_PROJECT_UPDATE_RESULT', requestId: data.requestId, success, error }, MOBILE_APP_ORIGIN);
+      };
+      if (typeof data.requestId !== 'string') return;
+      if (data.projectId !== project.id) {
+        reply(false, 'The selected project changed. Reload the Mobile App panel and save again.');
+        return;
+      }
+      if (!Array.isArray(data.recordedFlows) || !Array.isArray(data.automationScripts) || !Array.isArray(data.automationFolders)) {
+        reply(false, 'Invalid mobile project update.');
+        return;
+      }
+
+      // Replace this project's mobile items with the frame's copy. Items the
+      // frame deleted disappear; anything outside the mobile subset is kept.
+      const current = getMobileProjectSubset(project);
+      const replaceById = replaceMobileSubset;
+      const forcePlatform = <T extends object>(items: T[]) => items.map(item => ({ ...item, platform: 'mobile' as const }));
+
+      try {
+        await onUpdateProject({
+          ...project,
+          recordedFlows: replaceById(project.recordedFlows || [], current.recordedFlows, forcePlatform(data.recordedFlows)),
+          automationScripts: replaceById(project.automationScripts || [], current.automationScripts, forcePlatform(data.automationScripts)),
+          automationFolders: replaceById(project.automationFolders || [], current.automationFolders, data.automationFolders)
+        });
+        reply(true);
+      } catch (error: any) {
+        console.error('[RecordAndPlay] Mobile project update failed:', error);
+        reply(false, error?.message || 'Could not save to the project.');
+      }
+    };
+
+    window.addEventListener('message', handleMobileProjectMessage);
+    return () => window.removeEventListener('message', handleMobileProjectMessage);
+  }, [project, onUpdateProject]);
+
   const effectiveFlows = useMemo(() => {
     const map = new Map<string, RecordedFlow>();
     (flows || []).forEach(f => { if (f && f.id) map.set(f.id, f); });
@@ -5649,111 +5753,37 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
   };
 
   const handleDeleteFolder = async (folderId: string, folderName?: string) => {
-    const idsAndNamesToDelete = [folderId];
-    if (folderName) idsAndNamesToDelete.push(folderName);
-    addDeletedIds(idsAndNamesToDelete, project.id);
-
-    const updatedFolders = (project.automationFolders || []).filter(f => 
-      f.id !== folderId && (!folderName || (f.name || '').toLowerCase() !== folderName.toLowerCase())
-    );
-
-    const updatedFlows = (project.recordedFlows || []).map(f => {
-      if (f.folderId === folderId || (folderName && f.folderName?.toLowerCase() === folderName.toLowerCase())) {
-        return { ...f, folderId: undefined, folderName: undefined };
-      }
-      return f;
-    });
-
-    const updatedVideoFlows = (project.uploadVideoFlows || []).map(f => {
-      if (f.folderId === folderId || (folderName && f.folderName?.toLowerCase() === folderName.toLowerCase())) {
-        return { ...f, folderId: undefined, folderName: undefined };
-      }
-      return f;
-    });
-
-    const updatedScripts = (project.automationScripts || []).map(s => {
-      if (s.folderId === folderId || (folderName && s.folderName?.toLowerCase() === folderName.toLowerCase())) {
-        return { ...s, folderId: undefined, folderName: undefined };
-      }
-      return s;
-    });
-
-    try {
-      await onUpdateProject({
-        ...project,
-        automationFolders: updatedFolders,
-        recordedFlows: updatedFlows,
-        uploadVideoFlows: updatedVideoFlows,
-        automationScripts: updatedScripts
-      });
-      if (activeFolderId === folderId || (folderName && activeFolderId === folderName)) {
-        setActiveFolderId(null);
-        setActiveFolderType(null);
-      }
-      setSelectedFolderIds(prev => {
-        const next = new Set(prev);
-        next.delete(folderId);
-        return next;
-      });
-      toast.success('Folder permanently deleted');
-    } catch (error) {
-      toast.error('Failed to delete folder');
+    // Flows and scripts in the folder are kept and shown outside folders.
+    const nameKey = (folderName || '').toLowerCase();
+    const matchingIds = (project.automationFolders || [])
+      .filter(f => f.id === folderId || (nameKey && (f.name || '').toLowerCase() === nameKey))
+      .map(f => f.id);
+    addDeletedIds([folderId, ...matchingIds], project.id);
+    if (activeFolderId === folderId || (folderName && activeFolderId === folderName)) {
+      setActiveFolderId(null);
+      setActiveFolderType(null);
     }
+    setSelectedFolderIds(prev => {
+      const next = new Set(prev);
+      next.delete(folderId);
+      return next;
+    });
+    toast.success('Folder deleted');
   };
 
   const handleDeleteBulkFolders = async (foldersToDelete: Array<{ id: string; name?: string }>) => {
-    const idsAndNamesToDelete: string[] = [];
-    foldersToDelete.forEach(f => {
-      idsAndNamesToDelete.push(f.id);
-      if (f.name) idsAndNamesToDelete.push(f.name);
-    });
-    addDeletedIds(idsAndNamesToDelete, project.id);
-
     const folderIdsSet = new Set(foldersToDelete.map(f => f.id));
     const folderNamesSet = new Set(foldersToDelete.map(f => (f.name || '').toLowerCase()).filter(Boolean));
-
-    const updatedFolders = (project.automationFolders || []).filter(f => 
-      !folderIdsSet.has(f.id) && (!f.name || !folderNamesSet.has(f.name.toLowerCase()))
-    );
-
-    const updatedFlows = (project.recordedFlows || []).map(f => {
-      if ((f.folderId && folderIdsSet.has(f.folderId)) || (f.folderName && folderNamesSet.has(f.folderName.toLowerCase()))) {
-        return { ...f, folderId: undefined, folderName: undefined };
-      }
-      return f;
-    });
-
-    const updatedVideoFlows = (project.uploadVideoFlows || []).map(f => {
-      if ((f.folderId && folderIdsSet.has(f.folderId)) || (f.folderName && folderNamesSet.has(f.folderName.toLowerCase()))) {
-        return { ...f, folderId: undefined, folderName: undefined };
-      }
-      return f;
-    });
-
-    const updatedScripts = (project.automationScripts || []).map(s => {
-      if ((s.folderId && folderIdsSet.has(s.folderId)) || (s.folderName && folderNamesSet.has(s.folderName.toLowerCase()))) {
-        return { ...s, folderId: undefined, folderName: undefined };
-      }
-      return s;
-    });
-
-    try {
-      await onUpdateProject({
-        ...project,
-        automationFolders: updatedFolders,
-        recordedFlows: updatedFlows,
-        uploadVideoFlows: updatedVideoFlows,
-        automationScripts: updatedScripts
-      });
-      if (activeFolderId && (folderIdsSet.has(activeFolderId) || folderNamesSet.has(activeFolderId.toLowerCase()))) {
-        setActiveFolderId(null);
-        setActiveFolderType(null);
-      }
-      setSelectedFolderIds(new Set());
-      toast.success(`${foldersToDelete.length} folder(s) permanently deleted`);
-    } catch (error) {
-      toast.error('Failed to delete selected folders');
+    const matchingIds = (project.automationFolders || [])
+      .filter(f => folderIdsSet.has(f.id) || folderNamesSet.has((f.name || '').toLowerCase()))
+      .map(f => f.id);
+    addDeletedIds([...folderIdsSet, ...matchingIds], project.id);
+    if (activeFolderId && (folderIdsSet.has(activeFolderId) || folderNamesSet.has(activeFolderId.toLowerCase()))) {
+      setActiveFolderId(null);
+      setActiveFolderType(null);
     }
+    setSelectedFolderIds(new Set());
+    toast.success(`${foldersToDelete.length} folder(s) deleted`);
   };
 
   const handleDeleteFlow = async (flowId: string, e: React.MouseEvent) => {
@@ -5805,39 +5835,11 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
         setRefineInstructions('');
       }
 
-      try {
-        await onUpdateProject({
-          ...project,
-          recordedFlows: updatedFlows
-        });
-        toast.success('Flow deleted successfully');
-      } catch (error) {
-        toast.error('Failed to delete flow');
-      }
+      toast.success('Flow deleted successfully');
     } else if (targetItem.type === 'upload_video') {
-      const updatedUploadFlows = (project.uploadVideoFlows || []).filter(f => f.id !== targetItem.id);
-
-      try {
-        await onUpdateProject({
-          ...project,
-          uploadVideoFlows: updatedUploadFlows
-        });
-        toast.success('Upload video flow deleted successfully');
-      } catch (error) {
-        toast.error('Failed to delete upload video flow');
-      }
+      toast.success('Upload video flow deleted successfully');
     } else {
-      const updatedScripts = (project.automationScripts || []).filter(s => s.id !== targetItem.id);
-
-      try {
-        await onUpdateProject({
-          ...project,
-          automationScripts: updatedScripts
-        });
-        toast.success('Script deleted successfully');
-      } catch (error) {
-        toast.error('Failed to delete script');
-      }
+      toast.success('Script deleted successfully');
     }
   };
 
@@ -7308,7 +7310,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                   type="button"
                   onClick={() => {
                     const iframe = document.getElementById('mobile-apk-live-frame') as HTMLIFrameElement;
-                    const url = `https://automatiqa-mobile-410621921692.asia-south1.run.app/?bypass=true&email=${encodeURIComponent(user?.email || '')}&name=${encodeURIComponent(user?.name || '')}&role=${encodeURIComponent(user?.role || '')}&projectId=${encodeURIComponent(project?.id || '')}`;
+                    const url = `https://automatiqa-mobile-410621921692.asia-south1.run.app/?bypass=true&email=${encodeURIComponent(user?.email || '')}&name=${encodeURIComponent(user?.name || '')}&role=${encodeURIComponent(user?.role || '')}&projectId=${encodeURIComponent(project?.id || '')}&creditBridge=1&projectBridge=1`;
                     if (iframe) iframe.src = url;
                   }}
                   className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer"
@@ -7323,7 +7325,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
             <div className="w-full h-[calc(100vh-210px)] min-h-[780px] bg-slate-950 rounded-[2.5rem] border border-slate-900 shadow-2xl overflow-hidden relative">
               <iframe
                 id="mobile-apk-live-frame"
-                src={`https://automatiqa-mobile-410621921692.asia-south1.run.app/?bypass=true&email=${encodeURIComponent(user?.email || '')}&name=${encodeURIComponent(user?.name || '')}&role=${encodeURIComponent(user?.role || '')}&projectId=${encodeURIComponent(project?.id || '')}`}
+                src={`https://automatiqa-mobile-410621921692.asia-south1.run.app/?bypass=true&email=${encodeURIComponent(user?.email || '')}&name=${encodeURIComponent(user?.name || '')}&role=${encodeURIComponent(user?.role || '')}&projectId=${encodeURIComponent(project?.id || '')}&creditBridge=1&projectBridge=1`}
                 className="w-full h-full border-none"
                 title="Mobile App Testing & Recording"
                 allow="camera; microphone; clipboard-read; clipboard-write; display-capture; geolocation"
@@ -9197,7 +9199,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                     onClick={async () => {
                       const success = await deductExportCredits(
                         project.id,
-                        'record_play_web',
+                        (platform as string) === 'mobile' ? 'record_play_mobile' : 'record_play_web',
                         user,
                         'Copy Flow Script',
                         project.name
@@ -10829,7 +10831,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                         <FileSpreadsheet size={14} /> Data-Driven Playback <span className="text-[9px] text-slate-400">(Optional)</span>
                       </h4>
                       <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
-                        Replay once per dataset row. Column headers should match recorded field names/placeholders, or use <code className="text-teal-300">{'{{columnName}}'}</code> in a recorded input value.
+                        Runs the flow once per row. Columns fill the fields you typed or selected in the recording, so name them like those fields (for example First Name). Clicks stay as recorded. You can also use <code className="text-teal-300">{'{{columnName}}'}</code> in a recorded input value.
                       </p>
                     </div>
                     <input
@@ -10918,16 +10920,34 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                         Execution Mode
                       </label>
                       <button 
-                        onClick={() => setIsHeadlessPlayback(!isHeadlessPlayback)}
+                        onClick={handleToggleExecutionMode}
+                        disabled={agentState === 'checking'}
+                        title={isLocalServer ? undefined : useAgent ? 'Click to run on the AutomatiQA server' : 'Click to open a real browser window on this computer'}
                         className={`w-full py-2.5 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-between ${
                           isHeadlessPlayback 
                             ? 'bg-purple-950/40 border-purple-500/40 text-purple-300' 
                             : 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
                         }`}
                       >
-                        <span>{isHeadlessPlayback ? '👻 Headless Driver' : '🖥️ Headed Live Window'}</span>
-                        <span className="text-[9px] uppercase font-mono">{isHeadlessPlayback ? 'Fast' : 'Interactive'}</span>
+                        <span>{agentState === 'checking' ? 'Looking for the agent...' : !canShowPlaybackWindow ? '☁️ Cloud Browser' : isHeadlessPlayback ? '👻 Headless Driver' : '🖥️ Headed Live Window'}</span>
+                        <span className="text-[9px] uppercase font-mono">{!canShowPlaybackWindow ? 'Server' : isHeadlessPlayback ? 'Fast' : 'Interactive'}</span>
                       </button>
+                      {!isLocalServer && useAgent && <p className="mt-1.5 text-[10px] text-emerald-300">Agent connected. The browser opens on this computer.</p>}
+                      {!isLocalServer && !agentState && <p className="mt-1.5 text-[10px] text-slate-400">Click to use a real browser window on this computer.</p>}
+                      {agentState === 'checking' && <p className="mt-1.5 text-[10px] text-amber-300">If your browser asks for permission, click Allow.</p>}
+                      {(agentState === 'not_found' || agentState === 'outdated') && (
+                        <div className="mt-1.5 space-y-1.5 text-[10px] text-amber-300">
+                          <p>
+                            {agentState === 'outdated'
+                              ? 'Your AutomatiQA agent is too old. Close it and download the new one.'
+                              : 'The AutomatiQA agent is not running on this computer. Download it, extract the ZIP file, start "Start AutomatiQA Agent.bat" and keep its window open. Already running? Allow local network access for this page in your browser.'}
+                          </p>
+                          <div className="flex gap-3 font-bold">
+                            <a href="/api/playback-agent/download" className="text-indigo-300 underline">Download agent</a>
+                            <button type="button" onClick={() => void connectPlaybackAgent()} className="text-indigo-300 underline">Check again</button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Network Throttling */}
@@ -10955,9 +10975,9 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                       <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">OTP Entry Mode</label>
                       <select value={otpEntryMode} onChange={e => setOtpEntryMode(e.target.value as 'popup' | 'live_browser')} className="w-full bg-slate-900 border border-slate-800 text-white text-xs rounded-xl px-3 py-2.5 outline-none focus:border-indigo-500 font-mono">
                         <option value="popup">Enter code in AutomatiQA popup</option>
-                        <option value="live_browser">Enter on live browser screen</option>
+                        {canShowPlaybackWindow && <option value="live_browser">Enter on live browser screen</option>}
                       </select>
-                      {otpEntryMode === 'live_browser' && <p className="mt-1.5 text-[10px] text-amber-300">Opens a visible browser window on the playback server machine.</p>}
+                      {otpEntryMode === 'live_browser' && <p className="mt-1.5 text-[10px] text-amber-300">Opens a visible browser window on this computer.</p>}
                     </div>
                   </div>
                 </div>
@@ -11933,16 +11953,16 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
               <div className="rounded-xl bg-indigo-500/15 p-3 text-indigo-300"><ShieldCheck size={22} /></div>
               <div><h2 className="text-lg font-black">TOTP Verification Required</h2><p className="text-xs text-slate-400">The active playback session is paused.</p></div>
             </div>
-            <p className="mb-5 text-sm text-slate-300">{pendingOtp.mode === 'live_browser' ? 'Enter and submit your authenticator code in the visible browser window. Playback will resume automatically after verification; use the button below only if it does not continue. The code is not captured by AutomatiQA.' : 'Enter the current authenticator code to continue playback. The code is sent to the active Playwright session and is not saved in reports.'}</p>
+            <p className="mb-5 text-sm text-slate-300">{pendingOtp.mode === 'live_browser' ? 'Enter and submit your authenticator code in the visible browser window. Playback will resume automatically after verification; use the button below only if it does not continue. The code is not captured by AutomatiQA.' : 'Enter the new code you just received (SMS, email or authenticator app) to continue playback. The code is sent to the active Playwright session and is not saved in reports.'}</p>
             {pendingOtp.screenshot && <img className="mb-5 max-h-40 w-full rounded-xl border border-slate-700 object-cover" src={pendingOtp.screenshot} alt="OTP verification screen" />}
             {pendingOtp.mode !== 'live_browser' && <>
-              <label htmlFor="playback-otp" className="mb-2 block text-xs font-bold uppercase tracking-wider text-slate-400">Authenticator code</label>
+              <label htmlFor="playback-otp" className="mb-2 block text-xs font-bold uppercase tracking-wider text-slate-400">Verification code (OTP)</label>
               <input id="playback-otp" autoFocus inputMode="numeric" autoComplete="one-time-code" maxLength={8} value={otpValue} onChange={e => setOtpValue(e.target.value.replace(/\D/g, '').slice(0, 8))} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-center font-mono text-xl tracking-[0.4em] outline-none focus:border-indigo-400" placeholder="••••••" />
             </>}
             <p className="mt-3 text-[11px] text-slate-500">Wait timeout: {Math.round(otpTimeoutMs / 60000)} minute(s). Rejected or expired codes can be retried.</p>
             <div className="mt-6 flex justify-end gap-3">
               <button type="button" onClick={handleStopPlayback} className="rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-bold text-slate-300 hover:bg-slate-800">Stop playback</button>
-              <button type="submit" disabled={otpSubmitting || (pendingOtp.mode !== 'live_browser' && !/^\d{6,8}$/.test(otpValue.trim()))} className="flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-black uppercase tracking-wider text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40">{otpSubmitting && <Loader2 size={14} className="animate-spin" />} {pendingOtp.mode === 'live_browser' ? 'I completed OTP — Resume' : 'Submit OTP'}</button>
+              <button type="submit" disabled={otpSubmitting || (pendingOtp.mode !== 'live_browser' && !/^\d{4,8}$/.test(otpValue.trim()))} className="flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-black uppercase tracking-wider text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40">{otpSubmitting && <Loader2 size={14} className="animate-spin" />} {pendingOtp.mode === 'live_browser' ? 'I completed OTP — Resume' : 'Submit OTP'}</button>
             </div>
           </form>
         </div>, document.body

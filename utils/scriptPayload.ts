@@ -86,6 +86,47 @@ export const assemblePayloads = (records: Array<Record<string, any>>): Map<strin
   return result;
 };
 
+/**
+ * True when a payload has file entries but no code at all: the shape left by
+ * the compact project copy that keeps only file names/paths. Saving it would
+ * replace stored code with empty files.
+ */
+export const isHollowPayload = (payload: ScriptPayload): boolean => {
+  const files = (payload?.files || []).filter(file => file?.path);
+  return !hasRealCode(payload?.content) && files.length > 0 &&
+    files.every(file => !String(file.content ?? '').trim());
+};
+
+/**
+ * Placeholder comments older saves put in `content` when the code lived only
+ * in the files array (e.g. "/* POM Suite with 3 files. Preserved in files
+ * array. *\/"). They are not code and must not count as such.
+ */
+const PLACEHOLDER_CONTENT = /^\s*\/\*\s*(?:POM Suite with \d+ files?|Stored with \d+ files?|Unified POM Suite \(\d+ files?\))[^*]*\*\/\s*$/i;
+export const hasRealCode = (text: unknown): boolean => {
+  const value = String(text ?? '');
+  return Boolean(value.trim()) && !PLACEHOLDER_CONTENT.test(value);
+};
+
+/**
+ * Fills code the incoming copy lost (empty content or empty files) from the
+ * stored payload. Files present only in the stored payload are not re-added,
+ * so deliberately removed files stay removed; files with code keep the
+ * incoming (newer) version.
+ */
+export const fillMissingCode = (incoming: ScriptPayload, stored: ScriptPayload | undefined): ScriptPayload => {
+  if (!stored) return incoming;
+  const storedFiles = new Map((stored.files || []).map(file => [file.path, String(file.content ?? '')]));
+  return {
+    content: hasRealCode(incoming.content) || !hasRealCode(stored.content) ? incoming.content : stored.content,
+    files: (incoming.files || []).map(file => {
+      const code = String(file?.content ?? '');
+      const storedCode = storedFiles.get(file?.path);
+      return !code.trim() && storedCode && storedCode.trim() ? { ...file, content: storedCode } : file;
+    }),
+  };
+};
+
 /** Length the emergency Firestore pruning silently cut long strings to. */
 export const SILENT_TRUNCATION_LENGTH = 5000;
 
@@ -98,8 +139,8 @@ export const SILENT_TRUNCATION_LENGTH = 5000;
 const isShortenedCopy = (current: string | undefined, full: string): boolean => {
   const cur = String(current ?? '');
   const complete = String(full || '');
-  if (!complete.trim() || cur === complete) return false;
-  if (!cur.trim()) return true;
+  if (!hasRealCode(complete) || cur === complete) return false;
+  if (!hasRealCode(cur)) return true;
   if (hasStorageMarker(cur)) return true;
   return cur.length === SILENT_TRUNCATION_LENGTH && complete.length > cur.length && complete.startsWith(cur);
 };
@@ -144,6 +185,11 @@ export const restoreScriptPayloads = <T extends { id: string; content?: string; 
   }
 
   const stillTrimmed = hasStorageMarker(next.content) || (next.files || []).some((file: any) => hasStorageMarker(file?.content));
+  if (!stillTrimmed && !next.contentIncomplete && isHollowPayload({ content: next.content || '', files: next.files || [] })) {
+    // File names survive but the code exists nowhere: say so instead of
+    // showing empty editors.
+    next = { ...next, contentIncomplete: true };
+  }
   if (stillTrimmed) {
     next = {
       ...next,
