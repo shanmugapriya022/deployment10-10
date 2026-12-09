@@ -1,0 +1,15 @@
+{
+  "name": "automatiqa-backup-mirror",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "engines": { "node": "22" },
+  "scripts": {
+    "test:emulator": "npx --yes firebase-tools@15.37.0 emulators:exec --project demo-mirror --only firestore \"node test.mjs\""
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.3.0"
+  }
+}

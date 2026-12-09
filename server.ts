@@ -1,9 +1,16 @@
 import "dotenv/config";
+import { isMobileAppTarget, sanitizeUrl, unwrapProxyUrl } from "./utils/playbackUrls";
+import { registerPlaybackRoutes } from "./services/playbackEngine";
+import { notifyPlaybackFinished } from "./services/playbackNotification";
+import { buildPlaybackAgentZip } from "./services/playbackAgentPackage";
 import { setupPlaywrightBrowsersPath, findChromiumExecutable, ensurePlaywrightReady, launchPlaywrightBrowser } from "./services/playwrightEnv";
 import express from "express";
 import cors from "cors";
 import compression from "compression";
 import fs from "fs";
+import { DOCUMENT_UNREADABLE_CODE } from "./utils/documentReadability";
+import { checkAppUrlReachable } from "./utils/appUrlCheck";
+import { buildUrlDocMatchPrompt, parseUrlDocMatchVerdict, isConfidentMismatch } from "./utils/urlDocMatch";
 import JSZip from "jszip";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -41,6 +48,8 @@ import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./serv
 import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
 import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
+import { fetchFigmaPreview, isFigmaUrl } from "./utils/figmaPreview";
+import { withNewestStoryText } from "./utils/userStoryEdits";
 import {
   LARGE_FILE_CONFIG,
   validateUploadedFile,
@@ -82,114 +91,11 @@ setTimeout(() => {
   }
 }, 500);
 
-export function isMobileAppTarget(urlStr: string): boolean {
-  if (!urlStr) return false;
-  const clean = urlStr.replace(/^https?:\/\//i, '').replace(/\/$/, '').toLowerCase();
-  if (clean.endsWith('.apk') || clean.includes('com.uploaded') || clean.includes('machaxi') || clean === 'com.uploaded.apk' || clean === 'com.uploaded.application') {
-    return true;
-  }
-  if (clean.startsWith('com.') || clean.startsWith('org.') || clean.startsWith('net.')) {
-    const parts = clean.split('.');
-    if (parts.length >= 2 && !['com', 'org', 'net', 'io', 'ai', 'co', 'app', 'dev', 'myshopify'].includes(parts[parts.length - 1])) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function unwrapProxyUrl(rawUrl: string): string {
-  if (!rawUrl || typeof rawUrl !== 'string') return '';
-  let url = rawUrl.trim();
-  let iterations = 0;
-  while (iterations < 5) {
-    iterations++;
-    if (url.includes('/api/proxy') && (url.includes('url=') || url.includes('targetUrl='))) {
-      try {
-        const dummyBase = 'http://localhost:3000';
-        const parsed = new URL(url.startsWith('http') || url.startsWith('//') ? url : `${dummyBase}${url.startsWith('/') ? '' : '/'}${url}`);
-        const target = parsed.searchParams.get('url') || parsed.searchParams.get('targetUrl');
-        if (target) {
-          url = decodeURIComponent(target).trim();
-          continue;
-        }
-      } catch (e) {
-        const match = url.match(/[?&](?:url|targetUrl)=([^&]+)/i);
-        if (match && match[1]) {
-          url = decodeURIComponent(match[1]).trim();
-          continue;
-        }
-      }
-    }
-    break;
-  }
-  return url;
-}
-
-export function urlsMatchOriginAndPath(actualUrlStr: string, expectedUrlStr: string): boolean {
-  if (!actualUrlStr || !expectedUrlStr) return false;
-  try {
-    const cleanActual = unwrapProxyUrl(actualUrlStr);
-    const cleanExpected = unwrapProxyUrl(expectedUrlStr);
-
-    const actual = new URL(cleanActual);
-    const expected = new URL(cleanExpected);
-
-    // 1. Host match (ignoring www. and casing)
-    const actHost = actual.hostname.toLowerCase().replace(/^www\./, '');
-    const expHost = expected.hostname.toLowerCase().replace(/^www\./, '');
-    if (actHost !== expHost) {
-      return false;
-    }
-
-    // 2. Port match if explicitly provided on both
-    if (actual.port && expected.port && actual.port !== expected.port) {
-      return false;
-    }
-
-    // 3. Path match (normalizing trailing slashes and index.html)
-    const normalizePath = (p: string) => {
-      let norm = p.replace(/\/+$/, '') || '/';
-      if (norm.endsWith('/index.html')) {
-        norm = norm.slice(0, -11) || '/';
-      }
-      return norm.toLowerCase();
-    };
-
-    return normalizePath(actual.pathname) === normalizePath(expected.pathname);
-  } catch (e) {
-    return actualUrlStr.toLowerCase().trim() === expectedUrlStr.toLowerCase().trim();
-  }
-}
-
 export function getMobileAppMockHtml(pkgName: string): string {
   const name = pkgName.replace(/^https?:\/\//i, '').replace(/\/$/, '');
   const displayTitle = name.includes('machaxi') ? 'MACHAXI ARENA' : name;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920"><rect width="1080" height="1920" fill="#0b1329"/><rect width="1080" height="80" fill="#030712"/><text x="60" y="52" fill="#94a3b8" font-family="sans-serif" font-size="32" font-weight="bold">09:41</text><rect y="80" width="1080" height="180" fill="#1e293b"/><text x="60" y="175" fill="#38bdf8" font-family="sans-serif" font-size="46" font-weight="900">${displayTitle}</text><rect x="40" y="290" width="1000" height="1550" rx="36" fill="#111827" stroke="#1f2937" stroke-width="4"/><text x="90" y="380" fill="#38bdf8" font-family="sans-serif" font-size="36" font-weight="bold">MOBILE APP PLAYBACK SESSION</text><text x="90" y="440" fill="#9ca3af" font-family="sans-serif" font-size="28">Package: ${name}</text><rect x="90" y="500" width="900" height="120" rx="20" fill="#030712" stroke="#374151" stroke-width="3"/><text x="130" y="572" fill="#e5e7eb" font-family="sans-serif" font-size="32">Execution Status: ACTIVE</text></svg>`;
   return `data:text/html,<html><head><title>Mobile App: ${name}</title><style>body{margin:0;background:%230b1329;display:flex;align-items:center;justify-content:center;height:100vh;overflow:hidden;}img{max-width:100%;max-height:100vh;object-fit:contain;}</style></head><body><img src="data:image/svg+xml;utf8,${encodeURIComponent(svg)}"/></body></html>`;
-}
-
-export function getFallbackScreenshotSvg(action: string, url: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800"><rect width="1280" height="800" fill="#0f172a"/><rect x="40" y="40" width="1200" height="720" rx="16" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/><text x="80" y="120" fill="#38bdf8" font-family="sans-serif" font-size="28" font-weight="bold">Playback Step Execution: ${action.toUpperCase()}</text><text x="80" y="170" fill="#94a3b8" font-family="sans-serif" font-size="20">Target: ${url || 'Active Mobile Device App'}</text><rect x="80" y="220" width="1120" height="480" rx="12" fill="#0f172a"/><text x="640" y="460" fill="#10b981" font-family="sans-serif" font-size="24" text-anchor="middle">✓ Step Executed Successfully</text></svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
-export function sanitizeUrl(rawUrl: string): string {
-  if (!rawUrl) return 'https://';
-  let url = unwrapProxyUrl(rawUrl.trim());
-  while (url.match(/^(https?:\/\/){2,}/i)) {
-    url = url.replace(/^(https?:\/\/)+/i, 'https://');
-  }
-  if (isMobileAppTarget(url)) {
-    return url;
-  }
-  if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('data:')) {
-    if (url.startsWith('localhost') || url.startsWith('127.0.0.1') || url.startsWith('192.168.') || url.startsWith('10.')) {
-      url = `http://${url}`;
-    } else {
-      url = `https://${url}`;
-    }
-  }
-  return url;
 }
 
 export type LaunchDiagnosticCode =
@@ -568,14 +474,6 @@ interface RecordingSession {
   status?: 'INITIALIZING' | 'PERMISSION_REQUESTED' | 'AUTHENTICATION_REQUIRED' | 'RECORDING_READY' | 'RECORDING' | 'STOPPED' | 'ERROR';
 }
 
-interface PersistentPlaybackSession {
-  browser: Browser;
-  context: BrowserContext;
-  page: Page;
-  pageMap: Map<string, Page>;
-  idleTimer?: ReturnType<typeof setTimeout>;
-}
-
 const sessions = new Map<string, RecordingSession>();
 const sessionPrimaryOrigins = new Map<string, string>();
 
@@ -632,6 +530,33 @@ async function classifyUrl(rawUrl: string): Promise<'direct' | 'proxy'> {
 }
 
 const PORT = Number(process.env.PORT || process.env.APP_PORT || 3000);
+/**
+ * Waits until a page has drawn visible content before it is captured. Single
+ * page apps (e.g. OrangeHRM) show an empty body for a second or more after
+ * DOMContentLoaded; a fixed 1s wait produced blank screenshots and empty
+ * element lists. Bounded, so a page that never renders text still continues.
+ */
+async function waitForRenderedContent(page: Page, timeoutMs = 6000): Promise<void> {
+  // A string expression avoids bundler helpers leaking into the browser context.
+  const hasVisibleContent = `(() => {
+    var body = document.body;
+    if (!body) return false;
+    if ((body.innerText || '').trim().length > 0) return true;
+    var els = document.querySelectorAll('input, button, img, svg, canvas, video, iframe');
+    for (var i = 0; i < els.length; i++) {
+      var r = els[i].getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return true;
+    }
+    return false;
+  })()`;
+  try {
+    await page.waitForFunction(hasVisibleContent, undefined, { timeout: timeoutMs, polling: 250 });
+  } catch {}
+  // Let images and fonts that the first render requested finish loading.
+  try { await page.waitForLoadState('networkidle', { timeout: 1500 }); } catch {}
+  await page.waitForTimeout(300);
+}
+
 /**
  * Opens a URL in the provided Playwright page using the classified mode.
  * Gives maximum reasonable opportunity to launch and become recordable.
@@ -693,20 +618,6 @@ async function openUrl(rawUrl: string, page: Page, sessionId?: string): Promise<
 }
 
 async function startServer() {
-  const playbackOtpWaiters = new Map<string, (otp: string) => void>();
-  const activePlaybackSessions = new Set<string>();
-  const queuedPlaybackOtps = new Map<string, string>();
-  const persistentPlaybackSessions = new Map<string, PersistentPlaybackSession>();
-  const playbackSessionCloseRequests = new Set<string>();
-  const closePersistentPlaybackSession = async (sessionId: string) => {
-    const session = persistentPlaybackSessions.get(sessionId);
-    if (!session) return;
-    persistentPlaybackSessions.delete(sessionId);
-    if (session.idleTimer) clearTimeout(session.idleTimer);
-    await session.browser.close().catch(error => {
-      console.error(`[Playback Engine] Failed to close retained browser session ${sessionId}:`, error);
-    });
-  };
   const app = express();
   app.use(compression());
   app.use(express.json({ limit: '100mb' }));
@@ -3480,6 +3391,17 @@ async function startServer() {
     }
   });
 
+  // Format + reachability check for the App URL of AI test case generation.
+  app.post("/api/check-app-url", async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    try {
+      const result = await checkAppUrlReachable(rawUrl, { timeoutMs: 10000 });
+      return res.json(result);
+    } catch (err: any) {
+      return res.json({ ok: false, normalizedUrl: rawUrl, error: err?.message || 'The application URL could not be checked.' });
+    }
+  });
+
   // ==========================================
   // UI Testing & Artifact Persistence Endpoints
   // ==========================================
@@ -4013,6 +3935,64 @@ async function startServer() {
     }
   });
 
+  // Deletes or restores items inside a project in this environment only. The
+  // shared project keeps the items; only the hidden ID list changes.
+  app.post('/api/projects/:id/environment-items', async (req, res) => {
+    try {
+      const environment = getProjectEnvironment();
+      if (!environment) return res.status(503).json({ success: false, error: 'Deleting is disabled: APP_ENVIRONMENT must be production or staging.' });
+      if (req.body?.environment !== environment) return res.status(409).json({ success: false, error: 'Frontend and server environment settings do not match. Nothing was changed.' });
+      if (!adminDb) return res.status(503).json({ success: false, error: 'Project storage is unavailable.' });
+      const projectId = String(req.params.id || '').trim();
+      if (!projectId || projectId.includes('/') || projectId.length > 200) {
+        return res.status(400).json({ success: false, error: 'A valid project ID is required.' });
+      }
+      const action = req.body?.action;
+      const itemIds: unknown = req.body?.itemIds;
+      if ((action !== 'delete' && action !== 'restore') || !Array.isArray(itemIds) || itemIds.length === 0 || itemIds.length > 5000 ||
+        !itemIds.every(id => typeof id === 'string' && id.trim() && id.length <= 200)) {
+        return res.status(400).json({ success: false, error: 'A valid action and item list are required.' });
+      }
+
+      const tokenVerification = await verifyFirebaseTokenHeader(req);
+      if (!tokenVerification.authenticated || !tokenVerification.userEmail) {
+        return res.status(401).json({ success: false, error: tokenVerification.error || 'Authentication is required.' });
+      }
+      const userEmail = tokenVerification.userEmail;
+      const [projectSnap, userSnap] = await Promise.all([
+        adminDb.collection('projects').doc(projectId).get(),
+        adminDb.collection('users').doc(userEmail).get()
+      ]);
+      if (!projectSnap.exists) return res.status(404).json({ success: false, error: 'Project not found.' });
+      const projectData = projectSnap.data() || {};
+      const userData = userSnap.data() || {};
+      const listValues = (value: any): string[] => (Array.isArray(value) ? value : Object.entries(value || {}).flat())
+        .filter((entry: unknown): entry is string => typeof entry === 'string').map((entry: string) => entry.trim());
+      const hasAccess = isSuperAdminEmailOrRole(userEmail, userData.role) ||
+        String(projectData.ownerEmail || projectData.data?.ownerEmail || '').toLowerCase().trim() === userEmail ||
+        listValues(projectData.allocatedUserEmails || projectData.data?.allocatedUserEmails).some(email => email.toLowerCase() === userEmail) ||
+        listValues(userData.assignedProjectIds).includes(projectId);
+      if (!hasAccess) return res.status(403).json({ success: false, error: 'You do not have access to this project.' });
+
+      const stateRef = getEnvironmentDeletionRef(environment, projectId);
+      const eventRef = stateRef.collection('events').doc();
+      const hiddenItemIds = await adminDb.runTransaction(async (transaction: any) => {
+        const stateSnap = await transaction.get(stateRef);
+        const hidden = new Set<string>(stateSnap.data()?.hiddenItemIds || []);
+        itemIds.forEach((id: string) => action === 'delete' ? hidden.add(id) : hidden.delete(id));
+        const timestamp = new Date().toISOString();
+        const nextHidden = Array.from(hidden);
+        transaction.set(stateRef, { environment, projectId, hiddenItemIds: nextHidden, updatedAt: timestamp }, { merge: true });
+        transaction.create(eventRef, { action: `${action}-items`, environment, projectId, itemIds, actor: userEmail, timestamp });
+        return nextHidden;
+      });
+      return res.json({ success: true, environment, projectId, hiddenItemIds });
+    } catch (error: any) {
+      console.error('[ProjectEnvironmentItems] Failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Could not update the deleted items in this environment.' });
+    }
+  });
+
   app.get('/api/projects/environment-deletion-ids', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -4029,7 +4009,11 @@ async function startServer() {
         .filter((state: any) => state.data()?.deleted === true)
         .map((state: any) => String(state.data()?.projectId || ''))
         .filter(Boolean);
-      return res.json({ success: true, environment, deletedProjectIds });
+      const hiddenItems = statesSnap.docs
+        .map((state: any) => state.data())
+        .filter((state: any) => Array.isArray(state?.hiddenItemIds) && state.hiddenItemIds.length > 0)
+        .map((state: any) => ({ environment, projectId: state.projectId, hiddenItemIds: state.hiddenItemIds }));
+      return res.json({ success: true, environment, deletedProjectIds, hiddenItems });
     } catch (error: any) {
       console.error('[ProjectVisibilityFallback] Failed:', error?.message || error);
       return res.status(500).json({ success: false, error: 'Could not load project visibility state.' });
@@ -4209,6 +4193,15 @@ async function startServer() {
           mergedProject[key] = mergeRecords(previousProject?.[key], projectData[key]);
         }
       });
+      if (Array.isArray(previousProject?.userStories) && Array.isArray(projectData.userStories)) {
+        const previousStories = new Map<string, any>(previousProject.userStories.map((story: any) => [String(story?.id), story]));
+        const incomingStories = new Map<string, any>(projectData.userStories.map((story: any) => [String(story?.id), story]));
+        mergedProject.userStories = mergedProject.userStories.map((story: any) => {
+          const previous = previousStories.get(String(story.id));
+          const incoming = incomingStories.get(String(story.id));
+          return previous && incoming ? withNewestStoryText(story, previous, incoming) : story;
+        });
+      }
       if (Array.isArray(previousProject?.apiWorkspaces) || Array.isArray(projectData.apiWorkspaces)) {
         mergedProject.apiWorkspaces = mergeRecords(previousProject?.apiWorkspaces, projectData.apiWorkspaces).map((workspace: any) => {
           const oldWorkspace = (previousProject?.apiWorkspaces || []).find((item: any) => item.id === workspace.id) || {};
@@ -4564,7 +4557,9 @@ async function startServer() {
       if (Array.isArray(stories)) {
         for (const s of stories) {
           if (s && s.id) {
-            existingMap.set(s.id, { ...existingMap.get(s.id), ...s, folderId: folderId || s.folderId });
+            const existingStory = existingMap.get(s.id);
+            const mergedStory = { ...existingStory, ...s, folderId: folderId || s.folderId };
+            existingMap.set(s.id, existingStory ? withNewestStoryText(mergedStory, existingStory, s) : mergedStory);
           }
         }
         if (folderId && existingMap.has(folderId)) {
@@ -5317,17 +5312,9 @@ async function startServer() {
         console.warn(`[UI Testing Capture] Soft navigation notice for ${targetUrl}:`, navErr?.message);
       }
 
-      // Allow network and DOM to settle briefly without hanging on long-polling connections
-      try {
-        await Promise.race([
-          page.waitForLoadState('load', { timeout: 2000 }),
-          page.waitForLoadState('networkidle', { timeout: 1500 }),
-          new Promise(r => setTimeout(r, 1000))
-        ]);
-      } catch (e) {}
-
-      // Extra short wait for SPA frameworks to mount components
-      await page.waitForTimeout(1000);
+      // Wait for the app to render (SPAs paint after DOMContentLoaded) so the
+      // screenshot and the extracted elements are not empty.
+      await waitForRenderedContent(page);
 
       // Extract rich DOM elements and content
       try {
@@ -5614,7 +5601,7 @@ async function startServer() {
             console.warn(`[Record & Play DOM Inspector] Navigation warning for ${pageUrl}: ${navErr.message}`);
           });
 
-          await page.waitForTimeout(1000);
+          await waitForRenderedContent(page);
 
           const title = await page.title().catch(() => pageUrl);
           pageTitles[pageUrl] = title;
@@ -6441,84 +6428,21 @@ async function startServer() {
       url = "https://" + url;
     }
 
-    console.log(`[Capture Figma] Capturing Figma design preview for: ${url}`);
-
-    const figmaEmbedUrl = `https://www.figma.com/embed?embed_host=share&url=${encodeURIComponent(url)}`;
-    let pageTitle = "Figma Design Specification";
-    let screenshot: string | null = null;
-
-    try {
-      // 1. Fetch metadata from Figma page to extract OpenGraph preview image
-      const figmaResp = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8'
-        },
-        signal: AbortSignal.timeout(10000)
-      });
-
-      const html = await figmaResp.text();
-      const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i) || html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i);
-      if (titleMatch && titleMatch[1]) {
-        pageTitle = titleMatch[1].replace(' | Figma', '').trim();
-      }
-
-      const ogImageMatch = html.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i) ||
-                           html.match(/<meta\s+name=["']twitter:image["']\s+content=["']([^"']+)["']/i);
-
-      if (ogImageMatch && ogImageMatch[1] && !ogImageMatch[1].includes('default_preview')) {
-        const imgUrl = ogImageMatch[1];
-        try {
-          const imgResp = await fetch(imgUrl, { signal: AbortSignal.timeout(8000) });
-          if (imgResp.ok) {
-            const buffer = Buffer.from(await imgResp.arrayBuffer());
-            const contentType = imgResp.headers.get('content-type') || 'image/png';
-            screenshot = `data:${contentType};base64,${buffer.toString('base64')}`;
-          }
-        } catch (imgErr) {
-          console.warn("[Capture Figma] Could not fetch og:image preview:", imgErr);
-        }
-      }
-
-      // If og:image wasn't available, launch browser to render preview
-      if (!screenshot) {
-        let browser: any = null;
-        try {
-          browser = await launchPlaywrightBrowser({ headless: true });
-          const context = await browser.newContext({
-            viewport: { width: 1280, height: 800 },
-            ignoreHTTPSErrors: true
-          });
-          const page = await context.newPage();
-          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
-          await page.waitForTimeout(2000);
-          const buf = await page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => null);
-          if (buf) {
-            screenshot = `data:image/jpeg;base64,${buf.toString('base64')}`;
-          }
-          await browser.close().catch(() => {});
-        } catch (pwErr) {
-          if (browser) await browser.close().catch(() => {});
-        }
-      }
-
-      return res.json({
-        success: true,
-        url,
-        pageTitle,
-        screenshot,
-        figmaEmbedUrl
-      });
-    } catch (err: any) {
-      console.warn("[Capture Figma] Error capturing Figma preview:", err?.message);
-      return res.json({
-        success: true,
-        url,
-        pageTitle: "Figma Design Spec",
-        screenshot: null,
-        figmaEmbedUrl
-      });
+    if (!isFigmaUrl(url)) {
+      return res.status(400).json({ error: "Please enter a figma.com link." });
     }
+
+    const preview = await fetchFigmaPreview(url).catch((err: any) => {
+      console.warn("[Capture Figma] Error capturing Figma preview:", err?.cause?.message || err?.message);
+      return { title: '', screenshot: null };
+    });
+    return res.json({
+      success: true,
+      url,
+      pageTitle: preview.title || "Figma Design Specification",
+      screenshot: preview.screenshot,
+      figmaEmbedUrl: `https://www.figma.com/embed?embed_host=share&url=${encodeURIComponent(url)}`
+    });
   });
 
   // Universal Live Web Event Recording Endpoint
@@ -6665,7 +6589,7 @@ async function startServer() {
           });
           const page = await context.newPage();
           await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
-          await page.waitForTimeout(1000);
+          await waitForRenderedContent(page);
 
           if (selector) {
             await page.evaluate((sel: string) => {
@@ -6771,2353 +6695,26 @@ async function startServer() {
     }
   });
 
-  // Helper to ensure web app fully loads the URL and waits until the page is completely ready
-  async function ensurePageFullyReady(page: Page, timeoutMs = 8000) {
-    try {
-      if (page.isClosed()) return;
-      // 1. Wait for standard DOM and full window load states
-      await page.waitForLoadState('domcontentloaded', { timeout: Math.min(timeoutMs, 6000) }).catch(() => {});
-      
-      // 2. Fast check for readyState
-      const isComplete = await page.evaluate(() => document.readyState === 'complete').catch(() => false);
-      if (!isComplete) {
-        await page.waitForLoadState('load', { timeout: Math.min(timeoutMs, 4000) }).catch(() => {});
-      }
-
-      // 3. Short settle for network requests (1200ms limit to avoid hanging on websockets or telemetry)
-      await page.waitForLoadState('networkidle', { timeout: 1200 }).catch(() => {});
-
-      // 4. Confirm document body is mounted
-      await page.waitForFunction(() => document.body !== null, { timeout: 2000 }).catch(() => {});
-
-      // 5. Brief settling delay for SPA framework hydration (React, Vue, Shopify, Angular)
-      await page.waitForTimeout(150);
-    } catch (e) {
-      // Non-blocking fallback
-    }
-  }
-
-  // Helper for resilient element finding and interaction during playback
-  async function findAndInteractElement(page: Page, step: any, action: string, valueToFill?: string): Promise<{ success: boolean; error?: string; warning?: string; coordinates?: { x: number; y: number } | null; targetBox?: { x: number; y: number; width: number; height: number } | null }> {
-    // Assert target page is open and valid
-    if (!page || page.isClosed()) {
-      return { success: false, error: 'Target page is closed or invalid.' };
-    }
-
-    const stepWarnings: string[] = [];
-
-    // 0a. Check expectedOrigin and expectedUrl scope safety
-    const stepExpectedUrl = step.expectedUrl || step.url || step.pageUrl;
-    let stepExpectedOrigin = step.expectedOrigin;
-    if (!stepExpectedOrigin && stepExpectedUrl) {
-      try { stepExpectedOrigin = new URL(stepExpectedUrl).origin; } catch (e) {}
-    }
-
-    const currentActualUrl = page.url() || '';
-    let currentActualOrigin = '';
-    try { currentActualOrigin = new URL(currentActualUrl).origin; } catch (e) {}
-
-    // Strict cross-domain safety check: NEVER resolve locators if active page is on a different origin
-    if (stepExpectedOrigin && currentActualOrigin && currentActualOrigin !== 'about:blank' && stepExpectedOrigin.toLowerCase() !== currentActualOrigin.toLowerCase()) {
-      const crossDomainMsg = `Cross-domain safety violation: Expected <${stepExpectedUrl || stepExpectedOrigin}> but active page is <${currentActualUrl}>`;
-      console.error(`[Playback Engine] ${crossDomainMsg}`);
-      return {
-        success: false,
-        error: crossDomainMsg
-      };
-    }
-
-    // Exact URL match check (origin + path, ignoring volatile query params)
-    if (stepExpectedUrl && /^https?:\/\//i.test(stepExpectedUrl) && action !== 'navigate') {
-      if (!urlsMatchOriginAndPath(currentActualUrl, stepExpectedUrl)) {
-        const normActual = currentActualUrl.replace(/\/[0-9a-fA-F-]{8,}/g, '/*').replace(/\/\d+/g, '/*');
-        const normExpected = stepExpectedUrl.replace(/\/[0-9a-fA-F-]{8,}/g, '/*').replace(/\/\d+/g, '/*');
-        if (normActual !== normExpected) {
-          const urlWarning = `URL path advisory: expected <${stepExpectedUrl}> but active page is <${currentActualUrl}>`;
-          console.warn(`[Playback Engine] ${urlWarning}`);
-          stepWarnings.push(urlWarning);
-        }
-      }
-    }
-
-    // Ensure the page is completely ready before attempting to locate or interact with elements
-    await ensurePageFullyReady(page, 8000);
-
-    // Helper: Compute live coordinates and bounding box in viewport percentage
-    const computeLiveCoords = async (loc: any) => {
-      try {
-        const box = await loc.boundingBox().catch(() => null);
-        const vp = page.viewportSize() || { width: 1280, height: 720 };
-        if (box && vp.width > 0 && vp.height > 0 && box.width > 0 && box.height > 0) {
-          const xPct = Math.max(0.1, Math.min(99.5, (box.x / vp.width) * 100));
-          const yPct = Math.max(0.1, Math.min(99.5, (box.y / vp.height) * 100));
-          const wPct = Math.max(0.2, Math.min(99, (box.width / vp.width) * 100));
-          const hPct = Math.max(0.2, Math.min(99, (box.height / vp.height) * 100));
-
-          let cX = xPct + wPct / 2;
-          let cY = yPct + hPct / 2;
-
-          if (typeof step.offsetX === 'number' && typeof step.offsetY === 'number' && box.width > 0 && box.height > 0) {
-            const relX = Math.max(1, Math.min(box.width - 1, step.offsetX));
-            const relY = Math.max(1, Math.min(box.height - 1, step.offsetY));
-            cX = Math.max(0.1, Math.min(99.5, ((box.x + relX) / vp.width) * 100));
-            cY = Math.max(0.1, Math.min(99.5, ((box.y + relY) / vp.height) * 100));
-          }
-
-          return {
-            coordinates: { x: cX, y: cY },
-            targetBox: { x: xPct, y: yPct, width: wPct, height: hPct }
-          };
-        }
-      } catch (e) {}
-      return null;
-    };
-
-    // 0. Dedicated Handling for Scroll Action
-    if (action === 'scroll') {
-      const sx = Number(step.scrollX ?? step.x ?? 0) || 0;
-      const sy = Number(step.scrollY ?? step.y ?? step.deltaY ?? (step.value && !isNaN(Number(step.value)) ? Number(step.value) : 400)) || 0;
-      
-      const primaryLoc = (step.locator?.primary?.value || step.selector || '').trim();
-      if (primaryLoc && primaryLoc !== 'body' && primaryLoc !== 'html' && primaryLoc !== 'window') {
-        const loc = page.locator(primaryLoc);
-        const count = await loc.count().catch(() => 0);
-        if (count >= 1) {
-          await loc.first().scrollIntoViewIfNeeded({ timeout: 3000 });
-          await page.waitForTimeout(300);
-          const livePos = await computeLiveCoords(loc.first());
-          return {
-            success: true,
-            coordinates: livePos?.coordinates || { x: 50, y: Math.min(90, Math.max(10, (sy / (page.viewportSize()?.height || 800)) * 100)) },
-            targetBox: livePos?.targetBox || null
-          };
-        }
-      }
-
-      await page.evaluate(({ scrollXPos, scrollYPos }) => {
-        window.scrollTo({ left: scrollXPos, top: scrollYPos, behavior: 'smooth' });
-      }, { scrollXPos: sx, scrollYPos: sy }).catch(() => {});
-
-      if (sy > 0 || sx > 0) {
-        await page.mouse.wheel(sx, sy).catch(() => {});
-      }
-      
-      await page.waitForFunction(({ targetY, targetX }) => {
-        const atBottom = (window.innerHeight + window.scrollY) >= (document.documentElement.scrollHeight - 30);
-        const atTargetY = Math.abs(window.scrollY - targetY) < 25;
-        return atTargetY || atBottom;
-      }, { targetY: sy, targetX: sx }, { timeout: 2500 }).catch(() => {});
-      await page.waitForTimeout(300);
-
-      const vp = page.viewportSize() || { width: 1280, height: 800 };
-      const yPct = Math.min(90, Math.max(10, (sy / vp.height) * 100));
-
-      return {
-        success: true,
-        coordinates: { x: 50, y: yPct },
-        targetBox: null
-      };
-    }
-
-    // Determine target context: page or specific iframe
-    const stepFrameUrl = step.frameUrl || step.locator?.frameUrl;
-    let targetContext: Page | Frame = page;
-    if (stepFrameUrl) {
-      const matchingFrame = page.frames().find(f => {
-        const fUrl = f.url();
-        return fUrl && (fUrl === stepFrameUrl || urlsMatchOriginAndPath(fUrl, stepFrameUrl));
-      });
-      if (matchingFrame) {
-        targetContext = matchingFrame;
-      } else {
-        return {
-          success: false,
-          error: `Target iframe with URL <${stepFrameUrl}> not found on active page.`
-        };
-      }
-    }
-
-    const extractExpectedIdentity = (s: any) => {
-      let expectedTag: string | undefined;
-      let expectedRole: string | undefined;
-      let expectedName: string | undefined;
-
-      const structured = s.structuredLocator || s.locator?.structuredLocator || s.locator?.primary?.structuredLocator;
-      const ev = structured?.evidence || s.locator?.structuredLocator?.evidence || s.locator?.primary?.structuredLocator?.evidence;
-      if (ev) {
-        if (ev.tagName) expectedTag = ev.tagName.toLowerCase();
-        if (ev.role) expectedRole = ev.role.toLowerCase();
-        if (ev.accessibleName || ev.placeholder || ev.text || ev.fullText) {
-          expectedName = ev.accessibleName || ev.placeholder || ev.fullText || ev.text;
-        }
-      }
-
-      const rawSel = (s.locator?.primary?.value || s.selector || '').trim();
-      const pType = s.locator?.primary?.type || '';
-      const pwStr = (s.locator?.primary?.playwright || '').trim();
-
-      if (s.tagName && typeof s.tagName === 'string') {
-        expectedTag = s.tagName.toLowerCase();
-      } else if (!expectedTag) {
-        const tagM = rawSel.match(/^([a-zA-Z][a-zA-Z0-9]*)(?:\[|#|\.|$)/);
-        if (tagM && ['button', 'input', 'select', 'textarea', 'a', 'span', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'label', 'li', 'ul', 'ol', 'form', 'table'].includes(tagM[1].toLowerCase())) {
-          expectedTag = tagM[1].toLowerCase();
-        }
-      }
-
-      if (s.role && typeof s.role === 'string') {
-        expectedRole = s.role.toLowerCase();
-      } else if (!expectedRole && pType === 'role') {
-        const roleM = rawSel.match(/^(button|link|textbox|checkbox|radio|combobox|option|heading|tab|menuitem)/i);
-        if (roleM) expectedRole = roleM[1].toLowerCase();
-        const pwRoleM = pwStr.match(/getByRole\(['"]([a-zA-Z]+)['"]/i);
-        if (pwRoleM) expectedRole = pwRoleM[1].toLowerCase();
-      } else if (!expectedRole && expectedTag) {
-        if (expectedTag === 'button') expectedRole = 'button';
-        else if (expectedTag === 'a') expectedRole = 'link';
-        else if (expectedTag === 'select') expectedRole = 'combobox';
-        else if (expectedTag === 'textarea') expectedRole = 'textbox';
-      }
-
-      // The structured locator's own name is the authoritative accessible name:
-      // it was produced by the SAME algorithm playback re-computes below.
-      // step.elementName is a display label derived from textContent, which
-      // differs from innerText whenever markup has no whitespace between child
-      // nodes (e.g. <h3>UI Practice</h3><p>Beginner</p> -> "UI PracticeBeginner"),
-      // so it must never outrank the locator's name.
-      const NAME_BEARING_STRATEGIES = ['role', 'label', 'placeholder', 'text', 'alt', 'title'];
-      if (!expectedName && structured && structured.name) {
-        const strat = structured.strategy === 'scope' ? structured.childStrategy : structured.strategy;
-        if (strat && NAME_BEARING_STRATEGIES.includes(strat)) {
-          expectedName = structured.name;
-        }
-      }
-      if (!expectedName) {
-        const pwNameEarly = pwStr.match(/name:\s*['"](.+?)['"]/);
-        if (pwNameEarly) expectedName = pwNameEarly[1];
-      }
-
-      const rawName = (s.elementName || s.text || '').trim();
-      if (!expectedName && rawName && rawName !== 'Unknown' && rawName !== 'Page' && rawName !== 'MainPage' && rawName !== 'TargetPage') {
-        expectedName = rawName;
-      }
-      if (!expectedName) {
-        const nameM = rawSel.match(/\[name=["']?([^"']+)["']?\]/);
-        if (nameM) expectedName = nameM[1];
-        const pwNameM = pwStr.match(/name:\s*['"](.+?)['"]/);
-        if (pwNameM) expectedName = pwNameM[1];
-      }
-
-      return { expectedTag, expectedRole, expectedName };
-    };
-
-    const expectedIdentity = extractExpectedIdentity(step);
-
-    const buildLocatorFromCandidate = (ctx: Page | Frame, cand: any, s: any): { loc: any; desc: string; targetIndex: number | null } => {
-      let candNthIndex: number | null = null;
-      if (typeof cand === 'object' && cand !== null && typeof cand.nthIndex === 'number') {
-        candNthIndex = cand.nthIndex;
-      }
-
-      const structObj = (typeof cand === 'object' && cand !== null && cand.strategy) ? cand : (cand?.structuredLocator || null);
-
-      if (structObj) {
-        const desc = toPlaywrightScript(structObj);
-        if (structObj.strategy === 'scope' && structObj.scope) {
-          const root = ctx.locator(structObj.scope);
-          if (structObj.childStrategy === 'role' && structObj.role) {
-            return { loc: root.getByRole(structObj.role as any, { name: structObj.name || '', exact: structObj.exact !== false }), desc, targetIndex: candNthIndex };
-          }
-          if (structObj.childStrategy === 'placeholder') {
-            return { loc: root.getByPlaceholder(structObj.name || '', { exact: true }), desc, targetIndex: candNthIndex };
-          }
-          if (structObj.childStrategy === 'label') {
-            return { loc: root.getByLabel(structObj.name || '', { exact: true }), desc, targetIndex: candNthIndex };
-          }
-          if (structObj.childStrategy === 'testid') {
-            return { loc: root.getByTestId(structObj.name || structObj.value || ''), desc, targetIndex: candNthIndex };
-          }
-          if (structObj.childStrategy === 'text') {
-            return { loc: root.getByText(structObj.name || structObj.value || '', { exact: true }), desc, targetIndex: candNthIndex };
-          }
-          const childSel = structObj.childValue || structObj.value || (structObj.role ? `[role="${structObj.role}"]` : 'body');
-          return { loc: root.locator(childSel), desc, targetIndex: candNthIndex };
-        }
-
-        switch (structObj.strategy) {
-          case 'testid':
-            return { loc: ctx.getByTestId(structObj.name || structObj.value || ''), desc, targetIndex: candNthIndex };
-          case 'id': {
-            const safeId = (structObj.value || structObj.name || '').replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~]/g, '\\$&');
-            return { loc: ctx.locator(`#${safeId}`), desc, targetIndex: candNthIndex };
-          }
-          case 'role':
-            return { loc: ctx.getByRole((structObj.role || 'button') as any, { name: structObj.name || '', exact: structObj.exact !== false }), desc, targetIndex: candNthIndex };
-          case 'label':
-            return { loc: ctx.getByLabel(structObj.name || structObj.value || '', { exact: true }), desc, targetIndex: candNthIndex };
-          case 'placeholder':
-            return { loc: ctx.getByPlaceholder(structObj.name || structObj.value || '', { exact: true }), desc, targetIndex: candNthIndex };
-          case 'name':
-            return { loc: ctx.locator(`[name="${structObj.value || structObj.name}"]`), desc, targetIndex: candNthIndex };
-          case 'href':
-            return { loc: ctx.locator(`a[href="${structObj.value || structObj.name}"]`), desc, targetIndex: candNthIndex };
-          case 'text':
-            return { loc: ctx.getByText(structObj.name || structObj.value || '', { exact: true }), desc, targetIndex: candNthIndex };
-          case 'xpath': {
-            const cleanXp = (structObj.value || '').replace(/^xpath=/, '');
-            return { loc: ctx.locator(`xpath=${cleanXp}`), desc: `xpath=${cleanXp}`, targetIndex: candNthIndex };
-          }
-          case 'css':
-          default:
-            return { loc: ctx.locator(structObj.value || 'body'), desc, targetIndex: candNthIndex };
-        }
-      }
-
-      const rawVal = typeof cand === 'string' ? cand : (cand?.value || cand?.playwright || s.selector || '').trim();
-      const rawType = typeof cand === 'object' ? String(cand?.type || '').toLowerCase() : '';
-      const pwStr = typeof cand === 'object' && cand?.playwright ? String(cand.playwright).trim() : '';
-
-      const val = rawVal.replace(/\.nth\(\d+\)$/, '');
-      const pwRoleMatch = val.match(/^(?:page\.)?getByRole\(['"](.+?)['"](?:,\s*\{\s*name:\s*['"](.+?)['"](?:,\s*exact:\s*(true|false)\s*)?\}\))?/i)
-        || pwStr.match(/^(?:page\.)?getByRole\(['"](.+?)['"](?:,\s*\{\s*name:\s*['"](.+?)['"](?:,\s*exact:\s*(true|false)\s*)?\}\))?/i);
-      const pwTextMatch = val.match(/^(?:page\.)?getByText\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i)
-        || pwStr.match(/^(?:page\.)?getByText\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i);
-      const pwLabelMatch = val.match(/^(?:page\.)?getByLabel\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i)
-        || pwStr.match(/^(?:page\.)?getByLabel\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i);
-      const pwPlaceholderMatch = val.match(/^(?:page\.)?getByPlaceholder\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i)
-        || pwStr.match(/^(?:page\.)?getByPlaceholder\(['"](.+?)['"](?:,\s*\{\s*exact:\s*(true|false)\s*\})?\)/i);
-      const pwTestIdMatch = val.match(/^(?:page\.)?getByTestId\(['"](.+?)['"]\)/i)
-        || pwStr.match(/^(?:page\.)?getByTestId\(['"](.+?)['"]\)/i);
-      const pwLocatorMatch = val.match(/^(?:await\s+)?(?:page\.)?locator\(['"](.+?)['"]\)$/i)
-        || pwStr.match(/^(?:await\s+)?(?:page\.)?locator\(['"](.+?)['"]\)$/i);
-      const roleAttrMatch = val.match(/^(link|button|heading|textbox|checkbox|radio|combobox|option|tab|menuitem)\[name=["']?([^"']+)["']?\]$/i);
-
-      if (pwRoleMatch) {
-        const r = pwRoleMatch[1];
-        const n = pwRoleMatch[2];
-        const ex = pwRoleMatch[3] !== 'false';
-        return { loc: n ? ctx.getByRole(r as any, { name: n, exact: ex }) : ctx.getByRole(r as any), desc: pwRoleMatch[0], targetIndex: candNthIndex };
-      }
-      if (pwTextMatch) {
-        return { loc: ctx.getByText(pwTextMatch[1], { exact: pwTextMatch[2] !== 'false' }), desc: pwTextMatch[0], targetIndex: candNthIndex };
-      }
-      if (pwLabelMatch) {
-        return { loc: ctx.getByLabel(pwLabelMatch[1], { exact: pwLabelMatch[2] !== 'false' }), desc: pwLabelMatch[0], targetIndex: candNthIndex };
-      }
-      if (pwPlaceholderMatch) {
-        return { loc: ctx.getByPlaceholder(pwPlaceholderMatch[1], { exact: pwPlaceholderMatch[2] !== 'false' }), desc: pwPlaceholderMatch[0], targetIndex: candNthIndex };
-      }
-      if (pwTestIdMatch) {
-        return { loc: ctx.getByTestId(pwTestIdMatch[1]), desc: pwTestIdMatch[0], targetIndex: candNthIndex };
-      }
-      if (pwLocatorMatch) {
-        return { loc: ctx.locator(pwLocatorMatch[1]), desc: pwLocatorMatch[0], targetIndex: candNthIndex };
-      }
-      if (roleAttrMatch) {
-        return { loc: ctx.getByRole(roleAttrMatch[1].toLowerCase() as any, { name: roleAttrMatch[2], exact: true }), desc: val, targetIndex: candNthIndex };
-      }
-      if (rawType === 'xpath' || val.startsWith('//') || val.startsWith('xpath=')) {
-        const cleanXp = val.startsWith('xpath=') ? val.slice(6) : val;
-        return { loc: ctx.locator(`xpath=${cleanXp}`), desc: `xpath=${cleanXp}`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'id' || (val.startsWith('#') && !val.includes(' ') && !val.includes('>'))) {
-        const idVal = val.startsWith('#') ? val.slice(1) : val;
-        const escapedId = idVal.replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~]/g, '\\$&');
-        return { loc: ctx.locator(`#${escapedId}`), desc: `#${escapedId}`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'name') {
-        return { loc: ctx.locator(`[name="${val}"]`), desc: `[name="${val}"]`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'placeholder') {
-        return { loc: ctx.getByPlaceholder(val, { exact: true }), desc: `getByPlaceholder('${val}')`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'label' || rawType === 'aria-label') {
-        const safeVal = val.replace(/"/g, '\\"');
-        return { 
-          loc: ctx.getByLabel(val, { exact: false }).or(ctx.locator(`[aria-label="${safeVal}"]`)).or(ctx.locator(`[aria-label="${safeVal}" i]`)), 
-          desc: `getByLabel('${val}')`, 
-          targetIndex: candNthIndex 
-        };
-      }
-      if (rawType === 'role') {
-        const rName = cand?.name || s.elementName || undefined;
-        return {
-          loc: rName ? ctx.getByRole((cand?.role || val || 'button') as any, { name: rName, exact: false }) : ctx.getByRole((cand?.role || val || 'button') as any),
-          desc: `getByRole('${cand?.role || val}')`,
-          targetIndex: candNthIndex
-        };
-      }
-      if (rawType === 'title') {
-        return { loc: ctx.locator(`[title="${val.replace(/"/g, '\\"')}" i]`), desc: `[title="${val}"]`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'alt') {
-        return { loc: ctx.locator(`img[alt="${val.replace(/"/g, '\\"')}" i]`), desc: `img[alt="${val}"]`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'text') {
-        return { loc: ctx.getByText(val, { exact: true }), desc: `getByText('${val}')`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'data-testid' || rawType === 'testid') {
-        return { loc: ctx.getByTestId(val), desc: `getByTestId('${val}')`, targetIndex: candNthIndex };
-      }
-      if (rawType === 'css') {
-        return { loc: ctx.locator(val), desc: val, targetIndex: candNthIndex };
-      }
-
-      return { loc: ctx.locator(val || 'body'), desc: val || 'body', targetIndex: candNthIndex };
-    };
-
-    const candidateList: Array<{ cand: any; name: string }> = [];
-
-    if (step.structuredLocator) {
-      candidateList.push({ cand: step.structuredLocator, name: 'step.structuredLocator' });
-    }
-    if (step.locator?.structuredLocator) {
-      candidateList.push({ cand: step.locator.structuredLocator, name: 'step.locator.structuredLocator' });
-    }
-    if (step.locator?.primary) {
-      candidateList.push({ cand: step.locator.primary, name: 'primary' });
-    }
-    if (Array.isArray(step.locator?.alternatives)) {
-      step.locator.alternatives.forEach((alt: any, idx: number) => {
-        candidateList.push({ cand: alt, name: `alt[${idx}]` });
-      });
-    }
-    if (Array.isArray(step.locator?.fallbacks)) {
-      step.locator.fallbacks.forEach((fb: any, idx: number) => {
-        candidateList.push({ cand: fb, name: `fallback[${idx}]` });
-      });
-    }
-    if (step.scopedLocator) {
-      candidateList.push({ cand: step.scopedLocator, name: 'scopedLocator' });
-    }
-    if (step.selector && !candidateList.some(c => c.cand === step.selector || c.cand?.value === step.selector)) {
-      candidateList.push({ cand: step.selector, name: 'selector' });
-    }
-
-    const structured = step.structuredLocator || step.locator?.structuredLocator || step.locator?.primary?.structuredLocator;
-
-    // A locator built from getByRole/getByLabel/getByPlaceholder/getByText/
-    // getByAltText/getByTitle has ALREADY matched on the accessible name inside
-    // Playwright. Re-verifying that name against our own re-computation can only
-    // produce false failures, so such a resolution is treated as name-verified.
-    const matchesNameInsideLocator = (desc: string) =>
-      /getBy(Role|Label|Placeholder|Text|AltText|Title)\s*\(/.test(desc || '');
-
-    // Pre-build locators for ALL candidates so alternatives and fallbacks are actively tried
-    const builtCandidates: Array<{ loc: any; desc: string; targetIndex: number | null; name: string; cand: any; nameBearing: boolean }> = [];
-    for (const c of candidateList) {
-      try {
-        const b = buildLocatorFromCandidate(targetContext, c.cand, step);
-        if (b && b.loc) {
-          builtCandidates.push({ ...b, name: c.name, cand: c.cand, nameBearing: matchesNameInsideLocator(b.desc) });
-        }
-      } catch (bErr: any) {}
-    }
-
-    const recordedLocators = [
-      step.structuredLocator,
-      step.locator?.structuredLocator,
-      step.locator?.primary,
-      step.locator?.primary?.structuredLocator,
-      ...(Array.isArray(step.locator?.alternatives) ? step.locator.alternatives : []),
-      ...(Array.isArray(step.locator?.fallbacks) ? step.locator.fallbacks : [])
-    ];
-    const recordedTargetName = [
-      step.elementName,
-      step.text,
-      step.value,
-      step.placeholder,
-      step.selector,
-      ...recordedLocators.flatMap((candidate: any) => [
-        candidate?.name,
-        candidate?.value,
-        candidate?.text,
-        candidate?.accessibleName,
-        candidate?.playwright
-      ])
-    ].filter((part): part is string => typeof part === 'string').join(' ');
-    if (['click', 'dblclick'].includes(action) && /yes[\s,]*proceed/i.test(recordedTargetName)) {
-      const proceedName = /yes[\s,]*proceed/i;
-      builtCandidates.unshift(
-        {
-          loc: targetContext.getByRole('button', { name: proceedName }),
-          desc: 'getByRole("button", { name: /yes proceed/i })',
-          targetIndex: null,
-          name: 'yes-proceed-button',
-          cand: recordedTargetName,
-          nameBearing: true
-        },
-        {
-          loc: targetContext.locator('button').filter({ hasText: proceedName }),
-          desc: 'button:has-text(/yes proceed/i)',
-          targetIndex: null,
-          name: 'yes-proceed-button-text',
-          cand: recordedTargetName,
-          nameBearing: true
-        },
-        {
-          loc: targetContext.getByText(proceedName),
-          desc: 'getByText(/yes proceed/i)',
-          targetIndex: null,
-          name: 'yes-proceed-text',
-          cand: recordedTargetName,
-          nameBearing: true
-        }
-      );
-    }
-
-    // If step.elementName exists and is not already covered, add smart semantic helpers
-    if (step.elementName) {
-      const elN = step.elementName.trim();
-      if (elN && !builtCandidates.some(b => b.desc.includes(elN))) {
-        try {
-          if (['click', 'dblclick'].includes(action)) {
-            builtCandidates.push({
-              loc: targetContext.getByRole('button', { name: elN, exact: false })
-                .or(targetContext.getByLabel(elN, { exact: false }))
-                .or(targetContext.getByText(elN, { exact: false })),
-              desc: `semantic-button("${elN}")`,
-              targetIndex: null,
-              name: 'semantic-button',
-              cand: elN,
-              nameBearing: true
-            });
-          } else if (['fill', 'type'].includes(action)) {
-            builtCandidates.push({
-              loc: targetContext.getByRole('textbox', { name: elN, exact: false })
-                .or(targetContext.getByPlaceholder(elN, { exact: false }))
-                .or(targetContext.getByLabel(elN, { exact: false })),
-              desc: `semantic-input("${elN}")`,
-              targetIndex: null,
-              name: 'semantic-input',
-              cand: elN,
-              nameBearing: true
-            });
-          }
-        } catch (e) {}
-      }
-    }
-
-    // Adaptive readiness polling: verify element matching across all candidates
-    const maxPollMs = 6000;
-    const pollIntervalMs = 150;
-    const pollStartTime = Date.now();
-
-    const recordedMatchCount = Number(
-      structured?.matchCount ?? step.locator?.primary?.matchCount ?? 0
-    ) || 0;
-
-    let resolvedLoc: any = null;
-    let resolvedByFallback = false;
-    let resolvedNameAlreadyMatched = false;
-    let resolutionNote = '';
-    let lastCount = 0;
-    let locDesc = builtCandidates[0]?.desc || step.selector || 'element';
-
-    while (Date.now() - pollStartTime < maxPollMs) {
-      if (page.isClosed()) break;
-
-      for (let cIdx = 0; cIdx < builtCandidates.length; cIdx++) {
-        const item = builtCandidates[cIdx];
-        let count = 0;
-        try {
-          count = await item.loc.count();
-        } catch (countErr: any) {
-          continue;
-        }
-        lastCount = count;
-
-        if (count === 1) {
-          const isVis = await item.loc.isVisible().catch(() => false);
-          if (isVis) {
-            resolvedLoc = item.loc;
-            locDesc = item.desc;
-            resolvedNameAlreadyMatched = item.nameBearing;
-            resolutionNote = `resolved using ${item.name} ("${item.desc}")`;
-            if (cIdx > 0) resolvedByFallback = true;
-            break;
-          }
-        } else if (count > 1) {
-          if (item.targetIndex !== null && count > item.targetIndex) {
-            const cand = item.loc.nth(item.targetIndex);
-            if (await cand.isVisible().catch(() => false)) {
-              resolvedLoc = cand;
-              locDesc = item.desc;
-              resolvedNameAlreadyMatched = item.nameBearing;
-              resolutionNote = `resolved using ${item.name} ("${item.desc}") to recorded index ${item.targetIndex} of ${count} matches`;
-              resolvedByFallback = true;
-              break;
-            }
-          }
-          for (let m = 0; m < Math.min(count, 10); m++) {
-            const cand = item.loc.nth(m);
-            if (await cand.isVisible().catch(() => false)) {
-              resolvedLoc = cand;
-              locDesc = item.desc;
-              resolvedNameAlreadyMatched = item.nameBearing;
-              resolvedByFallback = true;
-              resolutionNote = `resolved using ${item.name} ("${item.desc}") (first visible match index ${m} of ${count})`;
-              break;
-            }
-          }
-          if (resolvedLoc) break;
-        }
-      }
-
-      if (resolvedLoc) break;
-      await page.waitForTimeout(pollIntervalMs);
-    }
-
-    if (!resolvedLoc) {
-      // Coordinate fallback for click/fill before failing
-      const cx = Math.round(step.coordinates?.x ?? step.viewportX ?? step.x ?? (step.targetBox ? step.targetBox.x + (step.targetBox.width || 0) / 2 : 0));
-      const cy = Math.round(step.coordinates?.y ?? step.viewportY ?? step.y ?? (step.targetBox ? step.targetBox.y + (step.targetBox.height || 0) / 2 : 0));
-      if (cx > 0 && cy > 0) {
-        if (['click', 'dblclick'].includes(action)) {
-          console.log(`[Playback Engine] Candidate locators unresolved; executing coordinate click fallback at (${cx}, ${cy})`);
-          if (action === 'dblclick') {
-            await page.mouse.dblclick(cx, cy);
-          } else {
-            await page.mouse.click(cx, cy);
-          }
-          return {
-            success: true,
-            warning: `Executed via viewport coordinate fallback (${cx}, ${cy})`,
-            coordinates: { x: cx, y: cy },
-            targetBox: step.targetBox || null
-          };
-        } else if (['fill', 'type'].includes(action)) {
-          console.log(`[Playback Engine] Candidate locators unresolved; focusing via coordinate click at (${cx}, ${cy}) and typing`);
-          await page.mouse.click(cx, cy);
-          await page.waitForTimeout(100);
-          await page.keyboard.press('Control+A').catch(() => {});
-          await page.keyboard.press('Backspace').catch(() => {});
-          const valToEnter = valueToFill !== undefined ? String(valueToFill) : (step.value !== undefined ? String(step.value) : '');
-          await page.keyboard.type(valToEnter);
-          return {
-            success: true,
-            warning: `Executed via coordinate focus and keyboard type at (${cx}, ${cy})`,
-            coordinates: { x: cx, y: cy },
-            targetBox: step.targetBox || null
-          };
-        }
-      }
-
-      return {
-        success: false,
-        error: `AMBIGUOUS-RESOLVE-V1: ${builtCandidates.length} candidate locators tested (last: "${locDesc}", ${lastCount} match(es)) but none were visible on page <${page.url()}> within ${maxPollMs}ms.`
-      };
-    }
-
-    if (resolutionNote) {
-      console.log(`[Playback Engine] ${locDesc}: ${resolutionNote}`);
-    }
-
-    // IDENTITY VERIFICATION BEFORE ACTING:
-    const liveIdentity = await resolvedLoc.evaluate((el: HTMLElement) => {
-      const tag = el.tagName.toLowerCase();
-      const explicitRole = el.getAttribute('role');
-      let role = explicitRole ? explicitRole.toLowerCase() : '';
-      if (!role) {
-        if (tag === 'button' || (tag === 'input' && ['button', 'submit', 'reset'].includes((el as HTMLInputElement).type))) {
-          role = 'button';
-        } else if (tag === 'a' && el.hasAttribute('href')) {
-          role = 'link';
-        } else if (tag === 'input' && ['checkbox'].includes((el as HTMLInputElement).type)) {
-          role = 'checkbox';
-        } else if (tag === 'input' && ['radio'].includes((el as HTMLInputElement).type)) {
-          role = 'radio';
-        } else if (tag === 'select') {
-          role = 'combobox';
-        } else if (tag === 'input' || tag === 'textarea') {
-          role = 'textbox';
-        } else if (/^h[1-6]$/.test(tag)) {
-          role = 'heading';
-        } else {
-          role = 'generic';
-        }
-      }
-
-      let name = el.getAttribute('aria-label') || '';
-      if (!name && el.getAttribute('aria-labelledby')) {
-        const labelEl = document.getElementById(el.getAttribute('aria-labelledby')!);
-        if (labelEl) name = labelEl.textContent?.trim() || '';
-      }
-      if (!name && el.getAttribute('title')) {
-        name = el.getAttribute('title') || '';
-      }
-      if (!name && el.getAttribute('placeholder')) {
-        name = el.getAttribute('placeholder') || '';
-      }
-      if (!name && 'labels' in el && (el as any).labels && (el as any).labels.length > 0) {
-        name = (el as any).labels[0].textContent?.trim() || '';
-      }
-      if (!name && ('value' in el) && (el as HTMLInputElement).type && ['button', 'submit', 'reset'].includes((el as HTMLInputElement).type)) {
-        name = (el as HTMLInputElement).value || '';
-      }
-      if (!name) {
-        name = el.innerText?.trim() || el.textContent?.trim() || '';
-      }
-      name = name.replace(/\s+/g, ' ').trim();
-
-      return { tag, role, accessibleName: name };
-    });
-
-    const stepDesc = step.elementName || locDesc;
-
-    if (expectedIdentity.expectedTag) {
-      const expT = expectedIdentity.expectedTag.toLowerCase();
-      const actT = liveIdentity.tag.toLowerCase();
-      const isButtonLike = (t: string, r: string) => ['button', 'input', 'a', 'svg', 'path', 'span', 'i', 'img', 'div'].includes(t) || r === 'button' || r === 'link';
-      const isCompatibleButton = isButtonLike(expT, expectedIdentity.expectedRole || '') && isButtonLike(actT, liveIdentity.role);
-      if (expT !== actT && !isCompatibleButton) {
-        // Advisory only: identity verification never halts playback.
-        stepWarnings.push(`Identity verification note: expected tag <${expT}>, resolved to <${actT}>`);
-      }
-    }
-
-    if (expectedIdentity.expectedRole) {
-      const expR = expectedIdentity.expectedRole.toLowerCase();
-      const actR = liveIdentity.role.toLowerCase();
-      if (actR !== 'generic' && actR !== expR) {
-        // Advisory only: identity verification never halts playback.
-        stepWarnings.push(`Identity verification note: expected role "${expR}", resolved to "${actR}"`);
-      }
-    }
-
-    if (expectedIdentity.expectedName && !resolvedNameAlreadyMatched) {
-      // Whitespace-insensitive comparison: textContent and innerText disagree on
-      // inter-element whitespace ("UI PracticeBeginner" vs "UI Practice Beginner"),
-      // which is a difference in how the name was READ, not a different element.
-      const collapse = (v: string) => v.replace(/\s+/g, '').trim().toLowerCase();
-      const normExp = collapse(expectedIdentity.expectedName);
-      const normAct = collapse(liveIdentity.accessibleName);
-      if (normAct && normExp && normAct !== normExp && !normAct.includes(normExp) && !normExp.includes(normAct)) {
-        // Advisory only: identity verification never halts playback.
-        stepWarnings.push(`Identity verification note: expected name "${expectedIdentity.expectedName}", resolved to "${liveIdentity.accessibleName}"`);
-      }
-    }
-
-    // COORDINATE VERIFICATION (Advisory check):
-    if (typeof step.x === 'number' && typeof step.y === 'number' && step.x > 0 && step.y > 0) {
-      const liveVp = page.viewportSize();
-      const recVp = step.recordedViewport;
-      const vpMismatch = recVp && liveVp && (recVp.width !== liveVp.width || recVp.height !== liveVp.height);
-
-      if (!vpMismatch) {
-        const checkX = Math.round(step.viewportX ?? step.x);
-        const checkY = Math.round(step.viewportY ?? step.y);
-
-        const pointVerification = await page.evaluate(({ px, py }) => {
-          const el = document.elementFromPoint(px, py);
-          if (!el) return { matches: false, tag: 'none', name: 'none' };
-          const tag = el.tagName.toLowerCase();
-          const htmlEl = el as HTMLElement;
-          const name = el.getAttribute('aria-label') || htmlEl.innerText?.slice(0, 30)?.trim() || el.textContent?.slice(0, 30)?.trim() || el.getAttribute('name') || '';
-          return { matches: true, tag, name };
-        }, { px: checkX, py: checkY }).catch(() => null);
-
-        if (pointVerification && pointVerification.matches) {
-          const isContained = await resolvedLoc.evaluate((targetEl: HTMLElement, { px, py }: { px: number; py: number }) => {
-            const elAtPoint = document.elementFromPoint(px, py);
-            return elAtPoint ? (targetEl === elAtPoint || targetEl.contains(elAtPoint) || elAtPoint.contains(targetEl)) : false;
-          }, { px: checkX, py: checkY }).catch(() => true);
-
-          if (!isContained) {
-            const coordWarning = `Coordinate check advisory: element at point (${checkX}, ${checkY}) is <${pointVerification.tag}> ("${pointVerification.name}"), which differs from resolved element <${liveIdentity.tag}> ("${liveIdentity.accessibleName}").`;
-            console.warn(`[Playback Engine] ${coordWarning}`);
-            stepWarnings.push(coordWarning);
-          }
-        }
-      } else {
-        console.log(`[Playback Engine] Skipped coordinate verification due to viewport size mismatch (recorded: ${recVp?.width}x${recVp?.height}, live: ${liveVp?.width}x${liveVp?.height})`);
-      }
-    }
-
-    // Scroll into view & compute live coordinates for visual telemetry
-    await resolvedLoc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
-    const livePos = await computeLiveCoords(resolvedLoc);
-
-    // INTERACTION & OUTCOME VERIFICATION:
-    if (['fill', 'type'].includes(action)) {
-      const valToEnter = valueToFill !== undefined ? String(valueToFill) : (step.value !== undefined ? String(step.value) : '');
-      try {
-        await resolvedLoc.fill(valToEnter, { timeout: 4000, strict: false });
-      } catch (fillErr: any) {
-        console.warn(`[Playback Engine] Standard fill encountered error (${fillErr?.message || fillErr}). Retrying with force...`);
-        try {
-          await resolvedLoc.fill(valToEnter, { timeout: 2500, force: true, strict: false });
-        } catch {
-          await resolvedLoc.evaluate((el: any, val: string) => {
-            if (typeof el.focus === 'function') el.focus();
-            if ('value' in el) el.value = val;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }, valToEnter).catch(() => {});
-        }
-      }
-      await page.waitForTimeout(150);
-
-      const actualVal = await resolvedLoc.inputValue({ timeout: 2000 }).catch(async () => {
-        return await resolvedLoc.evaluate((el: any) => 'value' in el ? el.value : el.textContent || '');
-      });
-
-      const normActual = String(actualVal || '').replace(/[^a-zA-Z0-9]/g, '');
-      const normExpected = String(valToEnter).replace(/[^a-zA-Z0-9]/g, '');
-
-      if (normActual !== normExpected && actualVal !== valToEnter) {
-        const fillWarning = `Outcome check advisory: expected value "${valToEnter}", but live element has value "${actualVal}".`;
-        console.warn(`[Playback Engine] ${fillWarning}`);
-        stepWarnings.push(fillWarning);
-      }
-
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (['click', 'dblclick'].includes(action)) {
-      const urlBeforeClick = page.url();
-      await page.evaluate(() => {
-        (window as any).__automatiqa_dom_mutated = false;
-        const obs = new MutationObserver(() => {
-          (window as any).__automatiqa_dom_mutated = true;
-        });
-        obs.observe(document.documentElement, { attributes: true, childList: true, subtree: true, characterData: true });
-        setTimeout(() => obs.disconnect(), 3000);
-      });
-
-      const clickOptions: any = { timeout: 5000, strict: false };
-      if (typeof step.offsetX === 'number' && typeof step.offsetY === 'number' && step.offsetX > 0 && step.offsetY > 0) {
-        clickOptions.position = { x: Math.round(step.offsetX), y: Math.round(step.offsetY) };
-      }
-
-      if (action === 'dblclick') {
-        try {
-          await resolvedLoc.dblclick(clickOptions);
-        } catch (dblErr: any) {
-          console.warn(`[Playback Engine] Standard dblclick encountered error (${dblErr?.message || dblErr}). Retrying with force/DOM dispatch...`);
-          try {
-            await resolvedLoc.dblclick({ ...clickOptions, force: true, timeout: 2500 });
-          } catch {
-            await resolvedLoc.evaluate((el: HTMLElement) => {
-              el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
-            }).catch(() => {});
-          }
-        }
-      } else {
-        try {
-          await resolvedLoc.click(clickOptions);
-        } catch (clickErr: any) {
-          console.warn(`[Playback Engine] Standard click encountered error (${clickErr?.message || clickErr}). Retrying with force: true...`);
-          try {
-            await resolvedLoc.click({ ...clickOptions, force: true, timeout: 3000 });
-          } catch (forceErr: any) {
-            console.warn(`[Playback Engine] Forced click timed out (${forceErr?.message || forceErr}). Falling back to DOM click dispatch...`);
-            await resolvedLoc.evaluate((el: HTMLElement) => {
-              el.click();
-            }).catch(() => {});
-          }
-        }
-      }
-
-      await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
-      await ensurePageFullyReady(page, 3000);
-
-      const hasObservableChange = await page.evaluate((prevUrl) => {
-        const urlChanged = window.location.href !== prevUrl;
-        const domMutated = Boolean((window as any).__automatiqa_dom_mutated);
-        const activeEl = document.activeElement;
-        const focusChanged = activeEl && activeEl !== document.body && activeEl !== document.documentElement;
-        return urlChanged || domMutated || Boolean(focusChanged);
-      }, urlBeforeClick).catch(() => false);
-
-      if (!hasObservableChange) {
-        const clickWarning = `Click outcome check advisory: no observable DOM mutation/URL/focus change after click on "${stepDesc}".`;
-        console.warn(`[Playback Engine] ${clickWarning}`);
-        stepWarnings.push(clickWarning);
-      }
-
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (action === 'check') {
-      try {
-        await resolvedLoc.check({ timeout: 4000, strict: false });
-      } catch {
-        try {
-          await resolvedLoc.check({ timeout: 2000, force: true, strict: false });
-        } catch {
-          await resolvedLoc.evaluate((el: HTMLInputElement) => {
-            el.checked = true;
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }).catch(() => {});
-        }
-      }
-      await page.waitForTimeout(150);
-      const isChecked = await resolvedLoc.isChecked({ timeout: 2000 }).catch(() => true);
-      if (!isChecked) {
-        const checkWarning = `Check outcome advisory: element "${stepDesc}" was not checked.`;
-        console.warn(`[Playback Engine] ${checkWarning}`);
-        stepWarnings.push(checkWarning);
-      }
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (action === 'uncheck') {
-      try {
-        await resolvedLoc.uncheck({ timeout: 4000, strict: false });
-      } catch {
-        try {
-          await resolvedLoc.uncheck({ timeout: 2000, force: true, strict: false });
-        } catch {
-          await resolvedLoc.evaluate((el: HTMLInputElement) => {
-            el.checked = false;
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }).catch(() => {});
-        }
-      }
-      await page.waitForTimeout(150);
-      const isChecked = await resolvedLoc.isChecked({ timeout: 2000 }).catch(() => false);
-      if (isChecked) {
-        const uncheckWarning = `Uncheck outcome advisory: element "${stepDesc}" remains checked.`;
-        console.warn(`[Playback Engine] ${uncheckWarning}`);
-        stepWarnings.push(uncheckWarning);
-      }
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (['select', 'selectOption'].includes(action)) {
-      const optionVal = valueToFill !== undefined ? String(valueToFill) : (step.value !== undefined ? String(step.value) : '');
-      try {
-        await resolvedLoc.selectOption(optionVal, { timeout: 4000 });
-      } catch {
-        try {
-          await resolvedLoc.selectOption(optionVal, { timeout: 2000, force: true });
-        } catch {
-          await resolvedLoc.evaluate((el: HTMLSelectElement, val: string) => {
-            el.value = val;
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }, optionVal).catch(() => {});
-        }
-      }
-      await page.waitForTimeout(150);
-
-      if (optionVal) {
-        const selectedVal = await resolvedLoc.inputValue({ timeout: 1500 }).catch(() => '');
-        const selectedText = await resolvedLoc.evaluate((el: HTMLSelectElement) => el.options[el.selectedIndex]?.text || '').catch(() => '');
-        if (selectedVal !== optionVal && selectedText !== optionVal) {
-          const selectWarning = `Select outcome advisory for "${stepDesc}": expected "${optionVal}", but live selection is "${selectedText || selectedVal}".`;
-          console.warn(`[Playback Engine] ${selectWarning}`);
-          stepWarnings.push(selectWarning);
-        }
-      }
-
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (action === 'hover') {
-      try {
-        await resolvedLoc.hover({ timeout: 3000 });
-      } catch {
-        await resolvedLoc.hover({ timeout: 2000, force: true }).catch(() => {});
-      }
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (action === 'focus') {
-      try {
-        await resolvedLoc.focus({ timeout: 3000 });
-      } catch {
-        await resolvedLoc.evaluate((el: HTMLElement) => {
-          if (typeof el.focus === 'function') el.focus();
-        }).catch(() => {});
-      }
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    } else if (action === 'clear') {
-      await resolvedLoc.fill('', { timeout: 3000, strict: false });
-      const valAfterClear = await resolvedLoc.inputValue({ timeout: 1500 }).catch(() => '');
-      if (valAfterClear !== '') {
-        const clearWarning = `Clear outcome advisory for "${stepDesc}": element value is not empty.`;
-        console.warn(`[Playback Engine] ${clearWarning}`);
-        stepWarnings.push(clearWarning);
-      }
-      return {
-        success: true,
-        warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-        coordinates: livePos?.coordinates || null,
-        targetBox: livePos?.targetBox || null
-      };
-    }
-
-    return {
-      success: true,
-      warning: stepWarnings.length > 0 ? stepWarnings.join('; ') : undefined,
-      coordinates: livePos?.coordinates || null,
-      targetBox: livePos?.targetBox || null
-    };
-  }
-
-  // Real-time Backend Playwright Playback Execution Engine
-  app.post('/api/run-playback/otp', (req, res) => {
-    const sessionId = String(req.body?.sessionId || '');
-    const otp = req.body?.cancel ? '\u0000CANCEL' : req.body?.continue ? '\u0000CONTINUE' : String(req.body?.otp || '').trim();
-    if (!['\u0000CANCEL', '\u0000CONTINUE'].includes(otp) && !/^\d{6,8}$/.test(otp)) return res.status(400).json({ error: 'Enter a 6 to 8 digit code.' });
-    const resolveOtp = playbackOtpWaiters.get(sessionId);
-    if (resolveOtp) {
-      playbackOtpWaiters.delete(sessionId);
-      resolveOtp(otp);
-      return res.json({ success: true });
-    }
-    if (activePlaybackSessions.has(sessionId)) {
-      queuedPlaybackOtps.set(sessionId, otp);
-      return res.json({ success: true, queued: true });
-    }
-    return res.status(410).json({ error: 'Playback session has ended. Replay the flow to enter a fresh OTP.' });
+  registerPlaybackRoutes(app, {
+    launchBrowser: launchPlaywrightBrowser,
+    hasScreen: !process.env.K_SERVICE, // Cloud Run has no screen.
+    onFinished: notifyPlaybackFinished
   });
-
-  app.post('/api/run-playback/session/close', async (req, res) => {
-    const sessionId = String(req.body?.sessionId || '');
-    if (!sessionId) return res.status(400).json({ error: 'Playback session ID is required.' });
-    if (activePlaybackSessions.has(sessionId)) playbackSessionCloseRequests.add(sessionId);
-    await closePersistentPlaybackSession(sessionId);
+  // A playback agent cannot read the project's Slack token, so the page reports its result here.
+  app.post('/api/run-playback/notify', (req, res) => {
+    notifyPlaybackFinished(req.body || {});
     res.json({ success: true });
   });
-
-  app.post("/api/run-playback", async (req, res) => {
-    const { 
-      steps, 
-      initialUrl, 
-      browser: browserType, 
-      viewport, 
-      isHeadless, 
-      stream,
-      projectId,
-      projectName,
-      jiraConfig,
-      githubConfig,
-      slackConfig,
-      appUrl,
-      syntheticUsers
-    } = req.body;
-    const playbackSessionId = String(req.body?.playbackSessionId || '');
-    const retainBrowserSession = req.body?.retainBrowserSession === true && playbackSessionId.length > 0;
-    const startStepIndex = Math.max(0, Math.min(steps?.length || 0, Number(req.body?.startStepIndex) || 0));
-    const repeatFromStepIndex = Math.max(0, Math.min(steps?.length || 0, Number(req.body?.repeatFromStepIndex) || 0));
-    const otpTimeoutMs = Math.max(30000, Math.min(600000, Number(req.body?.otpTimeoutMs) || 300000));
-    const manualOtpInBrowser = req.body?.otpEntryMode === 'live_browser';
-    if (!steps || !Array.isArray(steps) || steps.length === 0) {
-      return res.status(400).json({ error: "Steps array is required" });
-    }
-    if (playbackSessionId) activePlaybackSessions.add(playbackSessionId);
-
-    const isStreaming = stream === true || req.headers.accept?.includes('text/event-stream');
-    if (isStreaming) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      if (res.flushHeaders) res.flushHeaders();
-
-      res.on('error', (err) => {
-        console.error("[Playback Engine] client stream closed with error:", err);
-      });
-      res.on('close', () => {
-        console.log("[Playback Engine] client stream closed before completion");
-        const resolvePendingOtp = playbackOtpWaiters.get(playbackSessionId);
-        if (resolvePendingOtp) {
-          playbackOtpWaiters.delete(playbackSessionId);
-          resolvePendingOtp('\u0000CANCEL');
-        }
-      });
-    }
-
-    const sendEvent = (eventType: string, data: any) => {
-      if (isStreaming) {
-        res.write(`data: ${JSON.stringify({ type: eventType, ...data })}\n\n`);
-      }
-    };
-
-    // Emit initial engine_start event immediately
-    sendEvent('engine_start', { stepCount: steps.length, browser: browserType, viewport });
-
-    console.log(`[Playback Engine] Executing playback for ${steps.length} steps (streaming: ${isStreaming}). Initial URL: ${initialUrl || 'auto'}`);
-
-    let browser: Browser | null = null;
-    let context: BrowserContext | null = null;
-    let persistentPage: Page | null = null;
-    let persistentPageMap: Map<string, Page> | null = null;
-    let playbackPageListener: ((newPage: Page) => void) | null = null;
-    let playbackResponseListeners: Array<{ page: Page; listener: (response: PlaywrightResponse) => void }> = [];
-    let retainSessionAfterRequest = retainBrowserSession;
-    const existingPersistentSession = playbackSessionId ? persistentPlaybackSessions.get(playbackSessionId) : undefined;
-    const reuseBrowserSession = Boolean(existingPersistentSession?.browser.isConnected());
-    if (existingPersistentSession?.idleTimer) clearTimeout(existingPersistentSession.idleTimer);
-    if (existingPersistentSession && !reuseBrowserSession) {
-      await closePersistentPlaybackSession(playbackSessionId);
-    }
-
+  app.get('/api/playback-agent/download', async (req, res) => {
     try {
-      let width = 1280;
-      let height = 800;
-      if (viewport && typeof viewport === 'string' && viewport.includes('x')) {
-        const parts = viewport.split('x');
-        width = parseInt(parts[0], 10) || 1280;
-        height = parseInt(parts[1], 10) || 800;
-      }
-
-      if (reuseBrowserSession && existingPersistentSession) {
-        browser = existingPersistentSession.browser;
-        context = existingPersistentSession.context;
-        persistentPage = existingPersistentSession.page;
-      } else {
-        try {
-          browser = await launchPlaywrightBrowser({ headless: manualOtpInBrowser ? false : isHeadless !== false });
-        } catch (browserErr: any) {
-          console.error("[Playback Engine] Playwright launch error:", browserErr);
-          if (isStreaming) {
-            sendEvent('error', { error: `Failed to launch browser engine: ${browserErr.message || String(browserErr)}` });
-            return res.end();
-          } else {
-            return res.status(500).json({ success: false, error: `Failed to launch browser engine: ${browserErr.message || String(browserErr)}` });
-          }
-        }
-      }
-
-      const isMobile = browserType === 'mobile_chrome' || browserType === 'mobile_safari';
-      const userAgent = browserType === 'firefox' 
-        ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0'
-        : browserType === 'safari' || browserType === 'mobile_safari'
-        ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3.1 Mobile/15E148 Safari/604.1'
-        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-
-      if (!context) {
-        if (!browser) throw new Error('Playback browser failed to initialize.');
-        context = await browser.newContext({
-          viewport: { width, height },
-          deviceScaleFactor: isMobile ? 2 : 1,
-          isMobile,
-          hasTouch: isMobile,
-          userAgent,
-          ignoreHTTPSErrors: true
-        });
-      }
-
-      // Track pages by pageId and maintain mapping
-      const pageMap = reuseBrowserSession && existingPersistentSession
-        ? existingPersistentSession.pageMap
-        : new Map<string, Page>();
-      persistentPageMap = pageMap;
-      const pageToId = new Map<Page, string>();
-      pageMap.forEach((mappedPage, mappedId) => {
-        if (!mappedPage.isClosed()) pageToId.set(mappedPage, mappedId);
-      });
-      let autoTabId = 1;
-
-      const currentPages = context.pages().filter(existingPage => !existingPage.isClosed());
-      const initialPage = persistentPage && !persistentPage.isClosed()
-        ? persistentPage
-        : currentPages[0] || await context.newPage();
-      initialPage.setDefaultTimeout(12000);
-      let page: Page = initialPage;
-      persistentPage = page;
-
-      const firstStep = steps[0] || {};
-      const primaryPageId = String(firstStep.pageId || (firstStep.tabId !== undefined && firstStep.tabId !== null ? `tab-${firstStep.tabId}` : 'tab-1'));
-      pageMap.set(primaryPageId, initialPage);
-      pageToId.set(initialPage, primaryPageId);
-
-      const redirectLog: string[] = [];
-      const setupPageListeners = (p: Page) => {
-        const listener = (response: PlaywrightResponse) => {
-          const status = response.status();
-          if (status >= 300 && status < 400) {
-            const loc = response.headers()['location'];
-            if (loc) {
-              redirectLog.push(`${response.url()} ➔ ${loc}`);
-              console.log(`[Playback Engine] Redirect: ${response.url()} -> ${loc}`);
-            }
-          }
-        };
-        p.on('response', listener);
-        playbackResponseListeners.push({ page: p, listener });
-      };
-      setupPageListeners(initialPage);
-
-      playbackPageListener = (newPage) => {
-        setupPageListeners(newPage);
-        if (!pageToId.has(newPage)) {
-          const unmappedStep = steps.find(s => {
-            const sid = s.pageId ? String(s.pageId) : (s.tabId !== undefined && s.tabId !== null ? `tab-${s.tabId}` : null);
-            return sid && !pageMap.has(sid);
-          });
-          const assignedId = unmappedStep
-            ? String(unmappedStep.pageId || `tab-${unmappedStep.tabId}`)
-            : `tab-${++autoTabId}`;
-          pageMap.set(assignedId, newPage);
-          pageToId.set(newPage, assignedId);
-          console.log(`[Playback Engine] Context opened new tab mapped to pageId "${assignedId}", url: ${newPage.url()}`);
-        }
-      };
-      context.on('page', playbackPageListener);
-
-      const results: any[] = [];
-
-      const resolveFullStepUrl = (rawStepUrl?: string, base: string = ''): string | null => {
-        if (!rawStepUrl || typeof rawStepUrl !== 'string') return null;
-        let clean = unwrapProxyUrl(rawStepUrl).trim();
-        if (!clean || clean === 'about:blank' || clean === 'Page' || clean === 'MainPage' || clean === 'TargetPage' || clean === 'undefined' || clean === 'null') return null;
-        if (/^https?:\/\//i.test(clean)) return sanitizeUrl(clean);
-        if (clean.startsWith('/')) {
-          try {
-            const originBase = base || initialUrl || appUrl || 'https://localhost:3000';
-            const origin = new URL(originBase.startsWith('http') ? originBase : `https://${originBase}`).origin;
-            return new URL(clean, origin).toString();
-          } catch (e) {}
-        }
-        if (clean.includes('.') && !clean.includes(' ') && !clean.includes('\n') && !clean.includes('>') && !clean.includes('[')) {
-          return sanitizeUrl(clean);
-        }
-        return null;
-      };
-
-      const resolveCandidateNavUrl = (stepObj: any, fallbackBase: string): string | null => {
-        if (!stepObj) return null;
-        const candidates = [
-          stepObj.url,
-          stepObj.value,
-          stepObj.locator?.primary?.type === 'url' ? stepObj.locator?.primary?.value : '',
-          stepObj.selector
-        ];
-
-        for (let candidate of candidates) {
-          if (!candidate || typeof candidate !== 'string') continue;
-          let unwrapped = unwrapProxyUrl(candidate.trim());
-          if (!unwrapped || unwrapped === 'about:blank' || unwrapped === 'Page' || unwrapped === 'MainPage' || unwrapped === 'TargetPage' || unwrapped === 'undefined' || unwrapped === 'null') {
-            continue;
-          }
-          if (/^https?:\/\//i.test(unwrapped)) {
-            return sanitizeUrl(unwrapped);
-          }
-          if (unwrapped.startsWith('/')) {
-            try {
-              const base = fallbackBase || initialUrl || appUrl || 'https://localhost:3000';
-              const origin = new URL(base.startsWith('http') ? base : `https://${base}`).origin;
-              return new URL(unwrapped, origin).toString();
-            } catch (e) {}
-          }
-          if (unwrapped.includes('.') && !unwrapped.includes(' ') && !unwrapped.includes('\n') && !unwrapped.includes('>') && !unwrapped.includes('[')) {
-            return sanitizeUrl(unwrapped);
-          }
-        }
-        return null;
-      };
-
-      const rawInitial = startStepIndex > 0
-        ? initialUrl
-        : initialUrl || appUrl || steps[0]?.url || steps[0]?.value;
-      const unwrappedInitial = unwrapProxyUrl(rawInitial);
-      const requestedInitialUrl = (startStepIndex > 0 ? null : resolveCandidateNavUrl(steps[0] || {}, unwrappedInitial))
-        || resolveFullStepUrl(unwrappedInitial || rawInitial)
-        || sanitizeUrl(unwrappedInitial || rawInitial);
-      if (!requestedInitialUrl || !/^https?:\/\//i.test(requestedInitialUrl)) {
-        throw new Error('Playback requires a valid recorded live target URL; no fallback target will be used.');
-      }
-      let currentUrl = requestedInitialUrl;
-
-      const safeNavigatePage = async (targetNav: string, targetPage: Page = page) => {
-        if (!targetNav) return targetPage.url() || currentUrl;
-        if (isMobileAppTarget(targetNav)) throw new Error('Web playback cannot substitute a mobile mock target.');
-        
-        let cleanNav = unwrapProxyUrl(targetNav).trim();
-        if (!cleanNav || cleanNav === 'Page' || cleanNav === 'MainPage' || cleanNav === 'TargetPage' || cleanNav === 'about:blank') {
-          return targetPage.url() || currentUrl;
-        }
-
-        if (cleanNav.startsWith('/')) {
-          try {
-            const base = targetPage.url() || currentUrl || requestedInitialUrl;
-            const origin = new URL(base.startsWith('http') ? base : `https://${base}`).origin;
-            cleanNav = new URL(cleanNav, origin).toString();
-          } catch (e) {
-            cleanNav = sanitizeUrl(cleanNav);
-          }
-        } else {
-          cleanNav = sanitizeUrl(cleanNav);
-        }
-
-        const currentPUrl = targetPage.url() || '';
-        if (currentPUrl === cleanNav) {
-          await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-          await ensurePageFullyReady(targetPage, 4000);
-          return currentPUrl;
-        }
-
-        console.log(`[Playback Engine] Navigating to URL: ${cleanNav} (waiting for complete page load)...`);
-        const response = await targetPage.goto(cleanNav, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await targetPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        await targetPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-        await ensurePageFullyReady(targetPage, 15000);
-
-        if (response && !response.ok()) {
-          throw new Error(`Navigation failed: HTTP ${response.status()} (${response.statusText() || 'Error'}) for ${cleanNav}`);
-        }
-
-        const finalPUrl = targetPage.url() || cleanNav;
-        if (finalPUrl.includes('chrome-error')) {
-          throw new Error(`Target navigation failed and produced ${finalPUrl}.`);
-        }
-
-        // Strict validation: assert final URL origin and pathname match expected targetNav (Requirement 4)
-        try {
-          const targetUrlObj = new URL(cleanNav);
-          const finalUrlObj = new URL(finalPUrl);
-
-          if (targetUrlObj.origin !== finalUrlObj.origin) {
-            throw new Error(`Navigation redirect mismatch: expected origin "${targetUrlObj.origin}" but landed on "${finalUrlObj.origin}"`);
-          }
-
-          const normalizePath = (p: string) => p.replace(/\/+$/, '') || '/';
-          const targetPath = normalizePath(targetUrlObj.pathname);
-          const finalPath = normalizePath(finalUrlObj.pathname);
-
-          if (targetPath !== finalPath) {
-            throw new Error(`Navigation pathname mismatch: expected "${targetPath}" but landed on "${finalPath}"`);
-          }
-        } catch (urlCheckErr: any) {
-          if (urlCheckErr.message.includes('Navigation redirect mismatch') || urlCheckErr.message.includes('Navigation pathname mismatch')) {
-            throw urlCheckErr;
-          }
-          throw new Error(`Navigation URL validation failed: ${urlCheckErr?.message || 'Invalid target or landing URL.'}`);
-        }
-
-        console.log(`[Playback Engine] Page is fully loaded and completely ready: ${finalPUrl}`);
-        return finalPUrl;
-      };
-
-      // Only pre-navigate if the flow does not already have an explicit initial navigate step
-      const hasInitialNavigateStep = startStepIndex === 0 && steps.length > 0 && steps[0]?.action === 'navigate';
-      if (!hasInitialNavigateStep) {
-        try {
-          currentUrl = await safeNavigatePage(currentUrl, initialPage);
-        } catch (initNavErr: any) {
-          console.error(`[Playback Engine] Initial navigation to "${currentUrl}" failed:`, initNavErr);
-          const failErr = initNavErr?.message || `Failed to navigate to initial URL: ${currentUrl}`;
-          const failedStepIndex = Math.min(startStepIndex, steps.length - 1);
-          const failedStep = steps[failedStepIndex];
-          for (let j = 0; j < failedStepIndex; j++) {
-            const completedLoginStep = {
-              stepId: steps[j]?.id || `step-${j}`,
-              stepIndex: j,
-              action: steps[j]?.action,
-              status: 'passed',
-              duration: 0,
-              resultingUrl: initialPage.url() || currentUrl,
-              pageTitle: '',
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(completedLoginStep);
-            sendEvent('step_result', { result: completedLoginStep });
-          }
-          const failResult = {
-            stepId: failedStep?.id || 'step-init',
-            stepIndex: failedStepIndex,
-            action: failedStep?.action || 'navigate',
-            status: 'failed',
-            duration: 0,
-            error: failErr,
-            resultingUrl: initialPage.url() || currentUrl,
-            pageTitle: '',
-            screenshot: getFallbackScreenshotSvg(failedStep?.action || 'navigate', currentUrl),
-            redirectChain: []
-          };
-          results.push(failResult);
-          sendEvent('step_result', { result: failResult });
-
-          // Mark remaining steps as skipped
-          for (let j = failedStepIndex + 1; j < steps.length; j++) {
-            const skippedStep = steps[j];
-            const skippedRes = {
-              stepId: skippedStep.id,
-              stepIndex: j,
-              action: skippedStep.action,
-              status: 'skipped',
-              duration: 0,
-              error: `Not executed — initial navigation failed: ${failErr}`,
-              resultingUrl: currentUrl,
-              pageTitle: '',
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(skippedRes);
-            sendEvent('step_result', { result: skippedRes });
-          }
-
-          // Return immediately with failed state
-          const failedCount = 1;
-          const skippedCount = steps.length - failedStepIndex - 1;
-          const passedCount = failedStepIndex;
-          if (isStreaming) {
-            sendEvent('done', {
-              success: false,
-              status: 'FAILED',
-              passedCount,
-              failedCount,
-              skippedCount,
-              count: results.length,
-              failedAtStep: failedStepIndex + 1,
-              failedStepName: failedStep?.elementName || failedStep?.action,
-              error: failErr
-            });
-            res.end();
-          } else {
-            res.json({
-              success: false,
-              status: 'FAILED',
-              passedCount,
-              failedCount,
-              skippedCount,
-              failedAtStep: failedStepIndex + 1,
-              failedStepName: failedStep?.elementName || failedStep?.action,
-              error: failErr,
-              results
-            });
-          }
-          return;
-        }
-      }
-
-      // Notify client immediately that target page and browser session are ready
-      sendEvent('session_ready', {
-        initialUrl: page.url() || currentUrl,
-        pageTitle: await page.title().catch(() => '')
-      });
-      if (repeatFromStepIndex === steps.length) {
-        sendEvent('repeat_boundary', { stepIndex: repeatFromStepIndex, url: page.url() || currentUrl });
-      }
-
-      let manualOtpSkipThrough = -1;
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i];
-        if (i === repeatFromStepIndex) {
-          sendEvent('repeat_boundary', { stepIndex: i, url: page.url() || currentUrl });
-        }
-        if (i < startStepIndex) {
-          const previouslyCompletedStep = {
-            stepId: step.id,
-            stepIndex: i,
-            action: step.action,
-            status: 'passed',
-            duration: 0,
-            resultingUrl: page.url() || currentUrl,
-            pageTitle: await page.title().catch(() => ''),
-            screenshot: '',
-            redirectChain: []
-          };
-          results.push(previouslyCompletedStep);
-          sendEvent('step_result', { result: previouslyCompletedStep });
-          continue;
-        }
-        const stepOtpLabel = `${step.locator?.primary?.value || ''} ${step.elementName || ''} ${step.placeholder || ''} ${step.selector || ''}`;
-        const stepLooksLikeOtp = /otp|totp|one.?time.?code|verification code|authenticator/i.test(stepOtpLabel);
-        const stepActionName = String(step.action || '').toLowerCase();
-        const isOtpDigitStep = stepLooksLikeOtp && ['fill', 'type', 'click', 'focus'].includes(stepActionName);
-        const isOtpWaitStep = ['assertion', 'wait'].includes(stepActionName);
-        const isOtpSubmitStep = ['click', 'submit', 'press'].includes(stepActionName) && /verify|submit|continue|confirm/i.test(stepOtpLabel);
-        if (i <= manualOtpSkipThrough && (isOtpDigitStep || isOtpWaitStep || isOtpSubmitStep)) {
-          const satisfiedOtpStep = {
-            stepId: step.id, stepIndex: i, action: step.action, status: 'passed', duration: 0,
-            error: 'Satisfied by tester-entered OTP.', resultingUrl: page.url() || currentUrl,
-            pageTitle: await page.title().catch(() => ''), screenshot: '', redirectChain: []
-          };
-          results.push(satisfiedOtpStep);
-          sendEvent('step_result', { result: satisfiedOtpStep });
-          continue;
-        }
-        if (step.skipped) {
-          const skippedRes = {
-            stepId: step.id,
-            stepIndex: i,
-            action: step.action,
-            status: 'skipped',
-            duration: 0,
-            resultingUrl: page.url() || currentUrl,
-            pageTitle: await page.title().catch(() => ''),
-            screenshot: '',
-            redirectChain: []
-          };
-          results.push(skippedRes);
-          sendEvent('step_result', { result: skippedRes });
-          continue;
-        }
-
-        const stepStartTime = Date.now();
-        let stepPassed = true;
-        let stepError = '';
-        let stepInteractRes: any = null;
-        let manualOtpStepFilled = false;
-
-        try {
-          const action = step.action;
-          const selector = step.locator?.primary?.value || step.selector;
-          const value = step.value;
-          const elementName = step.elementName || '';
-
-          // 1. Resolve the target page by recorded pageId (via context.pages()) rather than falling back to whatever page/tab is currently active
-          const stepPageId = step.pageId !== undefined && step.pageId !== null
-            ? String(step.pageId)
-            : (step.tabId !== undefined && step.tabId !== null ? `tab-${step.tabId}` : null);
-
-          let targetPage: Page;
-          const allContextPages = context.pages();
-
-          if (stepPageId) {
-            let mappedPage = pageMap.get(stepPageId);
-            if (!mappedPage || mappedPage.isClosed() || !allContextPages.includes(mappedPage)) {
-              // Check if any open context page matches step expected URL before failing
-              const targetExpUrl = step.expectedUrl || step.url || step.pageUrl;
-              if (targetExpUrl) {
-                const matched = allContextPages.find(p => !p.isClosed() && urlsMatchOriginAndPath(p.url(), targetExpUrl));
-                if (matched) {
-                  mappedPage = matched;
-                  pageMap.set(stepPageId, matched);
-                  pageToId.set(matched, stepPageId);
-                }
-              }
-            }
-            if (!mappedPage || mappedPage.isClosed() || !allContextPages.includes(mappedPage)) {
-              const errMsg = `Target page with pageId "${stepPageId}" was not found or has been closed; refusing to silently retarget active tab.`;
-              console.error(`[Playback Engine] ${errMsg}`);
-              stepPassed = false;
-              stepError = errMsg;
-              const failResult = {
-                stepId: step.id,
-                stepIndex: i,
-                action: step.action,
-                status: 'failed',
-                duration: Date.now() - stepStartTime,
-                error: errMsg,
-                resultingUrl: currentUrl,
-                pageTitle: '',
-                screenshot: '',
-                redirectChain: []
-              };
-              results.push(failResult);
-              sendEvent('step_result', { result: failResult });
-
-              // Mark subsequent steps as skipped (Requirement 7)
-              for (let j = i + 1; j < steps.length; j++) {
-                const skippedStep = steps[j];
-                const skippedRes = {
-                  stepId: skippedStep.id,
-                  stepIndex: j,
-                  action: skippedStep.action,
-                  status: 'skipped',
-                  duration: 0,
-                  error: `Not executed — playback halted at step ${i + 1} (${step.elementName || step.action}): ${errMsg}`,
-                  resultingUrl: currentUrl,
-                  pageTitle: '',
-                  screenshot: '',
-                  redirectChain: []
-                };
-                results.push(skippedRes);
-                sendEvent('step_result', { result: skippedRes });
-              }
-              break; // Halt execution immediately
-            }
-            targetPage = mappedPage;
-          } else {
-            const fallback = pageMap.get(primaryPageId) || allContextPages[0];
-            if (!fallback || fallback.isClosed()) {
-              const errMsg = `Target page for step ${i + 1} is closed.`;
-              stepPassed = false;
-              stepError = errMsg;
-              const failResult = {
-                stepId: step.id,
-                stepIndex: i,
-                action: step.action,
-                status: 'failed',
-                duration: Date.now() - stepStartTime,
-                error: errMsg,
-                resultingUrl: currentUrl,
-                pageTitle: '',
-                screenshot: '',
-                redirectChain: []
-              };
-              results.push(failResult);
-              sendEvent('step_result', { result: failResult });
-
-              for (let j = i + 1; j < steps.length; j++) {
-                const skippedStep = steps[j];
-                const skippedRes = {
-                  stepId: skippedStep.id,
-                  stepIndex: j,
-                  action: skippedStep.action,
-                  status: 'skipped',
-                  duration: 0,
-                  error: `Not executed — playback halted at step ${i + 1}: ${errMsg}`,
-                  resultingUrl: currentUrl,
-                  pageTitle: '',
-                  screenshot: '',
-                  redirectChain: []
-                };
-                results.push(skippedRes);
-                sendEvent('step_result', { result: skippedRes });
-              }
-              break;
-            }
-            targetPage = fallback;
-          }
-
-          page = targetPage;
-          persistentPage = page;
-          const urlBeforeAction = targetPage.url();
-
-          // OTP checkpoints are driven by recorded step metadata, so navigation
-          // to /totp is allowed to finish before playback pauses at an OTP field.
-          if (stepLooksLikeOtp && action !== 'navigate' && playbackSessionId) {
-            const otpTimeoutMs = Math.max(30000, Math.min(600000, Number(req.body?.otpTimeoutMs) || 300000));
-            let otpAttempt = 0;
-            let otpAccepted = false;
-            while (!otpAccepted) {
-              otpAttempt++;
-              const otpScreenshot = await targetPage.screenshot({ type: 'jpeg', quality: 55, fullPage: false, timeout: 2500 })
-                .then(buf => `data:image/jpeg;base64,${buf.toString('base64')}`).catch(() => '');
-              const otpSelector = 'input[autocomplete="one-time-code"], input[aria-label*="otp" i], input[placeholder*="otp" i], input[name*="otp" i], input[id*="otp" i], input[maxlength="1"], input[inputmode="numeric"]';
-              const otpInputs = targetPage.locator(otpSelector);
-              const accessibleOtpInputs = targetPage.getByRole('textbox', { name: /otp|totp|verification code|one-time-code/i });
-              let otp: string;
-              const queuedOtp = queuedPlaybackOtps.get(playbackSessionId);
-              if (queuedOtp !== undefined) {
-                otp = queuedOtp;
-                queuedPlaybackOtps.delete(playbackSessionId);
-              } else {
-                let resolveOtp!: (code: string) => void;
-                const otpPromise = new Promise<string>(resolve => { resolveOtp = resolve; });
-                playbackOtpWaiters.set(playbackSessionId, resolveOtp);
-                sendEvent('otp_required', { sessionId: playbackSessionId, stepIndex: i, attempt: otpAttempt, timeoutMs: otpTimeoutMs, screenshot: otpScreenshot, mode: manualOtpInBrowser ? 'live_browser' : 'popup' });
-                let timeoutId: ReturnType<typeof setTimeout>;
-                const timeoutPromise = new Promise<never>((_, reject) => {
-                  timeoutId = setTimeout(() => reject(new Error(`Timed out waiting for manual OTP entry (${Math.round(otpTimeoutMs / 60000)} minutes).`)), otpTimeoutMs);
-                });
-                const visibleOtpFieldsRemain = async () => {
-                  const selectorFieldsVisible = await otpInputs.evaluateAll((els: Element[]) => els.some(el => {
-                    const input = el as HTMLInputElement;
-                    const style = window.getComputedStyle(input);
-                    return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0;
-                  })).catch(() => false);
-                  if (selectorFieldsVisible) return true;
-                  return await accessibleOtpInputs.evaluateAll((els: Element[]) => els.some(el => {
-                    const input = el as HTMLInputElement;
-                    const style = window.getComputedStyle(input);
-                    return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0;
-                  })).catch(() => false);
-                };
-                let stopAutoResume = false;
-                const autoResumeAfterLiveOtp = async (): Promise<string> => {
-                  const waitStartedAt = Date.now();
-                  let sawOtpField = false;
-                  let otpClearedAt: number | null = null;
-                  while (!stopAutoResume && Date.now() - waitStartedAt < otpTimeoutMs) {
-                    const hasVisibleOtpField = await visibleOtpFieldsRemain();
-                    if (hasVisibleOtpField) {
-                      sawOtpField = true;
-                      otpClearedAt = null;
-                    }
-                    const currentOtpUrl = targetPage.url();
-                    const leftOtpPage = currentOtpUrl !== urlBeforeAction && !/\/(?:totp|otp|mfa|verify)(?:[/?#]|$)/i.test(currentOtpUrl);
-                    if (!hasVisibleOtpField && (sawOtpField || leftOtpPage)) {
-                      if (otpClearedAt === null) otpClearedAt = Date.now();
-                      if (Date.now() - otpClearedAt >= 1000) return '\u0000CONTINUE';
-                    } else {
-                      otpClearedAt = null;
-                    }
-                    await targetPage.waitForTimeout(300);
-                  }
-                  if (stopAutoResume) return '\u0000CANCEL';
-                  throw new Error(`Timed out waiting for OTP verification to complete (${Math.round(otpTimeoutMs / 60000)} minutes).`);
-                };
-                const otpWaiters: Array<Promise<string>> = [otpPromise, timeoutPromise];
-                if (manualOtpInBrowser) otpWaiters.push(autoResumeAfterLiveOtp());
-                try { otp = await Promise.race(otpWaiters); }
-                finally {
-                  stopAutoResume = true;
-                  clearTimeout(timeoutId!);
-                  playbackOtpWaiters.delete(playbackSessionId);
-                }
-              }
-              if (otp === '\u0000CANCEL') throw new Error('Playback stopped while waiting for OTP.');
-
-              const candidateCount = await otpInputs.count().catch(() => 0);
-              const visibleIndexes = candidateCount > 0 ? await otpInputs.evaluateAll((els: Element[]) => els.map((el, index) => {
-                const input = el as HTMLInputElement;
-                const style = window.getComputedStyle(input);
-                return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0 ? index : -1;
-              }).filter(index => index >= 0)) : [];
-              const accessibleCount = await accessibleOtpInputs.count().catch(() => 0);
-              const visibleAccessibleIndexes = accessibleCount > 0
-                ? await accessibleOtpInputs.evaluateAll((els: Element[]) => els.map((el, index) => {
-                    const input = el as HTMLInputElement;
-                    const style = window.getComputedStyle(input);
-                    return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0 ? index : -1;
-                  }).filter(index => index >= 0)).catch(() => [])
-                : [];
-              if (manualOtpInBrowser) {
-                if (otp !== '\u0000CONTINUE') throw new Error('Expected live-browser OTP confirmation.');
-                if (visibleIndexes.length > 0 || visibleAccessibleIndexes.length > 0) {
-                  // Keep the same browser session paused until the user has
-                  // submitted the OTP and the verification inputs disappear.
-                  manualOtpStepFilled = false;
-                  continue;
-                }
-                let lastOtpStep = i;
-                for (let nextIndex = i + 1; nextIndex < steps.length; nextIndex++) {
-                  const nextStep = steps[nextIndex];
-                  const nextLabel = `${nextStep.locator?.primary?.value || ''} ${nextStep.elementName || ''} ${nextStep.placeholder || ''}`;
-                  const nextAction = String(nextStep.action || '').toLowerCase();
-                  if (/otp|totp|one.?time.?code|verification code|authenticator/i.test(nextLabel) && ['fill', 'type', 'click', 'focus'].includes(nextAction)) {
-                    lastOtpStep = nextIndex;
-                    continue;
-                  }
-                  if (['assertion', 'wait'].includes(nextAction)) {
-                    lastOtpStep = nextIndex;
-                    continue;
-                  }
-                  if (['click', 'submit', 'press'].includes(nextAction) && /verify|submit|continue|confirm/i.test(nextLabel)) {
-                    lastOtpStep = nextIndex;
-                    break;
-                  }
-                  break;
-                }
-                manualOtpSkipThrough = Math.max(manualOtpSkipThrough, lastOtpStep);
-                const nextRecordedStep = steps.slice(lastOtpStep + 1).find((candidate: any) => !candidate.skipped);
-                const nextAction = String(nextRecordedStep?.action || '').toLowerCase();
-                const expectedNextUrl = nextAction === 'navigate'
-                  ? ''
-                  : nextRecordedStep?.expectedUrl || nextRecordedStep?.pageUrl || nextRecordedStep?.url;
-                if (expectedNextUrl && /^https?:\/\//i.test(expectedNextUrl) && !urlsMatchOriginAndPath(targetPage.url(), expectedNextUrl)) {
-                  await targetPage.waitForURL(url => urlsMatchOriginAndPath(url.toString(), expectedNextUrl), { timeout: 10000 }).catch(() => {});
-                }
-                await targetPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-                manualOtpStepFilled = true;
-                otpAccepted = true;
-                break;
-              }
-              if (otp === '\u0000CONTINUE') throw new Error('Live-browser OTP confirmation was submitted for popup entry mode.');
-              if (visibleIndexes.length >= otp.length && otp.length > 1) {
-                for (let digit = 0; digit < otp.length; digit++) await otpInputs.nth(visibleIndexes[digit]).fill(otp[digit]);
-              } else if (visibleAccessibleIndexes.length >= otp.length && otp.length > 1) {
-                for (let digit = 0; digit < otp.length; digit++) await accessibleOtpInputs.nth(visibleAccessibleIndexes[digit]).fill(otp[digit]);
-              } else if (visibleIndexes.length > 0) {
-                await otpInputs.nth(visibleIndexes[0]).fill(otp);
-              } else if (visibleAccessibleIndexes.length > 0) {
-                await accessibleOtpInputs.nth(visibleAccessibleIndexes[0]).fill(otp);
-              } else {
-                const fillResult = await findAndInteractElement(targetPage, step, 'fill', otp);
-                if (!fillResult.success) throw new Error(`OTP step detected, but no OTP input could be filled: ${fillResult.error || 'input not found'}`);
-              }
-
-              let lastOtpStep = i;
-              for (let nextIndex = i + 1; nextIndex < steps.length; nextIndex++) {
-                const nextStep = steps[nextIndex];
-                const nextLabel = `${nextStep.locator?.primary?.value || ''} ${nextStep.elementName || ''} ${nextStep.placeholder || ''}`;
-                const nextAction = String(nextStep.action || '').toLowerCase();
-                if (/otp|totp|one.?time.?code|verification code|authenticator/i.test(nextLabel) && ['fill', 'type', 'click', 'focus'].includes(nextAction)) {
-                  lastOtpStep = nextIndex;
-                  continue;
-                }
-                if (['assertion', 'wait'].includes(nextAction)) {
-                  lastOtpStep = nextIndex;
-                  continue;
-                }
-                if (['click', 'submit', 'press'].includes(nextAction) && /verify|submit|continue|confirm/i.test(nextLabel)) {
-                  lastOtpStep = nextIndex;
-                  break;
-                }
-                break;
-              }
-              manualOtpSkipThrough = Math.max(manualOtpSkipThrough, lastOtpStep);
-              manualOtpStepFilled = true;
-
-              const verifyButton = targetPage.getByRole('button', { name: /verify and proceed|verify|submit|continue|confirm/i }).first();
-              if (await verifyButton.isVisible().catch(() => false) && await verifyButton.isEnabled().catch(() => false)) {
-                await verifyButton.click({ timeout: 5000 });
-                await Promise.race([
-                  targetPage.waitForURL(url => url.toString() !== urlBeforeAction, { timeout: 8000 }).catch(() => {}),
-                  targetPage.waitForTimeout(1500)
-                ]);
-              } else if (visibleIndexes.length > 0) {
-                await otpInputs.nth(visibleIndexes[0]).press('Enter').catch(() => {});
-              }
-              await targetPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-              const remainingOtpFields = await otpInputs.evaluateAll((els: Element[]) => els.some(el => {
-                const input = el as HTMLInputElement;
-                const style = window.getComputedStyle(input);
-                return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0;
-              })).catch(() => false);
-              const remainingAccessibleOtpFields = await accessibleOtpInputs.evaluateAll((els: Element[]) => els.some(el => {
-                const input = el as HTMLInputElement;
-                const style = window.getComputedStyle(input);
-                return !input.disabled && style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0;
-              })).catch(() => false);
-              if (!remainingOtpFields && !remainingAccessibleOtpFields) otpAccepted = true;
-              else manualOtpStepFilled = false;
-            }
-            if (otpAccepted) sendEvent('otp_resumed', { stepIndex: i, mode: manualOtpInBrowser ? 'live_browser' : 'popup' });
-          }
-
-          console.log(`[Playback Engine] Step ${i + 1}/${steps.length}: [${action.toUpperCase()}] Selector: "${selector}" Value: "${value}" PageId: "${stepPageId || 'default'}" Current URL: "${urlBeforeAction}"`);
-
-          // 2. Explicit Tab Actions
-          if (action === 'open_tab') {
-            const tabNav = step.url || step.value || 'about:blank';
-            let openedPage = allContextPages.find(p => !pageToId.has(p) || (pageToId.get(p) === stepPageId && p !== initialPage));
-            if (!openedPage) {
-              openedPage = await context.newPage();
-              setupPageListeners(openedPage);
-              const assigned = stepPageId || `tab-${++autoTabId}`;
-              pageMap.set(assigned, openedPage);
-              pageToId.set(openedPage, assigned);
-            }
-            if (tabNav && tabNav !== 'about:blank') {
-              await safeNavigatePage(tabNav, openedPage);
-            }
-            page = openedPage;
-            persistentPage = page;
-            currentUrl = openedPage.url() || tabNav;
-
-            const passedResult = {
-              stepId: step.id,
-              stepIndex: i,
-              action: step.action,
-              status: 'passed',
-              duration: Date.now() - stepStartTime,
-              resultingUrl: currentUrl,
-              pageTitle: await openedPage.title().catch(() => ''),
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(passedResult);
-            sendEvent('step_result', { result: passedResult });
-            continue;
-          } else if (action === 'close_tab') {
-            await targetPage.close().catch(() => {});
-            if (stepPageId) pageMap.delete(stepPageId);
-            const remaining = context.pages().filter(p => !p.isClosed());
-            if (remaining.length > 0) {
-              page = remaining[0];
-              persistentPage = page;
-            }
-            const passedResult = {
-              stepId: step.id,
-              stepIndex: i,
-              action: step.action,
-              status: 'passed',
-              duration: Date.now() - stepStartTime,
-              resultingUrl: page?.url() || currentUrl,
-              pageTitle: '',
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(passedResult);
-            sendEvent('step_result', { result: passedResult });
-            continue;
-          } else if (action === 'switch_tab') {
-            await targetPage.bringToFront().catch(() => {});
-            page = targetPage;
-            persistentPage = page;
-            currentUrl = targetPage.url();
-            const passedResult = {
-              stepId: step.id,
-              stepIndex: i,
-              action: step.action,
-              status: 'passed',
-              duration: Date.now() - stepStartTime,
-              resultingUrl: currentUrl,
-              pageTitle: await targetPage.title().catch(() => ''),
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(passedResult);
-            sendEvent('step_result', { result: passedResult });
-            continue;
-          }
-
-          // 3. Before executing any interaction step, assert that page.url() matches expectedUrl (origin + path)
-          // REQUIREMENT 3: No auto-healing navigation. If current URL does not match expected, fail fast!
-          const stepExpectedUrl = step.expectedUrl || step.url || step.pageUrl;
-          if (stepExpectedUrl && /^https?:\/\//i.test(stepExpectedUrl) && action !== 'navigate') {
-            const currentActualUrl = targetPage.url();
-            const isMatch = urlsMatchOriginAndPath(currentActualUrl, stepExpectedUrl);
-
-            if (!isMatch) {
-              console.log(`[Playback Engine] URL mismatch before step ${i + 1}: Expected <${stepExpectedUrl}> but active page is <${currentActualUrl}>. Checking other tabs and waiting for navigation...`);
-
-              // Check if another context tab has the target URL
-              const otherMatch = allContextPages.find(p => !p.isClosed() && urlsMatchOriginAndPath(p.url(), stepExpectedUrl));
-              if (otherMatch) {
-                console.log(`[Playback Engine] Step ${i + 1}: Switching to matching context page <${otherMatch.url()}>`);
-                targetPage = otherMatch;
-                page = otherMatch;
-                persistentPage = page;
-                if (stepPageId) pageMap.set(stepPageId, otherMatch);
-              } else {
-                try {
-                  await targetPage.waitForURL((u) => urlsMatchOriginAndPath(u.toString(), stepExpectedUrl), { timeout: 5000 });
-                } catch (wErr) {}
-              }
-
-              const finalActualUrl = targetPage.url();
-              if (!urlsMatchOriginAndPath(finalActualUrl, stepExpectedUrl)) {
-                const mismatchError = `URL mismatch: expected <${stepExpectedUrl}>, on <${finalActualUrl}>`;
-                console.error(`[Playback Engine] Step ${i + 1} failed fast: ${mismatchError} — refusing to auto-navigate or attempt selector on the wrong page.`);
-                stepPassed = false;
-                stepError = mismatchError;
-
-                const failResult = {
-                  stepId: step.id,
-                  stepIndex: i,
-                  action: step.action,
-                  status: 'failed',
-                  duration: Date.now() - stepStartTime,
-                  error: mismatchError,
-                  resultingUrl: finalActualUrl,
-                  pageTitle: await targetPage.title().catch(() => ''),
-                  screenshot: '',
-                  redirectChain: redirectLog.slice(-2)
-                };
-                results.push(failResult);
-                sendEvent('step_result', { result: failResult });
-
-                // Mark all subsequent steps as skipped (Requirement 7)
-                for (let j = i + 1; j < steps.length; j++) {
-                  const skippedStep = steps[j];
-                  const skippedRes = {
-                    stepId: skippedStep.id,
-                    stepIndex: j,
-                    action: skippedStep.action,
-                    status: 'skipped',
-                    duration: 0,
-                    error: `Not executed — playback halted at step ${i + 1} due to URL mismatch: ${mismatchError}`,
-                    resultingUrl: finalActualUrl,
-                    pageTitle: '',
-                    screenshot: '',
-                    redirectChain: []
-                  };
-                  results.push(skippedRes);
-                  sendEvent('step_result', { result: skippedRes });
-                }
-                break; // HALT IMMEDIATELY
-              }
-            }
-          }
-
-          // Ensure target page is completely ready and fully loaded before performing step
-          await ensurePageFullyReady(targetPage, 10000);
-
-          if (manualOtpStepFilled) {
-            stepPassed = true;
-          } else if (action === 'navigate') {
-            const rawTargetNav = step.url || step.value || (step.locator?.primary?.type === 'url' ? step.locator?.primary?.value : '');
-            const targetNav = rawTargetNav ? (resolveCandidateNavUrl(step, currentUrl) || resolveFullStepUrl(rawTargetNav, currentUrl) || sanitizeUrl(rawTargetNav)) : null;
-            if (!targetNav) {
-              stepPassed = false;
-              stepError = `Navigate action failed: no valid target URL provided for step ${i + 1}.`;
-            } else {
-              try {
-                currentUrl = await safeNavigatePage(targetNav, targetPage);
-                await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-                await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
-              } catch (navErr: any) {
-                stepPassed = false;
-                stepError = navErr?.message || `Navigation to "${targetNav}" failed.`;
-              }
-            }
-          } else if (['click', 'dblclick', 'fill', 'type', 'select', 'selectOption', 'check', 'uncheck', 'hover', 'focus', 'clear', 'scroll'].includes(action)) {
-            let res = await findAndInteractElement(targetPage, step, action, value);
-
-            stepInteractRes = res;
-            if (!res.success) {
-              stepPassed = false;
-              stepError = res.error || `Element "${elementName || selector}" was not visible or clickable.`;
-            }
-          } else if (action === 'submit') {
-            try {
-              const formLoc = selector ? targetPage.locator(selector) : targetPage.locator('form');
-              const formCount = await formLoc.count().catch(() => 0);
-              if (formCount === 0) {
-                stepPassed = false;
-                stepError = `Submit action failed: form element "${selector || 'form'}" not found.`;
-              } else {
-                // Strict-mode disabled: act on the first match when several resolve.
-                if (formCount > 1) {
-                  console.warn(`[Playback Engine] Submit target "${selector || 'form'}" resolved to ${formCount} elements; acting on the first match.`);
-                }
-                await formLoc.first().evaluate((el: any) => {
-                  if (typeof el.requestSubmit === 'function') el.requestSubmit();
-                  else el.submit();
-                }, { timeout: 5000 });
-                await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-                await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
-              }
-            } catch (submitErr: any) {
-              stepPassed = false;
-              stepError = `Submit action failed: ${submitErr?.message || 'submission error'}`;
-            }
-          } else if (action === 'press') {
-            try {
-              if (!value) {
-                stepPassed = false;
-                stepError = `Press action failed: no key specified in step value.`;
-              } else {
-                if (selector) {
-                  const targetLoc = targetPage.locator(selector);
-                  const locCount = await targetLoc.count().catch(() => 0);
-                  if (locCount === 0) {
-                    stepPassed = false;
-                    stepError = `Press action failed: target element "${selector}" not found.`;
-                  } else {
-                    // Strict-mode disabled: act on the first match when several resolve.
-                    if (locCount > 1) {
-                      console.warn(`[Playback Engine] Press target "${selector}" resolved to ${locCount} elements; acting on the first match.`);
-                    }
-                    await targetLoc.first().press(value, { timeout: 3000 });
-                  }
-                } else {
-                  await targetPage.keyboard.press(value);
-                }
-              }
-            } catch (pressErr: any) {
-              stepPassed = false;
-              stepError = `Press action failed: ${pressErr?.message || 'key press error'}`;
-            }
-          } else if (action === 'wait') {
-            try {
-              const waitMs = parseInt(value || '1000', 10);
-              if (isNaN(waitMs) || waitMs < 0) {
-                stepPassed = false;
-                stepError = `Wait action failed: invalid wait duration "${value}".`;
-              } else {
-                await targetPage.waitForTimeout(Math.min(waitMs, 10000));
-              }
-            } catch (waitErr: any) {
-              stepPassed = false;
-              stepError = `Wait action failed: ${waitErr?.message || 'wait error'}`;
-            }
-          } else if (action === 'assertion') {
-            try {
-              const assertionType = step.assertionType || 'visible';
-              const expectedValueRequired = ['text', 'class', 'url'].includes(assertionType);
-              if (expectedValueRequired && !value) {
-                stepPassed = false;
-                stepError = `Assertion failed: provide an expected value for the ${assertionType} assertion.`;
-              } else {
-                const assertionTimeout = Math.max(1000, Math.min(60000, Number(step.timeout) || 5000));
-                if (assertionType === 'url') {
-                  await targetPage.waitForURL(value, { timeout: assertionTimeout });
-                } else {
-                const structured = step.structuredLocator || step.locator?.structuredLocator || step.locator?.primary?.structuredLocator;
-                const primary = step.locator?.primary;
-                const locatorName = String(structured?.name || step.elementName || value).trim();
-                let assertionLocator: any;
-
-                if (structured) {
-                  const structuredValue = String(structured.value || primary?.value || '').trim();
-                  switch (structured.strategy) {
-                    case 'role': assertionLocator = targetPage.getByRole(structured.role || 'button', { name: locatorName, exact: structured.exact !== false }); break;
-                    case 'text': assertionLocator = targetPage.getByText(locatorName, { exact: structured.exact !== false }); break;
-                    case 'label': assertionLocator = targetPage.getByLabel(locatorName, { exact: structured.exact !== false }); break;
-                    case 'placeholder': assertionLocator = targetPage.getByPlaceholder(locatorName, { exact: structured.exact !== false }); break;
-                    case 'alt': assertionLocator = targetPage.getByAltText(locatorName, { exact: structured.exact !== false }); break;
-                    case 'title': assertionLocator = targetPage.getByTitle(locatorName, { exact: structured.exact !== false }); break;
-                    case 'testid': assertionLocator = targetPage.getByTestId(locatorName || structuredValue); break;
-                    case 'id': assertionLocator = targetPage.locator(`#${structuredValue.replace(/^#/, '')}`); break;
-                    case 'name': assertionLocator = targetPage.locator(`[name="${structuredValue.replace(/"/g, '\\"')}"]`); break;
-                    case 'href': assertionLocator = targetPage.locator(`a[href="${structuredValue.replace(/"/g, '\\"')}"]`); break;
-                    case 'xpath': assertionLocator = targetPage.locator(`xpath=${structuredValue}`); break;
-                    case 'scope': {
-                      const scope = targetPage.locator(String(structured.scope || 'body'));
-                      if (structured.childStrategy === 'role') assertionLocator = scope.getByRole(structured.role || 'button', { name: locatorName, exact: structured.exact !== false });
-                      else if (structured.childStrategy === 'text') assertionLocator = scope.getByText(locatorName, { exact: structured.exact !== false });
-                      else assertionLocator = scope.locator(String(structured.childValue || structuredValue));
-                      break;
-                    }
-                    default: assertionLocator = targetPage.locator(structuredValue || 'body');
-                  }
-                } else if (primary?.type === 'role') {
-                  const [roleValue, ...nameParts] = String(primary.value || '').split('=');
-                  const role = roleValue.match(/^(button|link|textbox|checkbox|radio|combobox|option|heading|tab|menuitem)\b/i)?.[1] || 'button';
-                  assertionLocator = targetPage.getByRole(role as any, { name: nameParts.join('=') || locatorName, exact: true });
-                } else if (primary?.type === 'text' || primary?.type === 'accessibility-id' || primary?.type === 'content-desc') {
-                  assertionLocator = targetPage.getByText(String(primary.value || value), { exact: true });
-                } else if (primary?.type === 'placeholder') {
-                  assertionLocator = targetPage.getByPlaceholder(String(primary.value || locatorName), { exact: true });
-                } else if (primary?.type === 'data-testid') {
-                  assertionLocator = targetPage.getByTestId(String(primary.value || locatorName));
-                } else if (primary?.type === 'id') {
-                  assertionLocator = targetPage.locator(`#${String(primary.value || '').replace(/^#/, '')}`);
-                } else if (primary?.type === 'name') {
-                  assertionLocator = targetPage.locator(`[name="${String(primary.value || '').replace(/"/g, '\\"')}"]`);
-                } else if (primary?.type === 'xpath') {
-                  assertionLocator = targetPage.locator(`xpath=${String(primary.value || '')}`);
-                } else if (primary?.value) {
-                  assertionLocator = targetPage.locator(String(primary.value));
-                } else {
-                  assertionLocator = targetPage.getByText(locatorName, { exact: true });
-                }
-
-                const matchCount = await assertionLocator.count().catch(() => 0);
-                if (assertionType === 'visible' || assertionType === 'hidden') {
-                  if (assertionType === 'hidden' && matchCount === 0) {
-                    // An absent element satisfies a negative visibility assertion.
-                  } else {
-                    await assertionLocator.first().waitFor({
-                      state: assertionType === 'hidden' ? 'hidden' : 'visible',
-                      timeout: assertionTimeout
-                    });
-                  }
-                } else if (assertionType === 'text' || assertionType === 'class') {
-                  const expected = String(value).replace(/\s+/g, ' ').trim();
-                  const deadline = Date.now() + assertionTimeout;
-                  let matched = false;
-                  while (Date.now() <= deadline && !matched) {
-                    const currentCount = await assertionLocator.count().catch(() => 0);
-                    if (currentCount > 0) {
-                      const actual = assertionType === 'text'
-                        ? await assertionLocator.first().innerText().catch(() => '')
-                        : await assertionLocator.first().getAttribute('class').catch(() => '');
-                      if (assertionType === 'text') {
-                        matched = String(actual).replace(/\s+/g, ' ').trim() === expected;
-                      } else {
-                        matched = String(actual || '').split(/\s+/).includes(expected);
-                      }
-                    }
-                    if (!matched) await targetPage.waitForTimeout(100);
-                  }
-                  if (!matched) {
-                    throw new Error(assertionType === 'text'
-                      ? `Expected text "${value}" was not found on the target element.`
-                      : `Expected CSS class "${value}" was not present on the target element.`);
-                  }
-                } else {
-                  throw new Error(`Unsupported assertion type "${assertionType}".`);
-                }
-                }
-              }
-            } catch (assertErr: any) {
-              stepPassed = false;
-              stepError = `Assertion error: ${assertErr?.message || 'assertion failed'}`;
-            }
-          }
-
-          // A recorded interaction may navigate. Add explicit waitForLoadState calls
-          if (stepPassed && ['click', 'dblclick', 'submit', 'press'].includes(action)) {
-            await targetPage.waitForURL(url => url.toString() !== urlBeforeAction, { timeout: 3000 }).catch(() => {});
-            await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-            await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
-            await ensurePageFullyReady(targetPage, 8000);
-          }
-        } catch (stepException: any) {
-          stepPassed = false;
-          stepError = stepException.message || 'Step execution error.';
-        }
-
-        const resultingUrl = page.url() || currentUrl;
-        currentUrl = resultingUrl;
-        const pageTitle = await page.title().catch(() => '');
-
-        let screenshotBase64 = '';
-        try {
-          const shotBuf = await page.screenshot({ type: 'jpeg', quality: 50, fullPage: false, timeout: 1500, animations: 'disabled' });
-          screenshotBase64 = `data:image/jpeg;base64,${shotBuf.toString('base64')}`;
-        } catch (shotErr) {
-          console.warn("[Playback Engine] Screenshot capture warning:", shotErr);
-          if (step.screenshot) {
-            screenshotBase64 = step.screenshot;
-          } else {
-            screenshotBase64 = getFallbackScreenshotSvg(step.action, currentUrl);
-          }
-        }
-
-        const resultItem = {
-          stepId: step.id,
-          stepIndex: i,
-          action: step.action,
-          status: stepPassed ? 'passed' : 'failed',
-          duration: Date.now() - stepStartTime,
-          error: stepError,
-          resultingUrl: resultingUrl || step.url || currentUrl,
-          pageTitle,
-          screenshot: screenshotBase64,
-          redirectChain: redirectLog.slice(-2),
-          coordinates: stepInteractRes?.coordinates || (typeof step.x === 'number' && typeof step.y === 'number' ? { x: step.x, y: step.y } : null),
-          targetBox: stepInteractRes?.targetBox || step.targetBox || null
-        };
-
-        results.push(resultItem);
-        sendEvent('step_result', { result: resultItem });
-
-        if (!stepPassed) {
-          console.log(`[Playback Engine] Halting playback at step ${i + 1}/${steps.length} due to failure: ${stepError}`);
-          
-          // Mark all subsequent steps as 'skipped' (Requirement 7)
-          for (let j = i + 1; j < steps.length; j++) {
-            const skippedStep = steps[j];
-            const skippedRes = {
-              stepId: skippedStep.id,
-              stepIndex: j,
-              action: skippedStep.action,
-              status: 'skipped',
-              duration: 0,
-              error: `Not executed — playback halted at step ${i + 1} (${step.elementName || step.locator?.primary?.value || step.action}): ${stepError}`,
-              resultingUrl: resultingUrl || currentUrl,
-              pageTitle: '',
-              screenshot: '',
-              redirectChain: []
-            };
-            results.push(skippedRes);
-            sendEvent('step_result', { result: skippedRes });
-          }
-          break; // Stop execution immediately!
-        }
-      }
-
-      const passedCount = results.filter(r => r.status === 'passed').length;
-      const failedCount = results.filter(r => r.status === 'failed').length;
-      const skippedCount = results.filter(r => r.status === 'skipped').length;
-      const flowStatus = failedCount === 0 ? "PASSED" : "FAILED";
-      const failingStepResult = results.find(r => r.status === 'failed');
-
-      // If Slack Integration is configured and enabled, trigger honest notification (Requirement 7)
-      if (slackConfig && slackConfig.enabled && (slackConfig.webhookUrl || slackConfig.botToken)) {
-        try {
-          const slackText = flowStatus === 'PASSED'
-            ? `*Playback Report*: ${projectName || 'AutomatiQA Project'}\n• Result: *PASSED* (${passedCount}/${steps.length} steps passed)\n• Target URL: ${currentUrl}`
-            : `*Playback Alert*: ${projectName || 'AutomatiQA Project'} — *RUN FAILED*\n• Result: *FAILED* at step ${(failingStepResult?.stepIndex ?? 0) + 1}/${steps.length}: ${failingStepResult?.error || 'Execution failed'}\n• Passed: ${passedCount} | Failed: ${failedCount} | Skipped: ${skippedCount}\n• Target URL: ${currentUrl}`;
-
-          sendSlackCustomMessage(slackConfig, {
-            channel: slackConfig.channelName || "#qa-automation",
-            text: slackText,
-            attachments: [{
-              color: flowStatus === "PASSED" ? "#10b981" : "#ef4444",
-              title: flowStatus === "PASSED" ? "Automated Playback Run: PASSED" : `Automated Playback Run: FAILED at Step ${(failingStepResult?.stepIndex ?? 0) + 1}`,
-              fields: [
-                { title: "Status", value: flowStatus, short: true },
-                { title: "Passed / Total", value: `${passedCount} / ${steps.length}`, short: true },
-                { title: "Failed Step", value: failingStepResult ? `Step ${failingStepResult.stepIndex + 1}: ${failingStepResult.error}` : "None", short: false },
-                { title: "Skipped Steps", value: `${skippedCount}`, short: true },
-                { title: "Final URL", value: currentUrl, short: true }
-              ]
-            }]
-          }).catch((slackErr: any) => console.warn("[Playback Engine] Slack alert notification error:", slackErr));
-        } catch (e) {}
-      }
-
-      console.log(`[Playback Engine] Playback finished. Status: ${flowStatus}. Passed: ${passedCount}, Failed: ${failedCount}, Skipped: ${skippedCount}, Total: ${steps.length}`);
-
-      if (isStreaming) {
-        sendEvent('done', {
-          success: failedCount === 0,
-          status: flowStatus,
-          passedCount,
-          failedCount,
-          skippedCount,
-          count: results.length,
-          failedAtStep: failingStepResult ? failingStepResult.stepIndex + 1 : null,
-          failedStepName: failingStepResult ? (steps[failingStepResult.stepIndex]?.elementName || steps[failingStepResult.stepIndex]?.locator?.primary?.value || steps[failingStepResult.stepIndex]?.action) : null,
-          error: failingStepResult?.error || null
-        });
-        res.end();
-      } else {
-        res.json({
-          success: failedCount === 0,
-          status: flowStatus,
-          passedCount,
-          failedCount,
-          skippedCount,
-          failedAtStep: failingStepResult ? failingStepResult.stepIndex + 1 : null,
-          failedStepName: failingStepResult ? (steps[failingStepResult.stepIndex]?.elementName || steps[failingStepResult.stepIndex]?.locator?.primary?.value || steps[failingStepResult.stepIndex]?.action) : null,
-          error: failingStepResult?.error || null,
-          results
-        });
-      }
-    } catch (playbackError: any) {
-      retainSessionAfterRequest = false;
-      console.error("[Playback Engine] Execution exception:", playbackError);
-      if (isStreaming) {
-        sendEvent('error', { error: playbackError.message || "Playback engine encountered a server error." });
-        res.end();
-      } else {
-        res.status(500).json({ 
-          success: false, 
-          error: playbackError.message || "Playback engine encountered a server error." 
-        });
-      }
-    } finally {
-      if (context && playbackPageListener) context.off('page', playbackPageListener);
-      playbackResponseListeners.forEach(({ page: listenedPage, listener }) => {
-        listenedPage.off('response', listener);
-      });
-
-      if (playbackSessionId) {
-        activePlaybackSessions.delete(playbackSessionId);
-        queuedPlaybackOtps.delete(playbackSessionId);
-        playbackOtpWaiters.delete(playbackSessionId);
-        const closeRequested = playbackSessionCloseRequests.delete(playbackSessionId);
-        let sessionRetained = false;
-        if (
-          retainSessionAfterRequest &&
-          !closeRequested &&
-          browser &&
-          context &&
-          persistentPage &&
-          browser.isConnected()
-        ) {
-          persistentPageMap?.forEach((mappedPage, mappedId) => {
-            if (mappedPage.isClosed()) persistentPageMap?.delete(mappedId);
-          });
-          const retainedSession: PersistentPlaybackSession = {
-            browser,
-            context,
-            page: persistentPage,
-            pageMap: persistentPageMap || new Map<string, Page>()
-          };
-          persistentPlaybackSessions.set(playbackSessionId, retainedSession);
-          retainedSession.idleTimer = setTimeout(() => {
-            if (persistentPlaybackSessions.get(playbackSessionId) === retainedSession) {
-              void closePersistentPlaybackSession(playbackSessionId);
-            }
-          }, 10 * 60 * 1000);
-          sessionRetained = true;
-          console.log(`[Playback Engine] Retained browser session for next data row: ${playbackSessionId}`);
-        }
-
-        if (!sessionRetained) await closePersistentPlaybackSession(playbackSessionId);
-      }
-      if (browser && (!playbackSessionId || !persistentPlaybackSessions.has(playbackSessionId))) {
-        await browser.close().catch(() => {});
-      }
+      const origin = `${req.get('x-forwarded-proto')?.split(',')[0] || req.protocol}://${req.get('host')}`;
+      const zip = await buildPlaybackAgentZip(origin);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="AutomatiQA-Playback-Agent.zip"');
+      res.send(zip);
+    } catch (error) {
+      console.error('[Playback Agent] Could not build the download:', error);
+      res.status(500).json({ error: 'The playback agent could not be prepared. Please try again.' });
     }
   });
 
@@ -12389,11 +9986,16 @@ function loadProjectPlansServer(): ProjectPlanRecord[] {
 }
 
 function saveProjectPlansServer(plans: ProjectPlanRecord[]): void {
+  // Write only changed plans to the shared database. This server's copies of
+  // other projects can be old, and writing them back would undo a plan change
+  // or renewal made through another server.
+  const previousPlans = new Set(loadProjectPlansServer().map(plan => JSON.stringify(plan)));
+  const changedPlans = plans.filter(plan => !previousPlans.has(JSON.stringify(plan)));
   try {
     fs.writeFileSync(PROJECT_PLANS_FILE, JSON.stringify(plans, null, 2));
   } catch (e) {}
   try {
-    plans.forEach(async plan => {
+    changedPlans.forEach(async plan => {
       if (plan.projectId) {
         const altId = plan.projectName ? `proj-${plan.projectName.toLowerCase().replace(/[^a-z0-9]/g, '-')}` : null;
         if (adminDb && Date.now() > adminDbQuotaExhaustedUntil) {
@@ -14244,8 +11846,16 @@ async function recordTokenLogServer(params: {
         try {
           const fullText = await extractTextFromDurableFile(storagePath, file.originalname);
           extractedSnippet = fullText.slice(0, 40000);
-        } catch (extErr) {
-          console.warn("[Upload] Text snippet extraction notice:", extErr);
+        } catch (extErr: any) {
+          // A corrupted or unreadable document must not be accepted: test cases
+          // generated from it would be invented by the AI. Discard the upload.
+          console.warn("[Upload] Rejected unreadable document:", file.originalname, extErr?.message || extErr);
+          fs.promises.unlink(storagePath).catch(() => {});
+          return res.status(422).json({
+            success: false,
+            code: DOCUMENT_UNREADABLE_CODE,
+            error: extErr?.message || `"${file.originalname}" could not be read. Please upload a valid, uncorrupted requirements document.`
+          });
         }
 
         const metadata: UploadedFileMetadata = {
@@ -14318,6 +11928,48 @@ async function recordTokenLogServer(params: {
   });
 
   // 2. Start Large File Test Case Generation Job
+  // Does the captured App URL page belong to the same product as the uploaded
+  // requirement document? Used to warn before generating from mismatched inputs.
+  app.post("/api/ai/testcases/check-url-doc-match", async (req, res) => {
+    try {
+      const { fileId, fileName, docText, page } = req.body || {};
+      if (!page || typeof page.url !== 'string' || !page.url.trim()) {
+        return res.json({ success: false, error: 'page.url is required' });
+      }
+      let excerpt = typeof docText === 'string' ? docText : '';
+      let documentName = typeof fileName === 'string' ? fileName : 'Requirements document';
+      if (!excerpt.trim() && fileId) {
+        let storagePath = '';
+        const fileData = await getUploadedFileMetadata(adminDb, String(fileId));
+        if (fileData) {
+          storagePath = fileData.storagePath;
+          documentName = fileData.fileName || documentName;
+        }
+        if ((!storagePath || !fs.existsSync(storagePath)) && fs.existsSync(LARGE_FILE_CONFIG.STORAGE_DIR)) {
+          const match = fs.readdirSync(LARGE_FILE_CONFIG.STORAGE_DIR).find(f => f.startsWith(`${fileId}_`) || f.includes(String(fileId)));
+          if (match) storagePath = path.join(LARGE_FILE_CONFIG.STORAGE_DIR, match);
+        }
+        if (storagePath && fs.existsSync(storagePath)) {
+          excerpt = await extractTextFromDurableFile(storagePath, documentName);
+        }
+      }
+      if (!excerpt.trim()) return res.json({ success: false, error: 'No document text available to compare.' });
+
+      const ai = getGeminiClient();
+      const response: any = await ai.models.generateContent({
+        model: AI_CONFIG.PRIMARY_MODEL,
+        contents: buildUrlDocMatchPrompt(page, excerpt, documentName),
+        config: { temperature: 0, responseMimeType: 'application/json' }
+      });
+      const verdict = parseUrlDocMatchVerdict(response?.text || '');
+      if (!verdict) return res.json({ success: false, error: 'Could not read the comparison result.' });
+      return res.json({ success: true, ...verdict, mismatch: isConfidentMismatch(verdict) });
+    } catch (err: any) {
+      console.warn('[Server AI] URL/document match check notice:', err?.message || err);
+      return res.json({ success: false, error: err?.message || 'URL/document check failed.' });
+    }
+  });
+
   app.post(["/api/ai/testcases/start-job", "/api/testcases/start-job"], async (req, res) => {
     try {
       const { projectId, projectName, userId, fileId, fileName, loginContext, aiInstructions, idempotencyKey } = req.body;
@@ -14355,7 +12007,11 @@ async function recordTokenLogServer(params: {
       // Idempotency check: if job already active, return it
       const activeKey = idempotencyKey || `job_${projectId}_${fileId}`;
       const existingJob = await findJobByIdempotencyKey(adminDb, activeKey);
-      if (existingJob && (existingJob.status === "PROCESSING" || existingJob.status === "QUEUED")) {
+      // A job without progress for 15 minutes (the browser's waiting limit) has
+      // stopped, for example after a server restart. Start a new one instead.
+      const isJobRunning = existingJob && (existingJob.status === "PROCESSING" || existingJob.status === "QUEUED") &&
+        Date.now() - Date.parse(existingJob.updatedAt) < 15 * 60 * 1000;
+      if (existingJob && isJobRunning) {
         return res.json({
           success: true,
           jobId: existingJob.jobId,
@@ -14483,6 +12139,8 @@ async function recordTokenLogServer(params: {
         totalChunks: jobData.totalChunks || 0,
         completedChunks: jobData.completedChunks || 0,
         failedChunks: jobData.failedChunks || 0,
+        // Lets the browser tell a slow job from one that stopped making progress.
+        updatedAt: jobData.updatedAt,
         scenarios: jobData.mergedScenarios || [],
         error: jobData.errorMessage,
         errorCode: jobData.errorCode,
@@ -14540,7 +12198,18 @@ async function recordTokenLogServer(params: {
       const extractedText = await extractTextFromDurableFile(storagePath, jobData.fileName);
       const chunks = chunkDocumentText(extractedText, jobData.fileName);
 
+      // The job record does not hold the user's instructions, so the browser
+      // sends them again; otherwise a resumed job would ignore them.
+      const resumeBody = req.body && typeof req.body === 'object' ? req.body : {};
+      const resumeInstructions = typeof resumeBody.aiInstructions === 'string' ? resumeBody.aiInstructions : '';
+      const resumeAnalysis = resumeBody.instructionAnalysis && typeof resumeBody.instructionAnalysis === 'object'
+        ? sanitizeInstructionAnalysis(resumeBody.instructionAnalysis, resumeBody.instructionAnalysis.sourceText || resumeInstructions)
+        : null;
+
       executeLargeFileTestCaseJob(adminDb, jobId, chunks, {
+        loginContext: typeof resumeBody.loginContext === 'string' ? resumeBody.loginContext : '',
+        aiInstructions: resumeInstructions,
+        instructionAnalysis: resumeAnalysis,
         onCompleteCreditDeduction: async (completedJob) => {
           if (!jobData.deferCreditDeduction && !completedJob.creditDeducted) {
             try {

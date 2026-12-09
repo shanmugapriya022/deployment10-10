@@ -8,7 +8,7 @@ import { addDeletedIds } from '../services/projectService';
 import { ragEnrichPrompt, indexSingleItem } from '../services/ragService';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { VectorSearchResult } from '../types';
-import { ApiAuth, ApiCollection, ApiFolder, ApiRequest, ApiRequestHeader, ApiResponse, ApiWorkspace, Project, TestScenario, User, isApiTestingScenario } from '../types';
+import { ApiAuth, ApiCollection, ApiFolder, ApiRequest, ApiRequestHeader, ApiResponse, ApiWorkspace, Project, TestScenario, User, isApiTestingScenario, apiScenariosOnly } from '../types';
 import { generateUniqueFolderId } from '../utils/idGenerator';
 
 interface ApiTestingProps {
@@ -459,7 +459,7 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
   // The legacy API scenario detector also recognizes records by folder name,
   // which can pull AI scenario folders and test-case artifacts into this list.
   // Show only records with explicit API scenario metadata here.
-  const apiScenarioCards = useMemo(() => (project.apiScenarios || []).filter(sc => {
+  const apiScenarioCards = useMemo(() => apiScenariosOnly(project.apiScenarios, project.scenarios).filter(sc => {
     if (!sc) return false;
     const scenarioType = (sc.scenarioId || '').toUpperCase();
     const moduleName = (sc.moduleName || '').toLowerCase().trim();
@@ -481,7 +481,7 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
       (sc.appUrl && /^\[(GET|POST|PUT|PATCH|DELETE)\s/i.test(sc.description || ''))
     );
     return hasExplicitApiIdentity;
-  }), [project.apiScenarios]);
+  }), [project.apiScenarios, project.scenarios]);
 
   const methods = {
     GET: 'text-indigo-600',
@@ -1188,23 +1188,12 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
       // Persist workspace with saved response immediately across all persistence tiers
       onUpdateProject(updatedProj);
 
+      // onUpdateProject already writes the local and server backups.
       try {
-        localStorage.setItem(`automatiqa_project_backup_${currentProj.id}`, JSON.stringify(updatedProj));
         if (targetRequestId) {
           localStorage.setItem(`automatiqa_last_api_request_id_${currentProj.id}`, targetRequestId);
         }
       } catch (e) {}
-
-      if (typeof fetch !== 'undefined') {
-        fetch(`/api/projects/backup/${currentProj.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: currentProj.id,
-            ...updatedProj
-          })
-        }).catch(() => {});
-      }
 
       logActivity(user.email, user.name, `Saved API Request / Response: ${reqName}`, currentProj.id, currentProj.name);
       toast.success(responseToSave ? 'Response and request saved successfully!' : 'Request saved successfully!');
@@ -1405,22 +1394,9 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
       // write could otherwise be overtaken by a later project snapshot.
       await onUpdateProject(fullUpdatedProject);
 
-      try {
-        localStorage.setItem(`automatiqa_project_backup_${latestProj.id}`, JSON.stringify(fullUpdatedProject));
-      } catch (e) {}
-
-      if (typeof fetch !== 'undefined') {
-        await fetch(`/api/projects/backup/${latestProj.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: latestProj.id,
-            ...fullUpdatedProject
-          })
-        }).catch((backupErr) => {
-          console.warn('[API Testing] Durable backup sync notice:', backupErr);
-        });
-      }
+      // onUpdateProject already wrote the local copy and queued the server
+      // backup of the merged project; a second full upload here doubled memory
+      // use for large projects.
 
       setHasGeneratedAiScenarios(true);
       setGeneratedScenariosList(generatedScenarios);
@@ -1463,18 +1439,7 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
 
   const handleDeleteApiScenario = (id: string) => {
     const currentProj = projectRef.current;
-    const updatedApiScenarios = (currentProj.apiScenarios || []).filter(s => s.id !== id);
-    // updateProject merges current state with durable backups. Without a
-    // tombstone, the removed scenario is merged straight back in and the
-    // displayed count remains unchanged.
     addDeletedIds([id], currentProj.id);
-    const deletedItemIds = Array.from(new Set([...(currentProj.deletedItemIds || []), id]));
-    onUpdateProject({
-      ...currentProj,
-      apiScenarios: updatedApiScenarios,
-      deletedItemIds,
-      deletedItemIdsVersion: 2
-    });
     toast.success('API scenario removed.');
   };
 
@@ -1624,29 +1589,12 @@ const ApiTesting: React.FC<ApiTestingProps> = ({ project, user, onUpdateProject 
     if (!deleteConfirmation) return;
     const currentProj = projectRef.current;
     const { type, id } = deleteConfirmation;
-    let updatedWorkspaces = [...(currentProj.apiWorkspaces || [])];
 
-    if (type === 'workspace') {
-      updatedWorkspaces = updatedWorkspaces.filter(ws => ws.id !== id);
-      if (selectedWorkspaceId === id) setSelectedWorkspaceId(null);
-    } else if (type === 'collection') {
-      updatedWorkspaces = updatedWorkspaces.map(ws => ({ ...ws, collections: ws.collections.filter(col => col.id !== id) }));
-      if (selectedCollectionId === id) setSelectedCollectionId(null);
-    } else if (type === 'folder') {
-      updatedWorkspaces = updatedWorkspaces.map(ws => ({ ...ws, collections: ws.collections.map(col => ({ ...col, folders: (col.folders || []).filter(f => f.id !== id) })) }));
-      if (selectedFolderId === id) setSelectedFolderId(null);
-    } else if (type === 'request') {
-      updatedWorkspaces = updatedWorkspaces.map(ws => ({ ...ws, requests: (ws.requests || []).filter(r => r.id !== id), collections: ws.collections.map(col => ({ ...col, requests: col.requests.filter(r => r.id !== id), folders: (col.folders || []).map(f => ({ ...f, requests: f.requests.filter(r => r.id !== id) })) })) }));
-    }
+    if (type === 'workspace' && selectedWorkspaceId === id) setSelectedWorkspaceId(null);
+    if (type === 'collection' && selectedCollectionId === id) setSelectedCollectionId(null);
+    if (type === 'folder' && selectedFolderId === id) setSelectedFolderId(null);
 
-    // Record the deletion before updating state so stale snapshots and durable
-    // backup merges cannot silently restore a workspace the user removed.
     addDeletedIds([id], currentProj.id);
-    const deletedItemIds = Array.from(new Set([...(currentProj.deletedItemIds || []), id]));
-
-    const updatedHistory = (currentProj.apiHistory || []).filter(h => h.id !== id);
-
-    onUpdateProject({ ...currentProj, apiWorkspaces: updatedWorkspaces, apiHistory: updatedHistory, deletedItemIds, deletedItemIdsVersion: 2 });
     if (selectedRequestId === id) { setSelectedRequestId(null); setResponse(null); }
     logActivity(user.email, user.name, `Deleted API artifact: ${type} - ${id}`, currentProj.id, currentProj.name);
     setDeleteConfirmation(null);

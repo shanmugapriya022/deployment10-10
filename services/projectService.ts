@@ -14,7 +14,7 @@ import {
   FieldValue
 } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../firebase";
-import { APP_ENVIRONMENT } from "../utils/appEnvironment";
+import { APP_ENVIRONMENT, IS_LOCAL_DEVELOPMENT } from "../utils/appEnvironment";
 import { syncAddDoc, syncUpdateDoc, syncDeleteDoc, syncSetDoc } from "./firestoreSync";
 import { isApiTestingScenario, isApiTestingCase, TestCase, TestScenario, Project, User, UserRole } from "../types";
 import seededUsers from "./seededUsers";
@@ -30,7 +30,9 @@ import {
   renameFolderInFirestore
 } from "./folderPersistenceService";
 import { filterDeletedScriptFiles, queueProjectBackupWrite, syncFolderReferences } from "./storageBackupService";
-import { saveAutomationScriptPayloads } from "./scriptPayloadStore";
+import { toast } from "sonner";
+import { changeHiddenItems, getHiddenItemIds } from "../utils/hiddenItemStore";
+import { saveAutomationScriptPayloads, saveFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from "./scriptPayloadStore";
 
 export {
   saveFolderToFirestore,
@@ -187,10 +189,11 @@ export const getScenarioMetrics = (scenarios: any[], deletedIds?: Set<string> | 
 };
 
 /**
- * Persistent Tombstone helpers to permanently record deleted folder/item IDs
- * and prevent them from resurrecting on snapshot updates or after page reloads.
+ * Items removed from the shared project in every environment. Only deletes made
+ * before environment-scoped deletes existed are listed here. Use this for
+ * merging and saving; use getDeletedIds to decide what a page shows.
  */
-export const getDeletedIds = (projectId?: string): Set<string> => {
+export const getSharedDeletedIds = (projectId?: string): Set<string> => {
   if (typeof window === 'undefined') return new Set();
   // Tombstones must be isolated by project. A single global list lets a delete
   // in one project hide an unrelated item with the same ID/name in another.
@@ -208,25 +211,38 @@ export const getDeletedIds = (projectId?: string): Set<string> => {
   return new Set();
 };
 
-export const addDeletedIds = (ids: string[], projectId?: string) => {
-  if (typeof window === 'undefined' || !ids || ids.length === 0) return;
-  // Older call sites may not have a project ID. The project document itself
-  // remains the durable tombstone source, so never fall back to a global list.
-  if (!projectId) return;
-  try {
-    const current = getDeletedIds(projectId);
-    ids.forEach(id => {
-      if (id && typeof id === 'string') {
-        const trimmed = id.trim();
-        if (trimmed) {
-          current.add(trimmed);
-          current.add(trimmed.toLowerCase());
-        }
-      }
+/** Items a page must not show: shared deletes plus those deleted in this environment. */
+export const getDeletedIds = (projectId?: string): Set<string> => {
+  const deleted = getSharedDeletedIds(projectId);
+  if (projectId) {
+    getHiddenItemIds(projectId).forEach(id => {
+      deleted.add(id);
+      deleted.add(id.toLowerCase());
     });
-    localStorage.setItem(`automatiqa_deleted_ids_${projectId}`, JSON.stringify(Array.from(current)));
-  } catch (e) {}
+  }
+  return deleted;
 };
+
+const changeDeletedIds = async (ids: string[], projectId: string, deleted: boolean): Promise<void> => {
+  try {
+    if (IS_LOCAL_DEVELOPMENT) throw new Error('Items can only be deleted or restored on staging or production.');
+    await changeHiddenItems(projectId, ids, deleted, setItemsDeletedInCurrentEnvironment);
+  } catch (error) {
+    toast.error(`${deleted ? 'Not deleted' : 'Not restored'}: ${error instanceof Error ? error.message : 'please try again.'}`);
+  }
+};
+
+/**
+ * Deletes items inside a project in this environment only. Pass item IDs, not
+ * names. The shared project is not edited, so callers must not also save a copy
+ * of the project without these items.
+ */
+export const addDeletedIds = (ids: string[], projectId?: string) => {
+  if (typeof window === 'undefined' || !ids || ids.length === 0 || !projectId) return;
+  void changeDeletedIds(ids, projectId, true);
+};
+
+export const restoreDeletedIds = (ids: string[], projectId: string): Promise<void> => changeDeletedIds(ids, projectId, false);
 
 export interface AiTestCaseItem {
   scenario: TestScenario;
@@ -454,7 +470,7 @@ export const cleanProjectDeletedItems = (project: any): any => {
   // legacy lists can contain IDs belonging to unrelated saved scenarios. Only
   // trust persisted tombstones written after the project-scoped migration.
   const hasScopedTombstones = project.deletedItemIdsVersion === 2;
-  const deleted = getDeletedIds(project.id);
+  const deleted = getSharedDeletedIds(project.id);
   const persistedDeletedIds = hasScopedTombstones && Array.isArray(project.deletedItemIds)
     ? project.deletedItemIds
     : [];
@@ -1691,6 +1707,20 @@ export const updateProjectFirestore = async (projectId: string, data: any, optio
           console.warn('[ScriptPayloads] Could not store full script payloads:', payloadErr?.message || payloadErr);
         }
       }
+
+      // Recorded / video flow steps keep their locators outside the project
+      // document (its emergency pruning strips step locators).
+      for (const [collectionName, flows] of [
+        [RECORDED_FLOW_PAYLOADS, finalizedData.recordedFlows],
+        [VIDEO_FLOW_PAYLOADS, finalizedData.uploadVideoFlows]
+      ] as const) {
+        if (!Array.isArray(flows) || flows.length === 0) continue;
+        try {
+          await saveFlowPayloads(projectId, collectionName, flows, finalizedData.deletedItemIds || []);
+        } catch (flowErr: any) {
+          console.warn(`[FlowPayloads] Could not store full flow steps (${collectionName}):`, flowErr?.message || flowErr);
+        }
+      }
       
       // Retain userStories in parent document and keep count synchronized
       if (finalizedData.userStories) {
@@ -1830,9 +1860,11 @@ export const updateProjectFirestore = async (projectId: string, data: any, optio
                   type: scenario.type,
                   description: typeof scenario.description === 'string' ? scenario.description.slice(0, 500) : '',
                   expectedResults: typeof scenario.expectedResults === 'string' ? scenario.expectedResults.slice(0, 500) : '',
-                  moduleName: scenario.moduleName || 'API Testing',
+                  // Keep the stored identity. Stamping every entry as an API
+                  // scenario made copied AI Scenarios appear on the API page.
+                  moduleName: scenario.moduleName || '',
                   isApproved: scenario.isApproved,
-                  isApiScenario: true,
+                  isApiScenario: scenario.isApiScenario === true,
                   appUrl: scenario.appUrl,
                   createdAt: scenario.createdAt
                 })),
@@ -1964,6 +1996,27 @@ export const restoreProjectInCurrentEnvironment = async (projectId: string) => {
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result?.error || `Could not restore project (${response.status}).`);
+};
+
+/**
+ * Deletes or restores items inside a project in the current environment only.
+ * Returns every item ID now hidden in this environment.
+ */
+export const setItemsDeletedInCurrentEnvironment = async (projectId: string, itemIds: string[], deleted: boolean): Promise<string[]> => {
+  if (!APP_ENVIRONMENT) throw new Error('Deleting is disabled because this deployment has no valid environment configuration.');
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Sign in again before changing this project.');
+  const token = await currentUser.getIdToken();
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/environment-items`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ environment: APP_ENVIRONMENT, action: deleted ? 'delete' : 'restore', itemIds })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !Array.isArray(result?.hiddenItemIds)) {
+    throw new Error(result?.error || `Could not update deleted items (${response.status}).`);
+  }
+  return result.hiddenItemIds;
 };
 
 export const listDeletedProjectsInCurrentEnvironment = async (): Promise<Array<{ id: string; name: string; deletedAt?: string }>> => {

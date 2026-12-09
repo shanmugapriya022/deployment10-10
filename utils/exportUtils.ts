@@ -2,6 +2,7 @@ import { saveAs } from 'file-saver';
 import ExcelJS from 'exceljs';
 import { getProjectCreditSummary, getProjectPlanSync } from '../services/tokenConsumptionService';
 import { toast } from 'sonner';
+import { toSafeSheetName } from './spreadsheetUtils';
 
 export interface PreparedExportDownload {
   blob: Blob;
@@ -71,19 +72,41 @@ const triggerBlobDownloadFallback = (blob: Blob, filename: string) => {
   }
 };
 
+/** Excel caps a single cell at 32,767 characters. */
+const EXCEL_MAX_CELL_LENGTH = 32767;
+
+export { toSafeSheetName };
+
+/** Removes characters that browsers or operating systems reject in file names. */
+export const toSafeFileName = (fileName: string): string =>
+  String(fileName || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/\s+/g, '_').trim() || 'export';
+
+const toExcelCellValue = (value: any): any => {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean' || value instanceof Date) return value;
+  const text = Array.isArray(value)
+    ? value.map(item => (typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item ?? ''))).join('\n')
+    : typeof value === 'object'
+      ? JSON.stringify(value)
+      : String(value);
+  return text.length > EXCEL_MAX_CELL_LENGTH ? `${text.slice(0, EXCEL_MAX_CELL_LENGTH - 15)}... [truncated]` : text;
+};
+
 /** Builds an Excel file without triggering a browser download. */
 export const prepareExcelDownload = async (
   data: Record<string, any>[],
   fileName: string,
   sheetName: string = 'Sheet1'
 ): Promise<PreparedExportDownload> => {
-  const safeName = fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`;
+  const baseName = toSafeFileName(fileName.replace(/\.xlsx$/i, ''));
+  const safeName = `${baseName}.xlsx`;
   const workbook = new ExcelJS.Workbook();
-  const worksheet = workbook.addWorksheet(sheetName.slice(0, 31));
+  const worksheet = workbook.addWorksheet(toSafeSheetName(sheetName));
   if (data.length > 0) {
-    const headers = Object.keys(data[0]);
+    // Rows can carry different keys (custom field layouts); use their union.
+    const headers = Array.from(new Set(data.flatMap(item => Object.keys(item || {}))));
     worksheet.addRow(headers);
-    data.forEach(item => worksheet.addRow(headers.map(header => item[header])));
+    data.forEach(item => worksheet.addRow(headers.map(header => toExcelCellValue(item?.[header]))));
   }
 
   const buffer = await workbook.xlsx.writeBuffer();
@@ -101,7 +124,7 @@ export const prepareCsvDownload = (
   data: Record<string, any>[] | string,
   fileName: string
 ): PreparedExportDownload => {
-  const safeName = fileName.endsWith('.csv') ? fileName : `${fileName}.csv`;
+  const safeName = `${toSafeFileName(fileName.replace(/\.csv$/i, ''))}.csv`;
   const csvContent = typeof data === 'string' ? data : jsonToCsvString(data);
   return {
     blob: new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' }),
@@ -135,9 +158,8 @@ export const downloadExcel = async (
     return;
   }
 
-  const safeName = fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`;
   try {
-    const prepared = await prepareExcelDownload(data, safeName, sheetName);
+    const prepared = await prepareExcelDownload(data, fileName, sheetName);
     triggerPreparedDownload(prepared);
   } catch (err) {
     console.error('[exportUtils] Failed to generate Excel file:', err);

@@ -40,6 +40,7 @@ const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', '
 export const isTestFile = (path: string): boolean => {
   const p = normalize(path).toLowerCase();
   const name = p.split('/').pop() || '';
+  if (/^base[_.-]?tests?\./.test(name)) return false;
   return /\.(spec|test|cy)\.[cm]?[jt]sx?$/.test(name) ||
     /^test_.*\.py$/.test(name) || /_test\.py$/.test(name) ||
     /(test|tests)\.java$/.test(name) && !/basetest\.java$/.test(name) ||
@@ -63,20 +64,34 @@ const codeLines = (content: string, ext: string): string[] => {
   });
 };
 
-const PLACEHOLDER_PATTERNS: Array<{ re: RegExp; label: string }> = [
+// These words are normal in test titles and page texts ("same as previous
+// password"), so they only count inside comments.
+const COMMENT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\b(?:TODO|FIXME|TBD)\b/, label: 'TODO/FIXME placeholder' },
   { re: /\bimplement(?:ation)?\s+(?:the\s+)?(?:remaining|rest|steps?|logic|here|later|this)\b/i, label: '"implement ..." placeholder' },
   { re: /\b(?:add|write)\s+(?:more|your|remaining|additional)\s+(?:tests?|steps?|assertions?|code|logic)\b/i, label: '"add more ..." placeholder' },
   { re: /\b(?:similar|same)\s+(?:as|to)\s+(?:above|previous)\b|\bfollow\s+(?:the\s+)?(?:same|similar)\s+pattern\b|\brepeat\s+(?:for|the\s+same)\b/i, label: 'omitted code ("same as above")' },
-  { re: /\byour[-_ ]?(?:selector|locator|element|xpath|url|password|username)\b|<\s*(?:selector|locator|xpath|url)\s*>|\bREPLACE_?ME\b|\bplaceholder[-_](?:selector|locator|value)\b/i, label: 'placeholder locator/value' },
+];
+
+const commentText = (content: string): string =>
+  (content.match(/\/\*[\s\S]*?\*\/|^\s*#.*$|(?:^|[\s;{}])\/\/.*$/gm) || []).join('\n');
+
+const PLACEHOLDER_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  // Real pages say "Enter your password", and TypeScript has Promise<Locator>.
+  { re: /\byour[-_ ]?(?:selector|locator|xpath)\b|\byour[-_](?:element|url|password|username)\b|(?:^|[^\w])<\s*(?:selector|locator|xpath|url)\s*>|\bREPLACE_?ME\b|\bplaceholder[-_](?:selector|locator|value)\b/i, label: 'placeholder locator/value' },
   { re: /throw\s+new\s+(?:Error|NotImplementedError|UnsupportedOperationException)\(\s*['"`]?\s*(?:not\s+implemented|todo)/i, label: 'not-implemented stub' },
   { re: /raise\s+NotImplementedError/, label: 'not-implemented stub' },
   { re: /\[(?:trimmed|truncated) for Firestore\]|content preserved in local storage|\[trimmed in Firestore recovery copy\]/i, label: 'truncated storage marker' },
 ];
 
+/** Removes comments, strings and regular expressions in one pass, so a URL in a string is not read as a comment. */
+const withoutLiterals = (content: string): string => content.replace(
+  /\/\*[\s\S]*?\*\/|\/\/[^\n]*|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`|([(,=:;!&|?{}[]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\//g,
+  (_, beforeRegex) => beforeRegex || ' ');
+
 const ELLIPSIS_STATEMENT = /^\s*(?:\.\.\.|…)\s*;?\s*$|^\s*(?:\/\/|#)\s*\.\.\.\s*$/;
 
-const ASSERTION_PATTERN = /\bexpect\s*\(|\bassert(?:That|Equals|True|False|NotNull|Null|Contains)?\b|\bAssert\.|\.should\s*\(|\bverify\w*\s*\(|\bAssertions\.|\bsoftAssert\.|\bpytest\.raises\b/;
+const ASSERTION_PATTERN = /\b(?:expect|should)\s*\(|\b(?:expect|should|assert|check)[A-Z_]\w*\s*\(|\bassert(?:That|Equals|True|False|NotNull|Null|Contains)?\b|\bAssert\.|\.should\s*\(|\bverify\w*\s*\(|\bAssertions\.|\bsoftAssert\.|\bpytest\.raises\b/;
 
 /** Declared test blocks per language, used to check that each test case has its own test. */
 const testDeclarationLines = (content: string, ext: string): string[] => {
@@ -100,6 +115,7 @@ const resolveRelative = (fromPath: string, spec: string): string => {
 };
 
 const exportsName = (content: string, name: string): boolean => {
+  if (/export\s*\*/.test(content)) return true;
   const escaped = name.replace(/[$]/g, '\\$');
   return new RegExp(`export\\s+(?:default\\s+)?(?:abstract\\s+)?(?:class|const|let|var|function|async\\s+function|interface|type|enum)\\s+${escaped}\\b`).test(content) ||
     new RegExp(`export\\s*\\{[^}]*\\b${escaped}\\b[^}]*\\}`).test(content) ||
@@ -146,12 +162,18 @@ export const validateGeneratedSuite = (rawFiles: SuiteFile[], options: SuiteVali
     const trimmed = file.content.trim();
 
     if (ext === 'json') {
+      // tsconfig files may contain comments and trailing commas.
+      if (/(^|\/)(?:ts|js)config[^/]*\.json$/i.test(file.path)) return;
       try { JSON.parse(trimmed); } catch { add(file.path, 'Invalid JSON.'); }
       return;
     }
     if (!CODE_EXTENSIONS.has(ext)) return;
 
-    if (trimmed.length < 25) add(file.path, 'File is empty or incomplete.');
+    if (trimmed.length < 25 && !file.path.endsWith('__init__.py')) add(file.path, 'File is empty or incomplete.');
+    const comments = commentText(file.content);
+    COMMENT_PATTERNS.forEach(({ re, label }) => {
+      if (re.test(comments)) add(file.path, `Contains ${label}.`);
+    });
     PLACEHOLDER_PATTERNS.forEach(({ re, label }) => {
       // Gherkin Scenario Outlines legitimately use <param> placeholders.
       if (ext === 'feature' && label === 'placeholder locator/value') return;
@@ -161,12 +183,7 @@ export const validateGeneratedSuite = (rawFiles: SuiteFile[], options: SuiteVali
 
     // Unbalanced braces usually mean the output was cut off mid-file.
     if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'java', 'cs'].includes(ext)) {
-      const stripped = file.content
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/\/\/[^\n]*/g, '')
-        .replace(/`(?:\\.|[^`\\])*`/g, '``')
-        .replace(/'(?:\\.|[^'\\\n])*'/g, "''")
-        .replace(/"(?:\\.|[^"\\\n])*"/g, '""');
+      const stripped = withoutLiterals(file.content);
       const opens = (stripped.match(/\{/g) || []).length;
       const closes = (stripped.match(/\}/g) || []).length;
       if (opens !== closes) add(file.path, `Unbalanced braces (${opens} "{" vs ${closes} "}"); the file looks truncated.`);
@@ -196,7 +213,11 @@ export const validateGeneratedSuite = (rawFiles: SuiteFile[], options: SuiteVali
     options.testCaseIds.forEach(id => {
       const key = String(id || '').trim().toLowerCase();
       if (!key) return;
-      if (!declared.includes(key) && !anyCode.includes(key)) add('(suite)', `Test case ${id} has no implemented test.`);
+      // TC-01 may be written tc_01 or TC01 in a method name, and is not TC-011.
+      const parts = key.split(/[^a-z0-9]+/).filter(Boolean);
+      const pattern = parts.length ? new RegExp(`(?:^|[^0-9])${parts.join('[^a-z0-9]{0,3}')}(?![0-9])`) : null;
+      const isIn = (text: string) => pattern ? pattern.test(text) : text.includes(key);
+      if (!isIn(declared) && !isIn(anyCode)) add('(suite)', `Test case ${id} has no implemented test.`);
     });
   }
 
@@ -247,7 +268,7 @@ export const validateGeneratedSuite = (rawFiles: SuiteFile[], options: SuiteVali
       }
       if (target) {
         match[2].replace(/[()]/g, '').split(',').map(name => name.trim().split(/\s+as\s+/)[0]).filter(Boolean).forEach(name => {
-          if (!new RegExp(`^\\s*(?:class|def|async\\s+def)\\s+${name}\\b|^\\s*${name}\\s*=|^\\s*from\\s+.+\\s+import\\s+.*\\b${name}\\b|^\\s*import\\s+.*\\b${name}\\b`, 'm').test(target.content)) {
+          if (!new RegExp(`^\\s*(?:class|def|async\\s+def)\\s+${name}\\b|^\\s*${name}\\s*[:=]|^\\s*from\\s+.+\\s+import\\s+.*\\b${name}\\b|^\\s*import\\s+.*\\b${name}\\b`, 'm').test(target.content)) {
             add(file.path, `"${name}" is imported from "${modulePath}" but not defined there.`);
           }
         });
@@ -282,28 +303,34 @@ export const validateGeneratedSuite = (rawFiles: SuiteFile[], options: SuiteVali
     let match: RegExpExecArray | null;
     while ((match = re.exec(file.content)) !== null) classFiles.set(match[1], file);
   });
-  const classChain = (className: string, seen = new Set<string>()): string[] => {
+  /** Code of a class and its parents; null when a parent comes from a library. */
+  const classChain = (className: string, seen = new Set<string>()): string[] | null => {
     if (seen.has(className)) return [];
     seen.add(className);
     const file = classFiles.get(className);
-    if (!file) return [];
+    if (!file) return className === 'object' || className === 'ABC' ? [] : null;
     const parent = file.content.match(new RegExp(`class\\s+${className}\\s*(?:<[^>]*>)?\\s*(?:extends\\s+(\\w+)|\\((\\w+)\\))`));
     const parentName = parent?.[1] || parent?.[2];
-    return [file.content, ...(parentName ? classChain(parentName, seen) : [])];
+    const parents = parentName ? classChain(parentName, seen) : [];
+    return parents && [file.content, ...parents];
   };
   files.forEach(file => {
     const ext = extOf(file.path);
     if (!['ts', 'tsx', 'js', 'jsx', 'py', 'java', 'cs'].includes(ext)) return;
-    const instances = new Map<string, string>();
+    // One file may use the same variable name for different pages.
+    const instances = new Map<string, Set<string>>();
     const newRe = ext === 'py'
       ? /\b(?:self\.)?(\w+)\s*=\s*([A-Z]\w*)\s*\(/g
       : /\b(?:const|let|var|final\s+\w+|[A-Z]\w*)?\s*(\w+)\s*(?::\s*\w+)?\s*=\s*new\s+([A-Z]\w*)\s*\(/g;
     let match: RegExpExecArray | null;
     while ((match = newRe.exec(file.content)) !== null) {
-      if (classFiles.has(match[2])) instances.set(match[1], match[2]);
+      if (classFiles.has(match[2])) instances.set(match[1], (instances.get(match[1]) || new Set<string>()).add(match[2]));
     }
-    instances.forEach((className, variable) => {
-      const chain = classChain(className).join('\n');
+    instances.forEach((classNames, variable) => {
+      const chains = Array.from(classNames, name => classChain(name));
+      if (chains.includes(null)) return;
+      const chain = chains.flat().join('\n');
+      const className = Array.from(classNames).join('/');
       const callRe = new RegExp(`\\b(?:self\\.|this\\.)?${variable}\\.(\\w+)\\s*\\(`, 'g');
       let call: RegExpExecArray | null;
       const reported = new Set<string>();

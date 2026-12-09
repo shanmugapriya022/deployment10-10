@@ -38,6 +38,8 @@ import { toast } from 'sonner';
 import { logActivity } from '../services/activityService';
 import { generateUniqueFolderId } from '../utils/idGenerator';
 import { deductExportCredits } from '../services/creditService';
+import { APP_ENVIRONMENT } from '../utils/appEnvironment';
+import { addDeletedIds } from '../services/projectService';
 
 interface ManualTestCaseManagerProps {
   project: Project;
@@ -915,82 +917,17 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
 
   const executeDeletion = () => {
     if (!deleteTarget) return;
-    if (deleteTarget.type === 'bulk_cases') {
-      const idsToDelete = new Set(deleteTarget.ids || Array.from(bulkSelectedCaseIds));
-      if (idsToDelete.size === 0) {
-        setDeleteTarget(null);
-        return;
-      }
-      const count = idsToDelete.size;
-      const currentList = project.manualTestCases || [];
-      const updated = currentList.filter(c => !idsToDelete.has(c.id));
-      
-      // SCRUB: Remove from all folders too
-      const updatedScenarios = (project.scenarios || []).map(s => {
-        if (s.scenarioId === 'MANUAL_FOLDER') {
-          return {
-            ...s,
-            testCases: (s.testCases || []).filter(tc => !idsToDelete.has(tc.id)),
-            memberScenarioIds: (s.memberScenarioIds || []).filter(id => !idsToDelete.has(id))
-          };
-        }
-        return s;
-      });
-
-      const updatedProject: Project = { ...project, manualTestCases: updated, scenarios: updatedScenarios };
-      try {
-        localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(updatedProject));
-      } catch (e) {}
-
-      onUpdateProject(updatedProject);
-      setBulkSelectedCaseIds(new Set());
-      toast.success(`Successfully deleted ${count} test case${count > 1 ? 's' : ''}`);
-      try {
-        logActivity(user.email, user.name, `Bulk deleted ${count} Functional Test Cases`, project.id, project.name);
-      } catch (e) {}
-      setDeleteTarget(null);
-      return;
-    }
-
-    if (deleteTarget.type === 'case') {
-      const currentList = project.manualTestCases || [];
-      const updated = currentList.filter(c => c.id !== deleteTarget.id);
-      
-      // SCRUB: Remove from all folders too
-      const updatedScenarios = (project.scenarios || []).map(s => {
-        if (s.scenarioId === 'MANUAL_FOLDER') {
-          return {
-            ...s,
-            testCases: s.testCases.filter(tc => tc.id !== deleteTarget.id),
-            memberScenarioIds: (s.memberScenarioIds || []).filter(id => id !== deleteTarget.id)
-          };
-        }
-        return s;
-      });
-
-      onUpdateProject({ ...project, manualTestCases: updated, scenarios: updatedScenarios });
-    } else {
-      const folderId = deleteTarget.id;
-      const updatedScenarios = project.scenarios.filter(s => s.id !== folderId);
-      // Reset folderId on manualTestCases that belonged to this folder (if not in other folders)
-      const remainingFolderCaseIds = new Set<string>();
-      updatedScenarios.forEach(s => {
-        if (s.scenarioId === 'MANUAL_FOLDER') {
-          (s.testCases || []).forEach(tc => remainingFolderCaseIds.add(tc.id));
-          (s.memberScenarioIds || []).forEach(id => remainingFolderCaseIds.add(id));
-        }
-      });
-      const currentList = project.manualTestCases || [];
-      const updatedManualCases = currentList.map(c => {
-        if (!remainingFolderCaseIds.has(c.id)) {
-          const { folderId: _, isRemovedFromIndividual: __, saved: ___, ...rest } = c as any;
-          return rest;
-        }
-        return c;
-      });
-      onUpdateProject({ ...project, scenarios: updatedScenarios, manualTestCases: updatedManualCases });
-    }
+    const ids = deleteTarget.type === 'bulk_cases'
+      ? deleteTarget.ids || Array.from(bulkSelectedCaseIds)
+      : deleteTarget.id ? [deleteTarget.id] : [];
+    const label = deleteTarget.type === 'folder' ? 'Folder' : `${ids.length} test case${ids.length === 1 ? '' : 's'}`;
+    addDeletedIds(ids, project.id);
+    setBulkSelectedCaseIds(previous => new Set(Array.from(previous).filter(id => !ids.includes(id))));
     setDeleteTarget(null);
+    toast.success(`${label} deleted in ${APP_ENVIRONMENT || 'this environment'}`);
+    try {
+      logActivity(user.email, user.name, `Deleted ${label} in ${APP_ENVIRONMENT} (Functional Test Cases)`, project.id, project.name);
+    } catch (e) {}
   };
 
   const openFolderModal = (folder?: TestScenario) => {
@@ -2216,6 +2153,7 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
                         <select value={caseForm.testIntent || ''} onChange={e => setCaseForm({...caseForm, testIntent: e.target.value as any})} className="w-full pl-6 pr-12 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-[11px] font-black uppercase outline-none appearance-none cursor-pointer hover:bg-white transition-all shadow-sm">
                            <option value="Positive">Positive</option>
                            <option value="Negative">Negative</option>
+                           <option value="Edge">Edge</option>
                         </select>
                         <ChevronDown size={14} className="absolute right-5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                      </div>
@@ -2518,9 +2456,7 @@ const ManualTestCaseManager: React.FC<ManualTestCaseManagerProps> = ({ project, 
                  : 'Delete Test Case?'}
              </h3>
              <p className="text-xs text-slate-500 font-medium leading-relaxed mb-8 px-2">
-               {deleteTarget.type === 'bulk_cases'
-                 ? `Are you sure you want to permanently delete ${deleteTarget.ids?.length || bulkSelectedCaseIds.size} selected test case(s)? They will be removed from this project. This operation cannot be undone.`
-                 : 'This artifact will be permanently purged from the workspace repository. This operation is non-reversible.'}
+               {`This deletes ${deleteTarget.type === 'bulk_cases' ? 'the selected test cases' : deleteTarget.type === 'folder' ? 'the folder' : 'the test case'} in ${APP_ENVIRONMENT || 'this environment'} only. ${deleteTarget.type === 'folder' ? 'Its test cases move back to Individual Cases. ' : ''}The other environment is not changed, and you can restore it from the Deleted list.`}
              </p>
              <div className="flex flex-col gap-3">
                 <button 

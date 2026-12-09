@@ -195,6 +195,10 @@ export function initGlobalCopyProtection(): () => void {
   // 3. Right-Click Context Menu Blocking
   // Prevents the browser's context menu (Right Click -> Copy) from appearing on AutomatiQA content
   const handleContextMenu = (e: MouseEvent) => {
+    // Text fields keep the browser menu so users can right-click > Paste into
+    // them (e.g. Refine Instructions). Copying is still blocked by the copy
+    // and keyboard handlers.
+    if (isEditableTarget(e.target)) return;
     // Stop the default browser context menu
     e.preventDefault();
     e.stopPropagation();

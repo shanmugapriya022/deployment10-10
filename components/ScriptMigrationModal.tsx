@@ -110,8 +110,40 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   const sourceFiles: MigrationFile[] = sourceMode === 'repository' ? (resolvedSource?.files || []) : uploadedFiles;
   const missingSourcePaths = sourceMode === 'repository' ? (resolvedSource?.missingPaths || []) : [];
 
+  // Per-file selection. Every readable file is selected by default whenever
+  // the source changes; only selected files are migrated.
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
+  const sourceKey = sourceFiles.map(file => file.path).join('\n');
+  useEffect(() => {
+    setSelectedPaths(new Set(sourceFiles.map(file => file.path)));
+    setCollapsedFolders(new Set());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey]);
+  const selectedFiles = sourceFiles.filter(file => selectedPaths.has(file.path));
+  const filesByFolder = useMemo(() => {
+    const groups = new Map<string, MigrationFile[]>();
+    sourceFiles.forEach(file => {
+      const slash = file.path.lastIndexOf('/');
+      const folder = slash > 0 ? file.path.slice(0, slash) : '';
+      groups.set(folder, [...(groups.get(folder) || []), file]);
+    });
+    return Array.from(groups.entries()).sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey]);
+
+  // Repository scripts grouped by their repository folder for the picker.
+  const scriptsByFolder = useMemo(() => {
+    const groups = new Map<string, AutomationScript[]>();
+    migratableScripts.forEach(script => {
+      const folder = String(script.folderName || '').trim() || 'General Scripts';
+      groups.set(folder, [...(groups.get(folder) || []), script]);
+    });
+    return Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
+  }, [migratableScripts]);
+
   const sameStack = isSameStack({ tool: sourceTool, language: sourceLanguage }, { tool: targetTool, language: targetLanguage });
-  const canMigrate = sourceFiles.length > 0 && !sameStack && !isMigrating && !isResolving;
+  const canMigrate = selectedFiles.length > 0 && !sameStack && !isMigrating && !isResolving;
 
   if (!isOpen) return null;
 
@@ -175,7 +207,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
       const source = { tool: sourceTool, language: sourceLanguage };
       const target = { tool: targetTool, language: targetLanguage };
       const migration = await runScriptMigration({
-        sourceFiles,
+        sourceFiles: selectedFiles,
         source,
         target,
         instructions: instructions.trim() || undefined,
@@ -248,11 +280,15 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
 
             {sourceMode === 'repository' ? (
               <select value={selectedScriptId} onChange={e => handleSelectScript(e.target.value)} disabled={isMigrating} className={selectClass}>
-                <option value="">{migratableScripts.length ? 'Select a script to migrate...' : 'No web automation scripts in the repository'}</option>
-                {migratableScripts.map(script => (
-                  <option key={script.id} value={script.id}>
-                    {script.title || 'Untitled script'} — {script.framework || script.tool} / {script.language}{script.folderName ? ` (${script.folderName})` : ''}{script.isSaved === false ? ' [draft]' : ''}
-                  </option>
+                <option value="">{migratableScripts.length ? 'Select a script folder and script to migrate...' : 'No web automation scripts in the repository'}</option>
+                {scriptsByFolder.map(([folder, folderScripts]) => (
+                  <optgroup key={folder} label={`📁 ${folder} (${folderScripts.length})`}>
+                    {folderScripts.map(script => (
+                      <option key={script.id} value={script.id}>
+                        {script.title || 'Untitled script'} — {script.framework || script.tool} / {script.language}{script.isSaved === false ? ' [draft]' : ''}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             ) : (
@@ -279,9 +315,79 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
               </p>
             )}
             {!isResolving && sourceFiles.length > 0 && (
-              <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                <FileCode size={12} /> {sourceFiles.length} readable source file(s): {sourceFiles.slice(0, 4).map(file => file.path).join(', ')}{sourceFiles.length > 4 ? ` +${sourceFiles.length - 4} more` : ''}
-              </p>
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="flex items-center justify-between px-3 py-2 bg-slate-50 border-b border-slate-200">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                    <FileCode size={12} /> Files to migrate — {selectedFiles.length} of {sourceFiles.length} selected
+                  </span>
+                  <div className="flex items-center gap-3 text-[11px] font-bold">
+                    <button type="button" disabled={isMigrating}
+                      onClick={() => { setSelectedPaths(new Set(sourceFiles.map(file => file.path))); resetResult(); }}
+                      className="text-violet-700 hover:text-violet-900 cursor-pointer disabled:opacity-50">Select all</button>
+                    <button type="button" disabled={isMigrating}
+                      onClick={() => { setSelectedPaths(new Set()); resetResult(); }}
+                      className="text-slate-500 hover:text-slate-800 cursor-pointer disabled:opacity-50">Clear</button>
+                  </div>
+                </div>
+                <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                  {filesByFolder.map(([folder, files]) => {
+                    const selectedInFolder = files.filter(file => selectedPaths.has(file.path)).length;
+                    const allSelected = selectedInFolder === files.length;
+                    const isCollapsed = collapsedFolders.has(folder);
+                    const toggleFolder = () => {
+                      setSelectedPaths(previous => {
+                        const next = new Set(previous);
+                        files.forEach(file => (allSelected ? next.delete(file.path) : next.add(file.path)));
+                        return next;
+                      });
+                      resetResult();
+                    };
+                    return (
+                      <div key={folder || '(root)'}>
+                        <div className="flex items-center gap-2 px-3 py-1.5 bg-white">
+                          <button type="button" onClick={() => setCollapsedFolders(previous => {
+                              const next = new Set(previous);
+                              next.has(folder) ? next.delete(folder) : next.add(folder);
+                              return next;
+                            })}
+                            className="text-slate-400 hover:text-slate-700 cursor-pointer" aria-label={isCollapsed ? `Expand ${folder || 'root'}` : `Collapse ${folder || 'root'}`}>
+                            {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                          </button>
+                          <input type="checkbox" checked={allSelected} disabled={isMigrating}
+                            ref={element => { if (element) element.indeterminate = selectedInFolder > 0 && !allSelected; }}
+                            onChange={toggleFolder} className="accent-violet-600 cursor-pointer" aria-label={`Select all files in ${folder || 'root'}`} />
+                          <Folder size={13} className="text-violet-500" />
+                          <span className="text-[11px] font-bold text-slate-700">{folder || '(root)'}</span>
+                          <span className="text-[10px] text-slate-400">{selectedInFolder}/{files.length}</span>
+                        </div>
+                        {!isCollapsed && files.map(file => (
+                          <label key={file.path} className="flex items-center gap-2 pl-10 pr-3 py-1 hover:bg-violet-50/50 cursor-pointer">
+                            <input type="checkbox" checked={selectedPaths.has(file.path)} disabled={isMigrating}
+                              onChange={() => {
+                                setSelectedPaths(previous => {
+                                  const next = new Set(previous);
+                                  next.has(file.path) ? next.delete(file.path) : next.add(file.path);
+                                  return next;
+                                });
+                                resetResult();
+                              }}
+                              className="accent-violet-600 cursor-pointer" />
+                            <FileCode size={12} className="text-slate-400 shrink-0" />
+                            <span className="text-[11px] font-mono text-slate-700 truncate">{file.path.split('/').pop()}</span>
+                            <span className="ml-auto text-[10px] text-slate-400 shrink-0">{file.content.split('\n').length} lines</span>
+                          </label>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+                {selectedFiles.length === 0 && (
+                  <p className="px-3 py-2 text-[11px] font-bold text-amber-700 bg-amber-50 border-t border-amber-200">Select at least one file to migrate.</p>
+                )}
+                {selectedFiles.length > 0 && selectedFiles.length < sourceFiles.length && (
+                  <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">Only the selected files are migrated. Unselected files (for example config or data files a test depends on) will not be converted.</p>
+                )}
+              </div>
             )}
             {!isResolving && missingSourcePaths.length > 0 && sourceFiles.length > 0 && (
               <p className="text-[11px] font-bold text-amber-700 flex items-start gap-1.5">

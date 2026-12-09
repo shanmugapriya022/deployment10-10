@@ -295,6 +295,44 @@ export const resolveScriptSourceFiles = (
   return { files, missingPaths };
 };
 
+// ---------------------------------------------------------------------------
+// Converted-file output parsing
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses the conversion output format:
+ *
+ *   ### `path/to/file.ext`
+ *   ```lang
+ *   ...complete file content...
+ *   ```
+ *   ### NOTES
+ *   - ...
+ *   ### UNSUPPORTED
+ *   - ...
+ *
+ * Source code is never embedded in JSON, so quotes and backslashes in code
+ * cannot break the response.
+ */
+export const parseMigrationMarkdown = (text: string): { files: MigrationFile[]; notes: string[]; unsupported: string[] } => {
+  const source = String(text || '').replace(/\r\n/g, '\n');
+  const files: MigrationFile[] = [];
+  const fileRe = /^#{2,4}\s*`([^`\n]+)`[^\n]*\n```[^\n]*\n([\s\S]*?)\n```[ \t]*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = fileRe.exec(source)) !== null) {
+    const path = match[1].trim().replace(/\\/g, '/');
+    if (path && match[2].trim()) files.push({ path, content: match[2] });
+  }
+  const listAfter = (heading: string): string[] => {
+    const section = source.match(new RegExp(`^#{2,4}\\s*${heading}\\s*\\n([\\s\\S]*?)(?=^#{2,4}\\s|$(?![\\s\\S]))`, 'mi'));
+    if (!section) return [];
+    return section[1].split('\n')
+      .map(line => line.replace(/^\s*[-*•]\s*/, '').trim())
+      .filter(line => line && !/^none\.?$/i.test(line) && !line.startsWith('```'));
+  };
+  return { files, notes: listAfter('NOTES'), unsupported: listAfter('UNSUPPORTED') };
+};
+
 const LANG_TAGS: Record<string, string> = {
   ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', py: 'python', java: 'java',
   cs: 'csharp', json: 'json', xml: 'xml', yml: 'yaml', yaml: 'yaml', feature: 'gherkin', md: 'markdown',

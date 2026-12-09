@@ -79,6 +79,10 @@ import { deductExportCredits } from '../services/creditService';
 import { addDeletedIds, getDeletedIds } from '../services/projectService';
 import { ragEnrichPrompt, indexSingleItem } from '../services/ragService';
 import { savePerformanceAnalysisReport } from '../services/artifactStorage';
+import { saveArtifactPayload, loadArtifactPayload } from '../services/scriptPayloadStore';
+
+/** Firestore sub-collection holding archived performance report/graph data. */
+const PERFORMANCE_REPORT_PAYLOADS = 'performance_report_payloads';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { VectorSearchResult } from '../types';
 import { addTokenLog } from '../services/tokenConsumptionService';
@@ -600,15 +604,18 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
         ? typeof analysisResult === 'string' ? analysisResult : JSON.stringify(analysisResult)
         : undefined;
       let analysisReportUrl: string | undefined;
-      let sharedStorageFailed = false;
-      if (analysisReport) {
-        try {
-          analysisReportUrl = await savePerformanceAnalysisReport(project.id, reportId, analysisReport);
-        } catch (error) {
-          sharedStorageFailed = true;
-          console.error('Failed to store shared Performance API report:', error);
-        }
-      }
+      const trendDataJson = graphData.length > 0 ? JSON.stringify(graphData) : undefined;
+      // The project document never keeps report bodies (size limit), so the
+      // report and graph data are stored in Firestore for every project member
+      // (no Storage CORS dependency). The Storage upload is kept as a second copy.
+      const [firestoreResult, storageResult] = await Promise.allSettled([
+        saveArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, reportId, JSON.stringify({ analysisReport, trendData: trendDataJson })),
+        analysisReport ? savePerformanceAnalysisReport(project.id, reportId, analysisReport) : Promise.resolve(undefined)
+      ]);
+      if (storageResult.status === 'fulfilled') analysisReportUrl = storageResult.value || undefined;
+      else console.warn('Shared Storage copy of the Performance API report failed:', storageResult.reason);
+      if (firestoreResult.status === 'rejected') console.error('Failed to store the Performance API report data in Firestore:', firestoreResult.reason);
+      const sharedStorageFailed = firestoreResult.status === 'rejected' && !analysisReportUrl;
 
       // Discard pressed during the upload: do not add the report.
       if (reportSaveCancelledRef.current) {
@@ -624,7 +631,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
         jmxContent: '',
         analysisReport,
         analysisReportUrl,
-        trendData: graphData.length > 0 ? JSON.stringify(graphData) : undefined,
+        trendData: trendDataJson,
         createdAt: new Date().toISOString()
       };
       const updatedScripts = [newReport, ...(project.performanceScripts || [])];
@@ -1052,35 +1059,93 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     return Array.from(scriptMap.values());
   }, [project.performanceScripts, project.id, deletedVersion]);
 
+  // Report/graph data restored from shared stores (the project document never
+  // carries these bodies), merged into the archive entries below.
+  const [restoredArtifactData, setRestoredArtifactData] = useState<Record<string, { analysisReport?: string; trendData?: string }>>({});
+  const [artifactRestoreStatus, setArtifactRestoreStatus] = useState<Record<string, 'loading' | 'failed'>>({});
+  const healedArtifactIdsRef = useRef<Set<string>>(new Set());
+
   const archives = useMemo(() => {
-    return allPerformanceScripts.slice().sort((a, b) => {
+    return allPerformanceScripts.slice().map(item => {
+      const restored = restoredArtifactData[item.id];
+      const restoredReport = restored?.analysisReport || restoredAnalysisReports[item.id];
+      if (!restored && !restoredReport) return item;
+      return {
+        ...item,
+        analysisReport: item.analysisReport || restoredReport,
+        trendData: item.trendData || restored?.trendData
+      };
+    }).sort((a, b) => {
       const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
       const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
       return timeB - timeA;
     });
-  }, [allPerformanceScripts]);
+  }, [allPerformanceScripts, restoredArtifactData, restoredAnalysisReports]);
 
   useEffect(() => {
     if (!viewingReportId) return;
     const artifact = archives.find(item => item.id === viewingReportId);
-    if (!artifact?.analysisReportUrl || artifact.analysisReport || restoredAnalysisReports[artifact.id]) return;
+    if (!artifact) return;
+    const wantsReport = isAnalysisArtifact(artifact);
+    const wantsTrend = isGraphArtifact(artifact) && !wantsReport;
+    const hasData = wantsReport ? Boolean(artifact.analysisReport) : wantsTrend ? Boolean(artifact.trendData) : true;
 
-    let cancelled = false;
-    fetch(artifact.analysisReportUrl, { cache: 'no-store' })
-      .then(response => {
-        if (!response.ok) throw new Error(`Report storage returned HTTP ${response.status}`);
-        return response.text();
-      })
-      .then(reportText => {
-        if (cancelled || !reportText.trim()) return;
-        setRestoredAnalysisReports(current => ({ ...current, [artifact.id]: reportText }));
-      })
-      .catch(err => {
-        if (!cancelled) console.error('Failed to restore shared Performance API report:', err);
-      });
+    // Self-heal: this browser still has data that may exist nowhere shared;
+    // store it in Firestore once so every project member can open it.
+    if (hasData) {
+      if (!healedArtifactIdsRef.current.has(artifact.id) && (artifact.analysisReport || artifact.trendData)) {
+        healedArtifactIdsRef.current.add(artifact.id);
+        void loadArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, artifact.id)
+          .then(existing => existing ? undefined : saveArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, artifact.id,
+            JSON.stringify({ analysisReport: artifact.analysisReport, trendData: artifact.trendData })))
+          .catch(err => console.warn('Could not share archived Performance report data:', err));
+      }
+      return;
+    }
+    if (artifactRestoreStatus[artifact.id]) return;
 
-    return () => { cancelled = true; };
-  }, [viewingReportId, archives, restoredAnalysisReports]);
+    // Results are keyed by artifact id, so a late result is still correct;
+    // the lookup is not cancelled on re-render (that would leave it "loading").
+    setArtifactRestoreStatus(current => ({ ...current, [artifact.id]: 'loading' }));
+    type RestoredData = { analysisReport?: string; trendData?: string } | null;
+    const fromFirestore = async (): Promise<RestoredData> => {
+      const text = await loadArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, artifact.id);
+      if (!text) return null;
+      const parsed = JSON.parse(text);
+      return { analysisReport: parsed?.analysisReport || undefined, trendData: parsed?.trendData || undefined };
+    };
+    const fromStorageUrl = async (): Promise<RestoredData> => {
+      if (!artifact.analysisReportUrl) return null;
+      const response = await fetch(artifact.analysisReportUrl, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`Report storage returned HTTP ${response.status}`);
+      const text = await response.text();
+      return text.trim() ? { analysisReport: text } : null;
+    };
+    const fromServerBackup = async (): Promise<RestoredData> => {
+      const response = await fetch(`/api/projects/backup/${encodeURIComponent(project.id)}`, { cache: 'no-store' });
+      if (!response.ok) return null;
+      const backup = await response.json();
+      const match = (backup?.performanceScripts || []).find((item: any) => item?.id === artifact.id);
+      return match && (match.analysisReport || match.trendData) ? { analysisReport: match.analysisReport, trendData: match.trendData } : null;
+    };
+
+    (async () => {
+      for (const source of [fromFirestore, fromStorageUrl, fromServerBackup]) {
+        try {
+          const data = await source();
+          if (data && (wantsReport ? data.analysisReport : data.trendData)) {
+            setRestoredArtifactData(current => ({ ...current, [artifact.id]: data }));
+            setArtifactRestoreStatus(current => { const next = { ...current }; delete next[artifact.id]; return next; });
+            return;
+          }
+        } catch (err) {
+          console.warn('Performance report restore source failed:', err);
+        }
+      }
+      setArtifactRestoreStatus(current => ({ ...current, [artifact.id]: 'failed' }));
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewingReportId, archives, project.id]);
 
   const isGraphArtifact = (item: PerformanceScript) => item.artifactType === 'graph_report' || Boolean(item.trendData) || /\bgraph\s*report\b/i.test(item.name || '');
   const isAnalysisArtifact = (item: PerformanceScript) => item.artifactType === 'analysis_report' || Boolean(item.analysisReport || item.analysisReportUrl) || /\b(?:ai\s+)?analysis\s*report\b/i.test(item.name || '');
@@ -1161,23 +1226,6 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     const countToDelete = selectedArchiveIds.size;
     const idsToDelete = Array.from(selectedArchiveIds);
     addDeletedIds(idsToDelete, project.id);
-    const updatedArchives = archives.filter(a => !selectedArchiveIds.has(a.id));
-    
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(`automatiqa_perf_scripts_${project.id}`, JSON.stringify(updatedArchives));
-        const fullBackup = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-        if (fullBackup) {
-          const parsed = JSON.parse(fullBackup);
-          if (parsed && Array.isArray(parsed.performanceScripts)) {
-            parsed.performanceScripts = updatedArchives;
-            localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(parsed));
-          }
-        }
-      }
-    } catch (e) {}
-
-    onUpdateProject({ ...project, performanceScripts: updatedArchives });
     logActivity(user.email, user.name, `Bulk deleted ${countToDelete} artifacts from repository`, project.id, project.name);
 
     setSelectedArchiveIds(new Set());
@@ -1198,23 +1246,6 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     const scriptName = artifactToDelete.name || 'Artifact';
     
     addDeletedIds([scriptId], project.id);
-    const updatedArchives = archives.filter(s => s.id !== scriptId);
-    
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(`automatiqa_perf_scripts_${project.id}`, JSON.stringify(updatedArchives));
-        const fullBackup = localStorage.getItem(`automatiqa_project_backup_${project.id}`);
-        if (fullBackup) {
-          const parsed = JSON.parse(fullBackup);
-          if (parsed && Array.isArray(parsed.performanceScripts)) {
-            parsed.performanceScripts = updatedArchives;
-            localStorage.setItem(`automatiqa_project_backup_${project.id}`, JSON.stringify(parsed));
-          }
-        }
-      }
-    } catch (e) {}
-
-    onUpdateProject({ ...project, performanceScripts: updatedArchives });
     logActivity(user.email, user.name, `Deleted artifact ${scriptName}`, project.id, project.name);
 
     const nextSelected = new Set(selectedArchiveIds);
@@ -1238,13 +1269,6 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       setArtifactToDelete(item);
     } else {
       addDeletedIds([scriptId], project.id);
-      const updatedArchives = archives.filter(s => s.id !== scriptId);
-      try {
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem(`automatiqa_perf_scripts_${project.id}`, JSON.stringify(updatedArchives));
-        }
-      } catch (e) {}
-      onUpdateProject({ ...project, performanceScripts: updatedArchives });
       setDeletedVersion(v => v + 1);
     }
   };
@@ -2485,14 +2509,16 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
                                      </div>
                                   </div>
                                ) : (
-                                  <div className="py-32 text-center bg-white border-2 border-dashed border-slate-200 rounded-[3rem] opacity-30 font-black uppercase text-xs tracking-widest">No trend data available for this artifact.</div>
+                                  <div className="py-32 text-center bg-white border-2 border-dashed border-slate-200 rounded-[3rem] opacity-30 font-black uppercase text-xs tracking-widest">{artifactRestoreStatus[artifact.id] === 'loading' ? 'Restoring the shared graph data…' : 'No trend data available for this artifact.'}</div>
                                )}
                             </div>
                           );
                       }
 
                       const reportData = artifact.analysisReport || restoredAnalysisReports[artifact.id];
-                      if (!reportData) return <div className="max-w-4xl mx-auto p-8 bg-amber-50 text-amber-900 rounded-3xl border border-amber-200 shadow-inner">{artifact.analysisReportUrl ? 'Restoring the shared report data…' : 'This saved report is missing its report data. Reports saved from now on are stored for all project users.'}</div>;
+                      if (!reportData) return <div className="max-w-4xl mx-auto p-8 bg-amber-50 text-amber-900 rounded-3xl border border-amber-200 shadow-inner">{artifactRestoreStatus[artifact.id] === 'failed'
+                        ? 'The data for this report was saved only in the browser that created it and could not be found in any shared copy. Open the report once from that browser to share it with all project users, or generate the report again.'
+                        : 'Restoring the shared report data…'}</div>;
                       try {
                           const parsed = typeof reportData === 'string' ? JSON.parse(reportData) : reportData;
                           return (

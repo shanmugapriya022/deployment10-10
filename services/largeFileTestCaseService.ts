@@ -5,11 +5,15 @@ import mammoth from "mammoth";
 import JSZip from "jszip";
 import ExcelJS from "exceljs";
 import { worksheetToCsv } from "../utils/spreadsheetUtils";
+import { getUnreadableTextReason, UnreadableDocumentError } from "../utils/documentReadability";
 import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import { centralRateController, aiJobManager, classifyGeminiError, getGeminiClient, AI_CONFIG, logAIOperation } from "./centralGeminiService";
 import { logger } from "./appLogger";
 import { InstructionAnalysis, buildInstructionDirectiveText } from "../utils/instructionAnalysis";
 import { defaultThinkingConfigFor, markLegacyThinkingModel, isThinkingConfigRejection } from "../utils/geminiThinking";
+import { GEMINI_TIMEOUT_CODE, GEMINI_UNAVAILABLE_CODE } from "../utils/geminiResilience";
+import { removeDuplicateRequirementBlocks } from "../utils/requirementDedup";
+import { TEST_CASE_QUALITY_RULES } from "../utils/testCaseQuality";
 
 export interface LargeFileConfig {
   MAX_UPLOAD_SIZE: number;
@@ -123,10 +127,20 @@ export async function saveJobRecord(adminDb: any, parentJob: ParentTestCaseJob):
   persistJobsToDisk();
 
   if (adminDb) {
+    const jobRef = adminDb.collection("ai_testcase_jobs").doc(parentJob.jobId);
+    // Firestore rejects undefined values. A rejected save would leave the job
+    // "PROCESSING" for every browser that polls it, so drop them first.
+    const storedJob = JSON.parse(JSON.stringify(parentJob));
     try {
-      await adminDb.collection("ai_testcase_jobs").doc(parentJob.jobId).set(parentJob, { merge: true });
+      await jobRef.set(storedJob, { merge: true });
     } catch (err: any) {
-      console.warn(`[LargeFileService] Firestore job save notice (${err?.message || err}): using memory/disk store`);
+      console.warn(`[LargeFileService] Firestore job save notice (${err?.message || err}): saving status without results`);
+      // For example, over the 1 MB document limit. getJobRecord rebuilds the
+      // results from the saved sections.
+      delete storedJob.mergedScenarios;
+      await jobRef.set(storedJob, { merge: true }).catch((statusErr: any) => {
+        console.warn(`[LargeFileService] Firestore job status save failed (${statusErr?.message || statusErr}): using memory/disk store`);
+      });
     }
   }
 }
@@ -134,9 +148,18 @@ export async function saveJobRecord(adminDb: any, parentJob: ParentTestCaseJob):
 export async function getJobRecord(adminDb: any, jobId: string): Promise<ParentTestCaseJob | null> {
   if (adminDb) {
     try {
-      const docSnap = await adminDb.collection("ai_testcase_jobs").doc(jobId).get();
+      const jobRef = adminDb.collection("ai_testcase_jobs").doc(jobId);
+      const docSnap = await jobRef.get();
       if (docSnap.exists) {
         const data = docSnap.data() as ParentTestCaseJob;
+        // This server may hold a newer state that could not be saved.
+        const local = localJobsStore.get(jobId);
+        if (local && local.updatedAt > data.updatedAt) return local;
+        if (data.status === "COMPLETED" && !Array.isArray(data.mergedScenarios)) {
+          const chunkSnap = await jobRef.collection("chunks").orderBy("chunkIndex").get();
+          const results = chunkSnap.docs.map((chunkDoc: any) => chunkDoc.data().results || []);
+          data.mergedScenarios = mergeAndDeduplicateScenarios(results, data.fileName || "Requirements");
+        }
         localJobsStore.set(jobId, data);
         return data;
       }
@@ -348,7 +371,16 @@ export async function extractTextFromDurableFile(filePath: string, fileName: str
     }
   } catch (extractErr: any) {
     console.error(`[LargeFileService] Content extraction error for ${fileName}:`, extractErr?.message || extractErr);
-    throw new Error(`Unable to extract content from the uploaded file (${fileName}): ${extractErr?.message || "File parser encountered an error"}`);
+    // A parser failure means the file is corrupted or not the format its name claims.
+    throw new UnreadableDocumentError(fileName, 'is corrupted or does not match its file type');
+  }
+
+  // Binary data read as text (a corrupted file, or a non-text file renamed
+  // to .txt/.csv) must be rejected before any AI generation, not "cleaned".
+  // Check before stripping NUL bytes, which are a strong corruption signal.
+  const unreadableReason = getUnreadableTextReason(extractedText);
+  if (unreadableReason) {
+    throw new UnreadableDocumentError(fileName, unreadableReason);
   }
 
   // Sanitize and clean whitespace
@@ -357,10 +389,6 @@ export async function extractTextFromDurableFile(filePath: string, fileName: str
     .replace(/\r/g, "\n")
     .replace(/\t/g, " ")
     .replace(/\0/g, "");
-
-  if (!extractedText.trim()) {
-    throw new Error(`Unable to extract content from the uploaded file (${fileName}). The file appears to be empty or contains no extractable text.`);
-  }
 
   // Guard against extreme extracted text
   if (extractedText.length > LARGE_FILE_CONFIG.MAX_EXTRACTED_TEXT) {
@@ -382,9 +410,15 @@ export interface DocumentChunk {
 /**
  * Intelligent, token-aware chunking with context preservation
  */
-export function chunkDocumentText(extractedText: string, fileName: string): DocumentChunk[] {
+export function chunkDocumentText(rawExtractedText: string, fileName: string): DocumentChunk[] {
   const chunkSize = LARGE_FILE_CONFIG.CHUNK_SIZE;
   const chunkOverlap = LARGE_FILE_CONFIG.CHUNK_OVERLAP;
+
+  // Repeated user stories would be analyzed twice and multiply the output.
+  const { text: extractedText, removedBlocks } = removeDuplicateRequirementBlocks(rawExtractedText);
+  if (removedBlocks > 0) {
+    console.log(`[LargeFileService] Removed ${removedBlocks} duplicate requirement block(s) from ${fileName} before analysis.`);
+  }
 
   // Split into raw sections by markdown headers, user story markers, or major paragraph breaks
   const rawSections = extractedText.split(/(?=\n#{1,3}\s+|\n(?:\*{3,}|-{3,}|={3,})\n|\nUser Story\s*[:#-]?|\nUS-\d+|\nSection\s*[:#-]?)/i);
@@ -549,6 +583,12 @@ export async function createTestCaseJobRecord(
   return parentJob;
 }
 
+/** The App URL carried in the "Global Login Context" text, if any. */
+export const appUrlFromLoginContext = (loginContext?: string): string => {
+  const match = String(loginContext || '').match(/^\s*URL:\s*(\S+)\s*$/im);
+  return match ? match[1].trim() : '';
+};
+
 /**
  * Executes a single chunk through the central Gemini rate controller and job manager
  */
@@ -599,6 +639,8 @@ SOURCE-OF-TRUTH REQUIREMENTS:
 - Keep coverage limited to the document: no duplicate, boilerplate, speculative, or unrelated tests. Prefer the minimum complete set, not an arbitrary fixed number.
 - This is section ${chunk.chunkIndex + 1} of ${chunk.totalChunks}. Analyze all of its content, not just its opening paragraphs. Do not omit requirements because they appear near the end.
 
+${TEST_CASE_QUALITY_RULES}
+
 ${instructionAnalysis ? `${buildInstructionDirectiveText(instructionAnalysis)}
 ${instructionAnalysis.requestedCount ? `The requested count applies to the WHOLE document, which is split into ${chunk.totalChunks} section(s). From this section return at most ${instructionAnalysis.requestedCount} of the most relevant test cases; the final set is selected after all sections are processed.\n` : ""}${instructionAnalysis.fieldsSpecified ? `FIELD OUTPUT: every test case object MUST include a "fields" object containing exactly these keys and nothing else: ${instructionAnalysis.fields.map(field => `"${field.key}" (${field.valueType === "list" ? "array of strings" : "string"}: ${field.meaning || field.label})`).join(", ")}. Keep "title" filled for traceability; only the "fields" object is shown to the user.\n` : ""}
 ` : aiInstructions ? `========================================
@@ -632,7 +674,8 @@ Each scenario object MUST adhere to this exact schema:
     "testCases": [
       {
         "testCaseId": "TC-${chunk.chunkIndex + 1}-01",
-        "title": "Step by step test case title",
+        "title": "[Positive] Step by step test case title",
+        "testIntent": "Positive",
         "preconditions": "Preconditions required before test execution",
         "steps": [
           "1. Navigate to...",
@@ -645,7 +688,10 @@ Each scenario object MUST adhere to this exact schema:
   }
 ]
 
-Ensure every distinct requirement identified above is covered by at least one executable test case. Include Positive, Negative, or Edge categories only when supported by the document.`;
+Ensure every distinct requirement identified above is covered by at least one executable test case.
+
+TEST INTENT: set "testIntent" on every test case to "Positive" (valid flow succeeds), "Negative" (invalid/missing input or action is rejected with the documented behavior) or "Edge" (documented boundaries, limits and unusual-but-valid conditions), and start each title with it in brackets, e.g. "[Negative] ...". Cover all three wherever the document supports them.
+${appUrlFromLoginContext(loginContext) ? `APPLICATION URL: the application under test is at ${appUrlFromLoginContext(loginContext)}. The first step of every UI test case MUST be "Navigate to ${appUrlFromLoginContext(loginContext)}" (or an exact page under it). Write the full URL; never a placeholder.` : ""}`;
 
   const primaryModel = AI_CONFIG.PRIMARY_MODEL || "gemini-3.1-flash-lite";
   const fallbackModel = AI_CONFIG.FALLBACK_MODEL || "gemini-flash-latest";
@@ -727,6 +773,16 @@ Ensure every distinct requirement identified above is covered by at least one ex
       // 403 Forbidden - do not retry blindly
       throw new Error(`Gemini Authentication Error (403): ${class1.userFriendlyMessage}`);
     }
+    // The shared client has already retried on the fallback model.
+    if (err1?.code === GEMINI_TIMEOUT_CODE || err1?.code === GEMINI_UNAVAILABLE_CODE) {
+      await chunkDocRef?.update({
+        status: "FAILED",
+        errorCode: class1.diagnosticCode,
+        errorMessage: err1.message,
+        updatedAt: new Date().toISOString()
+      }).catch(() => {});
+      throw err1;
+    }
     console.warn(`[LargeFileService] Chunk ${chunk.chunkIndex + 1} primary model error, trying fallback model ${fallbackModel}:`, err1?.message);
     try {
       // Short backoff before fallback
@@ -769,6 +825,7 @@ Ensure every distinct requirement identified above is covered by at least one ex
 export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: string): any[] {
   const allRaw = chunksResults.flat().filter(Boolean);
   const seenTitles = new Set<string>();
+  const seenCaseKeys = new Set<string>();
   const merged: any[] = [];
 
   let counter = 1;
@@ -798,6 +855,7 @@ export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: s
           expectedResult: tc.expectedResult || sc.expectedResults || "Success confirmation",
           status: "Draft",
           type: sc.type || "Functional",
+          testIntent: tc.testIntent || cleanCategory,
           ...(tc.fields && typeof tc.fields === "object" ? { fields: tc.fields } : {})
         }))
       : [
@@ -813,6 +871,16 @@ export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: s
           }
         ];
 
+    // The same requirement repeated in several sections yields identical
+    // cases under different scenario titles; keep only the first copy.
+    const uniqueTestCases = formattedTestCases.filter((tc: any) => {
+      const key = `${String(tc.title || "").toLowerCase().replace(/[^a-z0-9]/g, "")}::${(tc.steps || []).map((step: any) => String(step).toLowerCase().replace(/^\s*\d+[.)]\s*/, "").replace(/[^a-z0-9]/g, "")).join("|")}`;
+      if (seenCaseKeys.has(key)) return false;
+      seenCaseKeys.add(key);
+      return true;
+    });
+    if (uniqueTestCases.length === 0) continue;
+
     merged.push({
       id: `sc_${Date.now()}_${counter}_${Math.random().toString(36).substring(2, 7)}`,
       scenarioId: formattedId,
@@ -823,7 +891,7 @@ export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: s
       expectedResults: sc.expectedResults || "Action completed with verified state.",
       moduleName: sc.moduleName || fileName.replace(/\.[^/.]+$/, ""),
       isApproved: false,
-      testCases: formattedTestCases,
+      testCases: uniqueTestCases,
       createdAt: new Date().toISOString(),
       saved: false,
       folderId: "",
@@ -836,6 +904,9 @@ export function mergeAndDeduplicateScenarios(chunksResults: any[][], fileName: s
 
   return merged;
 }
+
+/** Document sections analyzed at the same time. */
+const LARGE_FILE_CHUNK_CONCURRENCY = Math.max(1, Math.min(6, Number(process.env.LARGE_FILE_CHUNK_CONCURRENCY) || 3));
 
 /**
  * Full resumable execution orchestrator for large file AI test case generation
@@ -870,46 +941,55 @@ export async function executeLargeFileTestCaseJob(
       stage: `Analyzing document: 0/${totalChunks} sections`
     });
 
-    const allChunkResults: any[][] = [];
+    // Sections are independent, so several run at once (the central rate
+    // controller still bounds concurrent model calls). Results keep the
+    // document order. Sequential processing made long documents take 15+ min.
+    const allChunkResults: any[][] = new Array(totalChunks);
     let completedCount = 0;
     let failedCount = 0;
-
-    for (let i = 0; i < totalChunks; i++) {
-      const chunk = chunks[i];
+    let firstFailure: { index: number; error: any } | null = null;
+    let nextIndex = 0;
+    const reportProgress = async () => {
       const stageMsg = `Analyzing document: ${completedCount}/${totalChunks} sections`;
-
       if (options.onProgress) {
         options.onProgress({ completed: completedCount, total: totalChunks, stage: stageMsg });
       }
+      await updateJobState({ completedChunks: completedCount, stage: stageMsg });
+    };
+    await reportProgress();
 
-      await updateJobState({
-        completedChunks: completedCount,
-        stage: stageMsg
-      });
-
-      try {
-        const chunkScenarios = await processSingleChunkWithRetry(
-          adminDb,
-          jobId,
-          chunk,
-          options.loginContext,
-          options.aiInstructions,
-          options.instructionAnalysis
-        );
-        allChunkResults.push(chunkScenarios);
-        completedCount++;
-      } catch (chunkErr: any) {
-        failedCount++;
-        console.error(`[LargeFileService] Chunk ${i + 1}/${totalChunks} failure:`, chunkErr?.message || chunkErr);
-
-        await updateJobState({
-          status: "FAILED",
-          completedChunks: completedCount,
-          failedChunks: failedCount,
-          errorMessage: `Section ${i + 1} of ${totalChunks} could not be analyzed. Resume the job to retry it. ${chunkErr?.message || ""}`.trim()
-        });
-        throw chunkErr;
+    const worker = async () => {
+      while (!firstFailure && nextIndex < totalChunks) {
+        const i = nextIndex++;
+        try {
+          allChunkResults[i] = await processSingleChunkWithRetry(
+            adminDb,
+            jobId,
+            chunks[i],
+            options.loginContext,
+            options.aiInstructions,
+            options.instructionAnalysis
+          );
+          completedCount++;
+          await reportProgress();
+        } catch (chunkErr: any) {
+          failedCount++;
+          console.error(`[LargeFileService] Chunk ${i + 1}/${totalChunks} failure:`, chunkErr?.message || chunkErr);
+          if (!firstFailure) firstFailure = { index: i, error: chunkErr };
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(LARGE_FILE_CHUNK_CONCURRENCY, totalChunks) }, worker));
+
+    if (firstFailure) {
+      const { index, error } = firstFailure as { index: number; error: any };
+      await updateJobState({
+        status: "FAILED",
+        completedChunks: completedCount,
+        failedChunks: failedCount,
+        errorMessage: `Section ${index + 1} of ${totalChunks} could not be analyzed. Resume the job to retry it. ${error?.message || ""}`.trim()
+      });
+      throw error;
     }
 
     if (completedCount === 0) {

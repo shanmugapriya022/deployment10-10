@@ -10,38 +10,82 @@
 
 import { Project, AutomationScript, AutomationScriptFile, PerformanceScript, UserStory } from '../types';
 import { generateUniqueFolderId } from '../utils/idGenerator';
+import { createCoalescingWriter } from '../utils/coalescingWriter';
+import { withNewestStoryText } from '../utils/userStoryEdits';
 
 // 1. In-Memory Project Cache (survives component remounts and async calls)
 const memoryProjectCache = new Map<string, Project>();
-const serverBackupWriteQueues = new Map<string, Promise<void>>();
 const projectBackupWriteVersions = new Map<string, number>();
 
-/** Serialize backup requests per project so delayed writes cannot replace a newer snapshot. */
+// Large projects (10MB+) take seconds to upload. Coalescing keeps one upload
+// of the newest snapshot per project instead of a queue of full copies, which
+// exhausted browser memory ("Aw, Snap! Out of Memory") during rapid autosaves.
+const serverBackupWriter = createCoalescingWriter<Project | Record<string, any>>(async (projectId, body) => {
+  const response = await fetch(`/api/projects/backup/${encodeURIComponent(projectId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body
+  });
+  if (!response.ok) throw new Error(`Project backup failed (${response.status})`);
+});
+
+/** Queue a server backup; rapid writes coalesce so only the newest snapshot is uploaded. */
 export const queueProjectBackupWrite = (project: Project | Record<string, any>): Promise<void> => {
   const projectId = String(project?.id || '');
   if (!projectId || typeof window === 'undefined' || !window.fetch) return Promise.resolve();
+  return serverBackupWriter.write(projectId, project);
+};
 
-  let body: string;
-  try {
-    body = JSON.stringify(project);
-  } catch (error) {
-    return Promise.reject(error);
+// localStorage holds ~5MB. Once a project's full JSON is known to exceed the
+// limit, skip re-serializing it on every save for a while (IndexedDB and the
+// server backup still hold it).
+const LOCAL_BACKUP_MAX_CHARS = 3_500_000;
+const LOCAL_BACKUP_RECHECK_MS = 60_000;
+const oversizedLocalBackups = new Map<string, number>();
+
+const isKnownOversized = (key: string): boolean => {
+  const since = oversizedLocalBackups.get(key);
+  if (since === undefined) return false;
+  if (Date.now() - since > LOCAL_BACKUP_RECHECK_MS) {
+    oversizedLocalBackups.delete(key);
+    return false;
   }
+  return true;
+};
 
-  const previous = serverBackupWriteQueues.get(projectId) || Promise.resolve();
-  const write = previous.catch(() => {}).then(async () => {
-    const response = await fetch(`/api/projects/backup/${encodeURIComponent(projectId)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body
-    });
-    if (!response.ok) throw new Error(`Project backup failed (${response.status})`);
-  });
-  serverBackupWriteQueues.set(projectId, write);
-  void write.finally(() => {
-    if (serverBackupWriteQueues.get(projectId) === write) serverBackupWriteQueues.delete(projectId);
-  }).catch(() => {});
-  return write;
+/**
+ * Best-effort synchronous localStorage copy of a value. Returns false without
+ * serializing when the value is already known to be too large.
+ */
+export const writeLocalJsonBackup = (key: string, value: unknown): boolean => {
+  if (typeof localStorage === 'undefined' || isKnownOversized(key)) return false;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > LOCAL_BACKUP_MAX_CHARS) {
+      oversizedLocalBackups.set(key, Date.now());
+      return false;
+    }
+    localStorage.setItem(key, serialized);
+    return true;
+  } catch {
+    oversizedLocalBackups.set(key, Date.now());
+    return false;
+  }
+};
+
+/** Local copy of a project plus its entry in the shared projects cache. */
+export const writeLocalProjectBackup = (project: Project | Record<string, any>): void => {
+  const projectId = String(project?.id || '');
+  if (!projectId || typeof localStorage === 'undefined') return;
+  writeLocalJsonBackup(`automatiqa_project_backup_${projectId}`, project);
+  if (isKnownOversized('automatiqa_projects_cache')) return;
+  try {
+    const cached = localStorage.getItem('automatiqa_projects_cache');
+    if (!cached) return;
+    const list = JSON.parse(cached);
+    if (!Array.isArray(list)) return;
+    writeLocalJsonBackup('automatiqa_projects_cache', list.map((p: any) => p?.id === projectId ? project : p));
+  } catch {}
 };
 
 // Helper to check if IndexedDB is available
@@ -441,7 +485,7 @@ export const syncFolderReferences = <T extends Partial<Project>>(project: T): T 
  */
 export const saveProjectBackup = async (
   project: Project,
-  options: { awaitServer?: boolean } = {}
+  options: { awaitServer?: boolean; skipServer?: boolean } = {}
 ): Promise<void> => {
   if (!project || !project.id) return;
 
@@ -454,7 +498,7 @@ export const saveProjectBackup = async (
   // 1. In-Memory Cache update immediately
   memoryProjectCache.set(syncedProject.id, { ...syncedProject });
   // Queue before the IndexedDB await below, preserving call order across rapid saves.
-  const serverBackupWrite = queueProjectBackupWrite(syncedProject);
+  const serverBackupWrite = options.skipServer ? Promise.resolve() : queueProjectBackupWrite(syncedProject);
   serverBackupWrite.catch(() => {});
 
   // 1b. Dedicated lightweight performance scripts backup (immune to 5MB localStorage limits)
@@ -488,10 +532,16 @@ export const saveProjectBackup = async (
       if (options.awaitServer) await serverBackupWrite;
       return;
     }
-    const serialized = JSON.stringify(syncedProject);
-    if (serialized.length < 3500000) {
-      localStorage.setItem(`automatiqa_project_backup_${syncedProject.id}`, serialized);
+    const localKey = `automatiqa_project_backup_${syncedProject.id}`;
+    // Too large for localStorage recently: the reduced copy written then is
+    // kept; re-serializing a 10MB+ project on every save only wastes memory.
+    const serialized = isKnownOversized(localKey) ? null : JSON.stringify(syncedProject);
+    if (serialized === null) {
+      // skip
+    } else if (serialized.length < LOCAL_BACKUP_MAX_CHARS) {
+      localStorage.setItem(localKey, serialized);
     } else {
+      oversizedLocalBackups.set(localKey, Date.now());
       const lightweightCopy: any = {
         ...syncedProject,
         automationScripts: (syncedProject.automationScripts || []).map(s => {
@@ -1242,9 +1292,14 @@ export const mergeScenariosWithBackup = (
             if (!cur) {
               caseMap.set(btc.id, { ...btc });
             } else {
+              // The more recently edited copy wins (e.g. test data deleted on
+              // another device must not be brought back by an older local copy).
+              // Copies without an edit time keep the previous behaviour.
+              const currentEditTime = Date.parse(cur.updatedAt || '') || 0;
+              const backupEditTime = Date.parse(btc.updatedAt || '') || 0;
+              const newerFirst = backupEditTime >= currentEditTime ? { ...cur, ...btc } : { ...btc, ...cur };
               caseMap.set(btc.id, {
-                ...cur,
-                ...btc,
+                ...newerFirst,
                 isApproved: cur.isApproved !== undefined ? (cur.isApproved === true || cur.isApproved === 'true') : (btc.isApproved === true || btc.isApproved === 'true'),
                 status: cur.status || btc.status,
                 testType: cur.testType || btc.testType,
@@ -1519,7 +1574,7 @@ export const mergeUserStoriesWithBackup = (
         const targetParentFolderId = backupStory.parentFolderId || existing.parentFolderId;
         const shouldBeRemovedFromIndividual = Boolean(targetFolderId) || Boolean(backupStory.isRemovedFromIndividual) || Boolean(existing.isRemovedFromIndividual);
 
-        storyMap.set(existing.id, {
+        storyMap.set(existing.id, withNewestStoryText({
           ...existing,
           ...backupStory,
           summary: (backupStory.summary && backupStory.summary.trim()) ? backupStory.summary : existing.summary,
@@ -1529,7 +1584,7 @@ export const mergeUserStoriesWithBackup = (
           parentFolderId: targetParentFolderId || undefined,
           isRemovedFromIndividual: shouldBeRemovedFromIndividual,
           updatedAt: backupStory.updatedAt || existing.updatedAt || new Date().toISOString()
-        });
+        }, existing, backupStory));
       }
     }
   });
