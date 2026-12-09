@@ -31,7 +31,8 @@ export interface ModuleCreditRates {
  * 7. Automation - Playback               | 50             | 50         | 50             | 50            | 50        | 50
  * 7. UI Testing                          | 50             | 50         | 50             | 50            | 50        | 50
  * 8. API Testing                         | 50             | 50         | 50             | 50            | 50        | 50
- * 9. API Performance Testing             | 100            | 50         | 50             | 100           | 50        | 50
+ * 9. API Performance Testing             | 50             | 50         | 50             | 50            | 50        | 50
+ *    (Generate JMX = 50, Generate Report = 50)
  * 10. Web Performance Testing            | 100            | 50         | 50             | 100           | 50        | 50
  *
  * Plan Constraints:
@@ -106,8 +107,8 @@ export const FEATURE_CREDIT_CONFIG: Record<string, ModuleCreditRates> = {
     featureKey: 'api_performance',
     displayName: 'API performance testing',
     description: 'Generate Apache JMeter JMX load test scripts and benchmark API response times. Export JMX/performance reports.',
-    trial: { analysis: 100, copy: 50, download: 50 },
-    paid: { analysis: 100, copy: 50, download: 50 }
+    trial: { analysis: 50, copy: 50, download: 50 },
+    paid: { analysis: 50, copy: 50, download: 50 }
   },
   web_performance: {
     featureKey: 'web_performance',

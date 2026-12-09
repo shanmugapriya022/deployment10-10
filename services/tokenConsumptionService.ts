@@ -4,6 +4,7 @@ import { auth, db } from '../firebase';
 import { syncSetDoc, syncDeleteDoc } from './firestoreSync';
 import { getActiveUserSubscription, getUserCycleStartTimestamp } from './subscriptionService';
 import { CreditActionType, getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits } from './creditService';
+import { resolveLogProjectId } from '../utils/creditLogProject';
 
 export type { CreditActionType };
 export { getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits };
@@ -1521,7 +1522,10 @@ export const addTokenLog = (logData: Partial<TokenLog> & { feature: string }): T
     ? logData.project 
     : currentActiveProject;
 
-  const exactProjectId = logData.projectId || `proj-${exactProject.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+  const exactProjectId = resolveLogProjectId(logData.projectId, exactProject, typeof window !== 'undefined' ? {
+    id: (window as any).__automatiqa_active_project_id || localStorage.getItem('automatiqa_active_project_id'),
+    name: (window as any).__automatiqa_active_project_name || localStorage.getItem('automatiqa_active_project_name')
+  } : {});
 
   const exactInputCount = logData.inputCount !== undefined && logData.inputCount > 0
     ? logData.inputCount
