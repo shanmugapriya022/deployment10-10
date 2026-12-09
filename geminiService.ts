@@ -482,6 +482,9 @@ async function clientProxy(functionName: string, args: any[]): Promise<any> {
           (functionName === 'appendToAutomationScript' && Boolean(args?.[3]?.skipCreditLogging)) ||
           // Script Migration charges once for the whole migration (plan + batches).
           ((functionName === 'planScriptMigration' || functionName === 'convertScriptMigrationBatch') && Boolean(args?.[0]?.skipCreditLogging)) ||
+          // The UI Testing page charges 50 itself once the report is ready;
+          // the server must not charge the same analysis again (it was 100).
+          (functionName === 'performUITesting' && Boolean(args?.[5]?.skipCreditLogging)) ||
           (functionName === 'generateFlowAutomationProject' && args?.[0]?.platform === 'mobile'),
         planType: currentProjPlan?.planType || 'Paid',
         clientPlanHint: currentProjPlan?.planType || 'Paid'
@@ -7557,6 +7560,8 @@ export const performUITesting = async (
     customInstructions?: string;
     companyStandards?: string;
     standardRequirement?: StandardRequirementData;
+    /** The page charges for the analysis itself; the server must not charge again. */
+    skipCreditLogging?: boolean;
     targetUrlMetadata?: {
       title?: string;
       headings?: string[];
