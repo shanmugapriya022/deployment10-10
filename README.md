@@ -229,7 +229,7 @@ Every user action is categorized into **Analysis** (AI generation/execution), **
 | 6 | **Automation — Record & Play (Mobile)** | 100 | 50 | 50 | 100 | 50 | 50 |
 | 7 | **UI Testing** | 50 | 50 | 50 | 50 | 50 | 50 |
 | 8 | **API Testing** | 50 | 50 | 50 | 50 | 50 | 50 |
-| 9 | **API Performance Testing** | 100 | 50 | 50 | 100 | 50 | 50 |
+| 9 | **API Performance Testing** (Generate JMX 50, Generate Report 50) | 50 | 50 | 50 | 50 | 50 | 50 |
 | 10 | **Web Performance Testing** | 100 | 50 | 50 | 100 | 50 | 50 |
 
 ### 3.3 Credit Safeguards & Subscription Workflow

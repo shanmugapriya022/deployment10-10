@@ -9529,10 +9529,11 @@ function calculateCreditsConsumedServer(
     return 50;
   }
 
-  // 9. API Performance Testing: Trial (100 / 50), Paid (100 / 50)
+  // 9. API Performance Testing: Trial (50 / 50), Paid (50 / 50);
+  // Generate JMX and Generate Report are 50 each.
   if (f.includes('api perf') || (f.includes('api') && f.includes('perf'))) {
     if (isExport) return 50;
-    return 100;
+    return 50;
   }
 
   // 10. Web Performance Testing: Trial (100 / 50), Paid (100 / 50)

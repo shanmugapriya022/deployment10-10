@@ -6226,10 +6226,12 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
         designLink.trim() || undefined,
         activeVideoFrames,
         activeDocs,
-        { 
+        {
           checkColorContrast,
           companyStandards: appCompanyStandards.trim() || undefined,
           standardRequirement: appStandardRequirement,
+          // Charged once below (50 credits) after the report is ready.
+          skipCreditLogging: true,
           targetUrlMetadata: activeCapturedUrlData?.elements ? {
             title: activeCapturedUrlData.pageTitle,
             headings: activeCapturedUrlData.elements.headings,

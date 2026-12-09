@@ -1179,6 +1179,7 @@ export const PerformanceTestingWorkflow: React.FC<PerformanceTestingWorkflowProp
       userEmail: user?.email || 'user@qaoncloud.com',
       workspace: (user as any)?.company || 'AutomatiQA Workspace',
       project: project?.name || 'Global Retail Banking App',
+      projectId: project?.id,
       userStoryId: 'PERF-WEB-CHECKOUT',
       feature: 'Web performance testing',
       inputModality: 'URL',

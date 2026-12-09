@@ -56,7 +56,7 @@ export const TRIAL_PLAN = {
   },
 
   API_PERFORMANCE_TESTING: {
-    analysis: 100,
+    analysis: 50,
     reportGeneration: 50
   },
 
@@ -115,7 +115,7 @@ export const PAID_PLAN = {
   },
 
   API_PERFORMANCE_TESTING: {
-    analysis: 100,
+    analysis: 50,
     reportGeneration: 50
   },
 
@@ -152,7 +152,8 @@ export interface FeatureCreditRule {
  * 6. Automation - Record & Play - Mobile | 50             | 20           | 50            | 20
  * 7. UI Testing                          | 50             | 50           | 50            | 50
  * 8. API Testing                         | 50             | 50           | 50            | 50
- * 9. API Performance Testing             | 100            | 50           | 100           | 50
+ * 9. API Performance Testing             | 50             | 50           | 50            | 50
+ *    (Generate JMX = 50, Generate Report = 50)
  * 10. Web Performance Testing            | 100            | 50           | 100           | 50
  */
 export const FEATURE_CREDIT_RULES: Record<string, FeatureCreditRule> = {
@@ -236,8 +237,8 @@ export const FEATURE_CREDIT_RULES: Record<string, FeatureCreditRule> = {
   api_performance: {
     featureKey: 'api_performance',
     displayName: 'API performance testing',
-    trial: { analysis: 100, export: 50 },
-    paid: { analysis: 100, export: 50 },
+    trial: { analysis: 50, export: 50 },
+    paid: { analysis: 50, export: 50 },
     description: 'Generate Apache JMeter JMX load test scripts and benchmark API response times. Export JMX/performance reports.'
   },
   web_performance: {
