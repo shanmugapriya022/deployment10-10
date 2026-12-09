@@ -1082,6 +1082,33 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     });
   }, [allPerformanceScripts, restoredArtifactData, restoredAnalysisReports]);
 
+  // Reports saved before shared storage existed keep their data only in the
+  // browser (or server) that created them. Share every such report once when
+  // the page loads, not only the one being viewed, so other environments and
+  // project members can open them.
+  useEffect(() => {
+    if (!project.id) return;
+    const pending = allPerformanceScripts.filter(item =>
+      item?.id && (item.analysisReport || item.trendData) && !healedArtifactIdsRef.current.has(item.id));
+    if (pending.length === 0) return;
+    pending.forEach(item => healedArtifactIdsRef.current.add(item.id));
+    let shared = 0;
+    void (async () => {
+      for (const item of pending) {
+        try {
+          if (await loadArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, item.id)) continue;
+          await saveArtifactPayload(project.id, PERFORMANCE_REPORT_PAYLOADS, item.id,
+            JSON.stringify({ analysisReport: item.analysisReport, trendData: item.trendData }));
+          shared++;
+        } catch (err) {
+          healedArtifactIdsRef.current.delete(item.id);
+          console.warn('Could not share archived Performance report data:', err);
+        }
+      }
+      if (shared > 0) console.info(`[Performance] Shared data for ${shared} earlier report(s).`);
+    })();
+  }, [allPerformanceScripts, project.id]);
+
   useEffect(() => {
     if (!viewingReportId) return;
     const artifact = archives.find(item => item.id === viewingReportId);
@@ -2509,7 +2536,11 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
                                      </div>
                                   </div>
                                ) : (
-                                  <div className="py-32 text-center bg-white border-2 border-dashed border-slate-200 rounded-[3rem] opacity-30 font-black uppercase text-xs tracking-widest">{artifactRestoreStatus[artifact.id] === 'loading' ? 'Restoring the shared graph data…' : 'No trend data available for this artifact.'}</div>
+                                  <div className="py-32 text-center bg-white border-2 border-dashed border-slate-200 rounded-[3rem] opacity-30 font-black uppercase text-xs tracking-widest">{artifactRestoreStatus[artifact.id] === 'loading'
+                                    ? 'Restoring the shared graph data…'
+                                    : artifactRestoreStatus[artifact.id] === 'failed'
+                                      ? 'The data for this graph was saved only in the browser that created it and is not in any shared copy yet. Open the Performance page once in that browser to share it, or run the test again.'
+                                      : 'No trend data available for this artifact.'}</div>
                                )}
                             </div>
                           );
@@ -2517,7 +2548,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
 
                       const reportData = artifact.analysisReport || restoredAnalysisReports[artifact.id];
                       if (!reportData) return <div className="max-w-4xl mx-auto p-8 bg-amber-50 text-amber-900 rounded-3xl border border-amber-200 shadow-inner">{artifactRestoreStatus[artifact.id] === 'failed'
-                        ? 'The data for this report was saved only in the browser that created it and could not be found in any shared copy. Open the report once from that browser to share it with all project users, or generate the report again.'
+                        ? 'The data for this report was saved only in the browser that created it and could not be found in any shared copy. Open the Performance page once in that browser to share it with all project users, or generate the report again.'
                         : 'Restoring the shared report data…'}</div>;
                       try {
                           const parsed = typeof reportData === 'string' ? JSON.parse(reportData) : reportData;
