@@ -35,6 +35,34 @@ export const stepsForPayload = (steps: AnyStep[]): AnyStep[] =>
   });
 
 /**
+ * One-time copy of flows recorded before full steps were stored. Looks through
+ * every local copy of the project (live data, browser and server backups) and
+ * returns, per flow ID, the first copy with locators, but only for flows the
+ * shared store has no usable steps for. Stored steps are never replaced, and
+ * deleted flows are skipped.
+ */
+export const flowsToBackfill = <T extends AnyFlow>(
+  sources: Array<T[] | null | undefined>,
+  stored: Map<string, AnyStep[]>,
+  deletedIds: Iterable<string> = []
+): T[] => {
+  const deleted = new Set(Array.from(deletedIds, id => String(id).trim().toLowerCase()));
+  const picked = new Map<string, T>();
+  for (const flows of sources) {
+    if (!Array.isArray(flows)) continue;
+    for (const flow of flows) {
+      if (!flow?.id) continue;
+      const id = String(flow.id);
+      if (picked.has(id) || deleted.has(id.toLowerCase()) || !flowHasRichSteps(flow)) continue;
+      const existing = stored.get(id);
+      if (Array.isArray(existing) && existing.some(isRichStep)) continue;
+      picked.set(id, flow);
+    }
+  }
+  return Array.from(picked.values());
+};
+
+/**
  * Restores stored steps over stripped copies. A step is replaced only when the
  * current copy is stripped and the stored one is not; an empty step list is
  * replaced by the stored list. Rich (possibly newer) steps are never touched.

@@ -46,8 +46,7 @@ import {
   Globe,
   Coins,
   ShieldAlert,
-  Smartphone,
-  Workflow
+  Smartphone
 } from 'lucide-react';
 import MobileTesting from './components/MobileTesting';
 import { onSnapshot, query, collection, where, doc, documentId, orderBy, limit, serverTimestamp, getDoc, getDocFromServer, or } from "firebase/firestore";
@@ -69,9 +68,7 @@ import { ScriptExecution } from './components/ScriptExecution';
 import ApiTesting from './components/ApiTesting';
 import PerformanceTesting from './components/PerformanceTesting';
 import PerformanceTestingWorkflow from './components/PerformanceTestingWorkflow';
-import { FunctionalPerformanceTesting } from './components/FunctionalPerformanceTesting';
 import PerformanceExecution from './components/PerformanceExecution';
-import JMeterPerformance from './components/JMeterPerformance';
 import { JiraBugModal } from './components/JiraBugModal';
 import UITesting from './components/UITesting';
 import UserManagement from './components/UserManagement';
@@ -93,14 +90,15 @@ import { RAGDashboard } from './components/RAGDashboard';
 import { TokenConsumption } from './components/TokenConsumption';
 import { CreditConsumption } from './components/CreditConsumption';
 import { CreditAlertBanner } from './components/CreditAlertBanner';
-import { Sliders, Github, Sparkles, UserPlus, Slack, Gauge } from 'lucide-react';
+import { Sliders, Github, Sparkles, UserPlus, Slack } from 'lucide-react';
 import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, ApiTestSuiteEvidence, TestStatus, TestCase, TestPriority, TestType, TestIntent, isApiTestingScenario, apiScenariosOnly } from './types';
 import { logActivity } from './services/activityService';
 import { markAsRead } from './services/notificationService';
 import { cleanFirestoreData, updateProjectFirestore, getSharedDeletedIds, addDeletedIds, restoreDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore, saveScenariosToFirestore } from './services/projectService';
 import { findScenariosToHeal } from './utils/scenarioHeal';
-import { loadAutomationScriptPayloads, restoreScriptPayloads, getWrittenScriptPayloads, loadFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from './services/scriptPayloadStore';
-import { restoreFlowSteps } from './utils/flowPayload';
+import { loadAutomationScriptPayloads, restoreScriptPayloads, getWrittenScriptPayloads, loadFlowPayloads, saveFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from './services/scriptPayloadStore';
+import { restoreFlowSteps, flowsToBackfill, stepsForPayload } from './utils/flowPayload';
+import { getProjectBackup } from './services/storageBackupService';
 import { getSubscriptionRequests, subscribeToSubscriptionRequests } from './services/subscriptionService';
 import { getProjectPlans, subscribeToProjectPlans, getFirestoreTokenLogs, subscribeToFirestoreTokenLogs } from './services/tokenConsumptionService';
 import { saveProjectBackup, writeLocalProjectBackup, writeLocalJsonBackup, mergeAutomationScriptsWithBackup, mergeUploadVideoFlowsWithBackup, mergeRecordedFlowsWithBackup, mergeFoldersWithBackup, mergeProjectWithBackupData, filterDeletedScriptFiles, mergePerformanceScriptsWithBackup, mergeUserStoriesWithBackup, mergeScenariosWithBackup, syncFolderReferences, mergeUITestingFoldersWithBackup, mergeUITestingReportsWithBackup, mergeFigmaDesignReviewsWithBackup, mergeUIComparisonReportsWithBackup, mergeUITestingInputsWithBackup, getProjectBackupSync } from './services/storageBackupService';
@@ -112,7 +110,7 @@ import { filterProjectsForEnvironment, getDeletedProjectIdsForEnvironment, getHi
 import { getAllHiddenItems, getHiddenItemIds, setSavedHiddenItems, subscribeHiddenItems } from './utils/hiddenItemStore';
 import { DeletedItemsPanel } from './components/DeletedItemsPanel';
 
-type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'functional_performance' | 'jmeter_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
+type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 Minutes
 
@@ -143,10 +141,12 @@ const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     try {
       if (typeof window !== 'undefined') {
+        // Pages that were removed open the dashboard instead (old links, saved tab).
+        const removedTabs = ['functional_performance', 'jmeter_performance'];
         const hash = window.location.hash.replace(/^#/, '');
-        if (hash) return hash as ActiveTab;
+        if (hash) return removedTabs.includes(hash) ? 'dashboard' : hash as ActiveTab;
         const saved = localStorage.getItem('automatiqa_active_tab');
-        if (saved) return saved as ActiveTab;
+        if (saved) return removedTabs.includes(saved) ? 'dashboard' : saved as ActiveTab;
       }
     } catch (e) {}
     return 'dashboard';
@@ -1663,6 +1663,45 @@ const App: React.FC = () => {
     return () => { cancelled = true; };
   }, [selectedProjectId]);
 
+  // One-time copy of flows recorded before full steps were stored in Firestore:
+  // their locators exist only in this browser's or this server's backup, so
+  // other environments (e.g. staging) showed "Locator not captured".
+  const flowBackfillDoneRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const projectId = flowPayloads?.projectId;
+    if (!projectId || IS_LOCAL_DEVELOPMENT || flowBackfillDoneRef.current.has(projectId)) return;
+    const liveProject: any = accessibleProjects.find(p => p.id === projectId);
+    if (!liveProject) return;
+    flowBackfillDoneRef.current.add(projectId);
+    const deletedIds = Array.isArray(liveProject.deletedItemIds) ? liveProject.deletedItemIds.filter((id: unknown) => typeof id === 'string') : [];
+    (async () => {
+      const backup: any = await getProjectBackup(projectId).catch(() => null);
+      const added: Array<[string, Map<string, any[]>, string]> = [];
+      for (const [field, stored, collectionName] of [
+        ['recordedFlows', flowPayloads.recorded, RECORDED_FLOW_PAYLOADS],
+        ['uploadVideoFlows', flowPayloads.video, VIDEO_FLOW_PAYLOADS]
+      ] as const) {
+        const flows = flowsToBackfill([liveProject[field], backup?.id === projectId ? backup[field] : null], stored, deletedIds);
+        if (flows.length === 0) continue;
+        await saveFlowPayloads(projectId, collectionName, flows, deletedIds);
+        const next = new Map(stored);
+        flows.forEach(flow => next.set(String(flow.id), stepsForPayload(flow.steps || [])));
+        added.push([field, next, collectionName]);
+        console.info(`[FlowPayloads] Stored full steps for ${flows.length} earlier flow(s) in ${collectionName}.`);
+      }
+      if (added.length === 0) return;
+      setFlowPayloads(current => {
+        if (!current || current.projectId !== projectId) return current;
+        const update = { ...current };
+        added.forEach(([field, next]) => { if (field === 'recordedFlows') update.recorded = next; else update.video = next; });
+        return update;
+      });
+    })().catch(err => {
+      flowBackfillDoneRef.current.delete(projectId);
+      console.warn('[FlowPayloads] Could not store earlier flow steps:', err?.message || err);
+    });
+  }, [flowPayloads, accessibleProjects]);
+
   // Auto-select first accessible project if none selected or if selected is not accessible
   useEffect(() => {
     if (user && accessibleProjects.length > 0) {
@@ -1945,7 +1984,7 @@ const App: React.FC = () => {
 
   // Immediate navigation guard: if non-SuperAdmin user is on SuperAdmin-only tab, redirect them to dashboard
   useEffect(() => {
-    if (!isSuperAdmin && ['web_performance', 'functional_performance', 'jmeter_performance', 'settings_cache', 'settings_credits', 'token_consumption'].includes(activeTab)) {
+    if (!isSuperAdmin && ['web_performance', 'settings_cache', 'settings_credits', 'token_consumption'].includes(activeTab)) {
       setActiveTab('dashboard');
     }
   }, [isSuperAdmin, activeTab]);
@@ -2641,8 +2680,6 @@ const App: React.FC = () => {
     { id: 'performance', label: 'Performance API Testing', icon: <Zap size={20} /> },
     ...(isSuperAdmin ? [
       { id: 'web_performance', label: 'Web Performance Testing', icon: <Globe size={20} /> },
-      { id: 'functional_performance', label: 'Functional Performance', icon: <Workflow size={20} className="text-[#00E1C5]" /> },
-      { id: 'jmeter_performance', label: 'Jmeter Integration', icon: <Gauge size={20} className="text-emerald-400" /> },
     ] : []),
     { id: 'ui_testing', label: 'UI Testing', icon: <Layout size={20} /> },
     ...(canViewReports ? [{ id: 'reports', label: 'Reports', icon: <BarChart3 size={20} /> }] : []),
@@ -2654,7 +2691,7 @@ const App: React.FC = () => {
     if (!user) return null;
 
     // Guard for project-specific tabs
-    const projectTabs = ['ai_user_generator', 'scenarios', 'cases', 'manual', 'execution', 'execution_manual_cases', 'execution_scripts', 'execution_api', 'execution_performance', 'scripts', 'record_play', 'mobile_testing', 'api', 'performance', 'web_performance', 'functional_performance', 'jmeter_performance', 'ui_testing', 'settings_jira', 'settings_github', 'settings_slack'];
+    const projectTabs = ['ai_user_generator', 'scenarios', 'cases', 'manual', 'execution', 'execution_manual_cases', 'execution_scripts', 'execution_api', 'execution_performance', 'scripts', 'record_play', 'mobile_testing', 'api', 'performance', 'web_performance', 'ui_testing', 'settings_jira', 'settings_github', 'settings_slack'];
     if (projectTabs.includes(activeTab) && !activeProject) {
       if (projectDeletionStateError) {
         return (
@@ -3023,12 +3060,6 @@ const App: React.FC = () => {
       case 'web_performance': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
         return <PerformanceTestingWorkflow project={activeProject} user={contextualUser} initialMode="page" onUpdateProject={updateProject} />;
-      case 'functional_performance': 
-        if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <FunctionalPerformanceTesting project={activeProject} user={contextualUser} />;
-      case 'jmeter_performance': 
-        if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
-        return <JMeterPerformance project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
       case 'record_play': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform="web" isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
       case 'mobile_testing': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform="mobile" isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
       case 'ui_testing': return <UITesting project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
@@ -3147,7 +3178,7 @@ const App: React.FC = () => {
           </div>
 
           {/* Core Testing Tools */}
-          {bottomNavItems.filter(i => ['api', 'performance', 'web_performance', 'functional_performance', 'jmeter_performance', 'ui_testing'].includes(i.id)).map(item => (
+          {bottomNavItems.filter(i => ['api', 'performance', 'web_performance', 'ui_testing'].includes(i.id)).map(item => (
             <button 
               key={item.id} 
               onClick={() => setActiveTab(item.id as any)} 
@@ -3282,7 +3313,7 @@ const App: React.FC = () => {
                'ai_user_generator', 'scenarios', 'cases', 'manual', 
                'execution', 'execution_manual_cases', 'execution_scripts', 
                'execution_api', 'execution_performance', 'scripts', 
-               'record_play', 'api', 'performance', 'web_performance', 'functional_performance', 'ui_testing', 
+               'record_play', 'api', 'performance', 'web_performance', 'ui_testing', 
                'settings_jira', 'settings_github', 'settings_slack'
              ].includes(activeTab) && (
                <div className="bg-[#00E1C5]/10 border border-[#00E1C5]/25 px-5 py-2.5 rounded-full text-[10px] font-black text-[#009B87] uppercase tracking-widest shadow-sm">
