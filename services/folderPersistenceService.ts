@@ -13,6 +13,7 @@ import { db, mainDb, backupDb, useBackup } from "../firebase";
 import { syncSetDoc, syncUpdateDoc, syncDeleteDoc, sanitizeForFirestore, withAdaptiveTimeoutAndRetry } from "./firestoreSync";
 import { UserStory } from "../types";
 import { logger } from "./appLogger";
+import { withoutAutomationFolders } from "../utils/userStoryFolders";
 
 /**
  * Service to handle normalized, granular persistence for Folders, User Stories,
@@ -429,11 +430,11 @@ export async function loadAllProjectFoldersAndStories(projectId: string): Promis
       getDocs(query(standaloneStoriesColRef))
     ]);
 
-    const folders: UserStory[] = foldersSnap.docs.map(d => ({
+    const folders: UserStory[] = withoutAutomationFolders(foldersSnap.docs.map(d => ({
       id: d.id,
       storyId: 'USERSTORY_FOLDER',
       ...(d.data() as any)
-    }));
+    })));
 
     // Fetch child stories and values for each folder in parallel
     const childStoryPromises = folders.map(f => {
@@ -528,10 +529,10 @@ export async function loadAllProjectFoldersAndStories(projectId: string): Promis
         const data = await resp.json();
         if (data && (data.allStoriesAndFolders?.length > 0 || data.folders?.length > 0 || data.stories?.length > 0)) {
           return {
-            folders: data.folders || [],
+            folders: withoutAutomationFolders(data.folders),
             stories: data.stories || [],
             values: data.values || [],
-            allStoriesAndFolders: data.allStoriesAndFolders || []
+            allStoriesAndFolders: withoutAutomationFolders(data.allStoriesAndFolders)
           };
         }
       }
@@ -544,7 +545,7 @@ export async function loadAllProjectFoldersAndStories(projectId: string): Promis
       const cached = localStorage.getItem(`automatiqa_project_backup_${projectId}`);
       if (cached) {
         const parsed = JSON.parse(cached);
-        const userStories = parsed.userStories || [];
+        const userStories = withoutAutomationFolders<any>(parsed.userStories);
         const folders = userStories.filter((s: any) => s.storyId === 'USERSTORY_FOLDER');
         const stories = userStories.filter((s: any) => s.storyId !== 'USERSTORY_FOLDER');
         return {

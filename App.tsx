@@ -90,6 +90,7 @@ import { RAGDashboard } from './components/RAGDashboard';
 import { TokenConsumption } from './components/TokenConsumption';
 import { CreditConsumption } from './components/CreditConsumption';
 import { CreditAlertBanner } from './components/CreditAlertBanner';
+import { isActiveProjectPending } from './utils/projectLoadState';
 import { Sliders, Github, Sparkles, UserPlus, Slack } from 'lucide-react';
 import { Project, ApiTestSuite, User, UserRole, AppNotification, ApiRequest, ApiTestSuiteEvidence, TestStatus, TestCase, TestPriority, TestType, TestIntent, isApiTestingScenario, apiScenariosOnly } from './types';
 import { logActivity } from './services/activityService';
@@ -131,6 +132,8 @@ const App: React.FC = () => {
   });
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isProjectsLoading, setIsProjectsLoading] = useState(false);
+  // Email of the user whose project list every source has answered.
+  const [projectsAnsweredFor, setProjectsAnsweredFor] = useState<string | null>(null);
   const [projectDeletionStateReady, setProjectDeletionStateReady] = useState(false);
   const [projectDeletionStateError, setProjectDeletionStateError] = useState(false);
   const [environmentDeletedProjectIds, setEnvironmentDeletedProjectIds] = useState<Set<string> | null>(null);
@@ -868,6 +871,7 @@ const App: React.FC = () => {
     if (!isAuthReady || !user || !auth.currentUser) {
       setProjects([]);
       setIsProjectsLoading(false);
+      setProjectsAnsweredFor(isAuthReady && user?.email ? user.email.toLowerCase().trim() : null);
       return;
     }
 
@@ -900,6 +904,13 @@ const App: React.FC = () => {
     // in users/{email}.assignedProjectIds must remain available even if the
     // project's allocatedUserEmails array is stale or missing.
     const projectSnapshotSources = new Map<string, any[]>();
+    const expectedSources = 1 + (isSuperAdminUser ? 0 : Math.ceil(assignedProjectIds.length / 30));
+    const answeredSources = new Set<string>();
+    const markSourceAnswered = (source: string) => {
+      answeredSources.add(source);
+      if (answeredSources.size >= expectedSources) setProjectsAnsweredFor(email);
+    };
+    setProjectsAnsweredFor(null);
     const refreshProjectsFromSnapshots = () => {
       const mergedSnapshotDocs = new Map<string, any>();
       projectSnapshotSources.forEach(sourceDocs => sourceDocs.forEach(projectDoc => mergedSnapshotDocs.set(projectDoc.id, projectDoc)));
@@ -1567,8 +1578,10 @@ const App: React.FC = () => {
     const unsub = onSnapshot(projectsQuery, (snap) => {
       projectSnapshotSources.set('owned-or-allocated', snap.docs);
       refreshProjectsFromSnapshots();
+      markSourceAnswered('owned-or-allocated');
     }, (error) => {
       setIsProjectsLoading(false);
+      markSourceAnswered('owned-or-allocated');
       handleFirestoreError(error, OperationType.LIST, path);
     });
 
@@ -1581,7 +1594,9 @@ const App: React.FC = () => {
         assignedProjectUnsubs.push(onSnapshot(assignedQuery, (snap) => {
           projectSnapshotSources.set(sourceKey, snap.docs);
           refreshProjectsFromSnapshots();
+          markSourceAnswered(sourceKey);
         }, (error) => {
+          markSourceAnswered(sourceKey);
           console.warn('[Projects] Could not load profile-assigned projects:', error?.message || error);
         }));
       }
@@ -3330,6 +3345,13 @@ const App: React.FC = () => {
                 currentUserEmail={user?.email || contextualUser?.email} 
                 currentUserName={user?.name || contextualUser?.name} 
                 activeProject={activeProject}
+                isProjectLoading={isActiveProjectPending({
+                  hasActiveProject: Boolean(activeProject),
+                  hasSelectedProject: Boolean(selectedProjectId),
+                  userEmail: user?.email,
+                  projectsAnsweredFor,
+                  projectVisibilityReady: projectDeletionStateReady
+                })}
                 onNavigateToCredits={isSuperAdmin ? () => setActiveTab('settings_credits') : undefined}
               />
 

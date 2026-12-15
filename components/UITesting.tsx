@@ -71,6 +71,12 @@ import mammoth from 'mammoth';
 import { generateUniqueFolderId } from '../utils/idGenerator';
 import { addDeletedIds } from '../services/projectService';
 import { FIGMA_PREVIEW_UNAVAILABLE } from '../utils/figmaPreview';
+import { splitSupportedImages, SUPPORTED_IMAGE_ACCEPT } from '../utils/imageUploadRules';
+import { contrastIssueCountLabel } from '../utils/contrastIssueCount';
+import { settleWithin } from '../utils/settleWithin';
+
+// Longest wait for a report save's cloud write before the save counts as done.
+const PROJECT_SAVE_WAIT_MS = 4000;
 import { isContrastDefectItem, readSyncedUiIssues, syncUiReportIssues, uiIssueDetail } from '../utils/uiReportIssues';
 
 interface UITestingProps {
@@ -3407,7 +3413,9 @@ ${bodyHtml}
       ctx.font = `bold ${fontSize}px sans-serif`;
       const tagText = item.isCorrected
         ? `✅ RESOLVED #${item.defectNumber}`
-        : `${item.categoryIcon} ${item.categoryLabel} ${item.listName ? `— ${item.listName} ` : ''}#${item.defectNumber}`;
+        : item.listName && item.listName.includes(item.categoryLabel)
+          ? `${item.categoryIcon} ${item.listName} #${item.defectNumber}`
+          : `${item.categoryIcon} ${item.categoryLabel} ${item.listName ? `— ${item.listName} ` : ''}#${item.defectNumber}`;
       const tagW = ctx.measureText(tagText).width + 14;
 
       const rawText = item.detail || item.component || '';
@@ -4570,7 +4578,10 @@ ${bodyHtml}
         });
         const defectsToDraw = [
           ...contrastMarkers,
-          ...buildVisualDefectMarkers(uiIssues, width, height, isCorrected).map(marker => ({ ...marker, listName: 'UI' }))
+          // Same category and number as on the Defects image (e.g. "UI · ALIGNMENT #1"),
+          // so each UI issue reads as the same issue in both images.
+          ...buildVisualDefectMarkers(uiIssues, width, height, isCorrected)
+            .map(marker => ({ ...marker, listName: `UI · ${marker.categoryLabel}` }))
         ];
 
         // Clean Header Banner
@@ -5386,6 +5397,20 @@ ${bodyHtml}
     }
   };
 
+  // A project save stores the change in this page and its backups at once,
+  // then writes every scenario and report to the cloud, which can take long
+  // (Saving… never ended). Wait a few seconds for that write; after that the
+  // save counts as done and a later cloud failure is reported on its own.
+  const saveProjectWithoutBlocking = async (save: Promise<void> | void, what: string) => {
+    const pending = Promise.resolve(save);
+    if (await settleWithin(pending, PROJECT_SAVE_WAIT_MS) === 'pending') {
+      pending.catch((syncErr: any) => {
+        console.error(`[UITesting] ${what} saved locally but project sync failed:`, syncErr);
+        toast.warning(`${what} saved to this device, but project sync failed. Check your connection or access permissions.`);
+      });
+    }
+  };
+
   const handleSaveFigmaReview = async () => {
     if (!figmaReviewReport) {
       toast.error('No Figma review report available to save. Please generate a review first.');
@@ -5430,11 +5455,32 @@ ${bodyHtml}
         figmaUrl: figmaUrl.trim() || undefined
       };
 
+      // The input assets are stored separately; upload them at the same time
+      // as the review instead of after it (each can wait on slow uploads).
+      const hasFigmaInputs = figmaDocs.length > 0 || inputImages.length > 0 || Boolean(figmaUrl.trim());
+      const inputId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'inp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
+      const initialInputBundle: any = {
+        images: inputImages,
+        docs: figmaDocs.map(d => ({ name: d.name, content: d.content }))
+      };
+      const inputArtifactsSave = hasFigmaInputs
+        ? saveReportArtifacts(inputId, initialInputBundle, {
+            projectId: project.id,
+            folderId: targetFolderId,
+            category: 'FIGMA ASSETS'
+          }).catch(inputArtErr => {
+            console.warn('[UITesting] Figma input asset bundle persistence warning:', inputArtErr);
+            return null;
+          })
+        : Promise.resolve(null);
+
       try {
-        const savedArtifactRes = await saveReportArtifacts(reviewId, permanentBundle, { 
-          projectId: project.id, 
-          folderId: targetFolderId, 
-          category: 'FIGMA DESIGN REVIEW' 
+        const savedArtifactRes = await saveReportArtifacts(reviewId, permanentBundle, {
+          projectId: project.id,
+          folderId: targetFolderId,
+          category: 'FIGMA DESIGN REVIEW'
         });
         if (savedArtifactRes && savedArtifactRes.permanentBundle) {
           permanentBundle = savedArtifactRes.permanentBundle;
@@ -5464,28 +5510,9 @@ ${bodyHtml}
       const currentInputs = savedInputs.length > 0 ? savedInputs : (project.uiTestingInputs || []);
       let updatedInputs = [...currentInputs];
 
-      if (figmaDocs.length > 0 || inputImages.length > 0 || figmaUrl.trim()) {
-        const inputId = (typeof crypto !== 'undefined' && crypto.randomUUID) 
-          ? crypto.randomUUID() 
-          : 'inp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
-
-        let permInputBundle: any = {
-          images: inputImages,
-          docs: figmaDocs.map(d => ({ name: d.name, content: d.content }))
-        };
-
-        try {
-          const resInput = await saveReportArtifacts(inputId, permInputBundle, { 
-            projectId: project.id, 
-            folderId: targetFolderId, 
-            category: 'FIGMA ASSETS' 
-          });
-          if (resInput && resInput.permanentBundle) {
-            permInputBundle = resInput.permanentBundle;
-          }
-        } catch (inputArtErr) {
-          console.warn('[UITesting] Figma input asset bundle persistence warning:', inputArtErr);
-        }
+      if (hasFigmaInputs) {
+        const resInput = await inputArtifactsSave;
+        const permInputBundle: any = resInput?.permanentBundle || initialInputBundle;
 
         const newInputItem: UITestingInput = {
           id: inputId,
@@ -5508,14 +5535,14 @@ ${bodyHtml}
       setHydratedFigmaReviews(updatedReviews);
       setHydratedInputs(updatedInputs);
 
-      await Promise.resolve(onUpdateProject({
+      await saveProjectWithoutBlocking(onUpdateProject({
         ...project,
         uiTestingFolders: folders,
         uiTestingReports: savedReports,
         figmaDesignReviews: updatedReviews,
         uiComparisonReports: savedComparisonReports,
         uiTestingInputs: updatedInputs
-      }));
+      }), 'Figma review');
 
       if (targetFolderId) {
         setSelectedFolderId(targetFolderId);
@@ -5673,14 +5700,14 @@ ${bodyHtml}
       setHydratedComparisonReports(updatedComparisons);
       setHydratedInputs(updatedInputs);
 
-      await Promise.resolve(onUpdateProject({
+      await saveProjectWithoutBlocking(onUpdateProject({
         ...project,
         uiTestingFolders: folders,
         uiTestingReports: savedReports,
         figmaDesignReviews: savedFigmaReviews,
         uiComparisonReports: updatedComparisons,
         uiTestingInputs: updatedInputs
-      }));
+      }), 'Comparison');
 
       if (targetFolderId) {
         setSelectedFolderId(targetFolderId);
@@ -5992,8 +6019,12 @@ ${bodyHtml}
 
   // Handle Application Screenshot Select
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const { accepted: files, error: fileTypeError } = splitSupportedImages(Array.from(e.target.files || []));
+    e.target.value = '';
+    if (files.length === 0) {
+      if (fileTypeError) setError(fileTypeError);
+      return;
+    }
 
     // Reset previous analysis and corrected states for new inputs
     setReport(null);
@@ -6008,9 +6039,9 @@ ${bodyHtml}
     activeAnalysisIdRef.current = '';
     setCurrentAnalysisId('');
     setCorrectedAnalysisId('');
-    setError(null);
+    setError(fileTypeError);
 
-    Array.from(files).forEach(file => {
+    files.forEach(file => {
       const reader = new FileReader();
       reader.onloadend = async () => {
         if (typeof reader.result === 'string') {
@@ -6594,11 +6625,11 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
 
   // Figma Design Review Handlers
   const handleFigmaFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-    setFigmaReviewError(null);
-    
-    Array.from(files).forEach(file => {
+    const { accepted: files, error: fileTypeError } = splitSupportedImages(Array.from(e.target.files || []));
+    e.target.value = '';
+    setFigmaReviewError(fileTypeError);
+
+    files.forEach(file => {
       const reader = new FileReader();
       reader.onloadend = async () => {
         if (typeof reader.result === 'string') {
@@ -6895,11 +6926,11 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
 
   // App vs Figma Comparison Handlers
   const handleCompAppFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-    setCompError(null);
+    const { accepted: files, error: fileTypeError } = splitSupportedImages(Array.from(e.target.files || []));
+    e.target.value = '';
+    setCompError(fileTypeError);
 
-    Array.from(files).forEach(file => {
+    files.forEach(file => {
       const reader = new FileReader();
       reader.onloadend = async () => {
         if (typeof reader.result === 'string') {
@@ -6953,11 +6984,11 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
   };
 
   const handleCompFigmaFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-    setCompError(null);
+    const { accepted: files, error: fileTypeError } = splitSupportedImages(Array.from(e.target.files || []));
+    e.target.value = '';
+    setCompError(fileTypeError);
 
-    Array.from(files).forEach(file => {
+    files.forEach(file => {
       const reader = new FileReader();
       reader.onloadend = async () => {
         if (typeof reader.result === 'string') {
@@ -7455,15 +7486,15 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
   return (
     <div className="space-y-8 animate-fadeIn pb-16">
       {/* Hidden File Inputs */}
-      <input type="file" multiple ref={fileInputRef} className="hidden" accept="image/*" onChange={handleFileSelect} />
+      <input type="file" multiple ref={fileInputRef} className="hidden" accept={SUPPORTED_IMAGE_ACCEPT} onChange={handleFileSelect} />
       <input type="file" ref={docInputRef} className="hidden" accept=".pdf,.docx,.txt,.json,.md" onChange={(e) => handleDocSelect(e, 'app')} />
       <input type="file" ref={videoInputRef} className="hidden" accept="video/*" onChange={handleAppVideoSelect} />
-      <input type="file" ref={figmaInputRef} className="hidden" accept="image/*" onChange={handleFigmaFileSelect} />
+      <input type="file" ref={figmaInputRef} className="hidden" accept={SUPPORTED_IMAGE_ACCEPT} onChange={handleFigmaFileSelect} />
       <input type="file" ref={figmaDocInputRef} className="hidden" accept=".pdf,.docx,.txt,.json,.md" onChange={(e) => handleDocSelect(e, 'figma')} />
-      <input type="file" multiple ref={compAppInputRef} className="hidden" accept="image/*" onChange={handleCompAppFileSelect} />
+      <input type="file" multiple ref={compAppInputRef} className="hidden" accept={SUPPORTED_IMAGE_ACCEPT} onChange={handleCompAppFileSelect} />
       <input type="file" ref={compAppDocInputRef} className="hidden" accept=".pdf,.docx,.txt,.json,.md" onChange={(e) => handleDocSelect(e, 'compApp')} />
       <input type="file" ref={compAppVideoInputRef} className="hidden" accept="video/*" onChange={handleCompAppVideoSelect} />
-      <input type="file" multiple ref={compFigmaInputRef} className="hidden" accept="image/*" onChange={handleCompFigmaFileSelect} />
+      <input type="file" multiple ref={compFigmaInputRef} className="hidden" accept={SUPPORTED_IMAGE_ACCEPT} onChange={handleCompFigmaFileSelect} />
       <input type="file" ref={compFigmaDocInputRef} className="hidden" accept=".pdf,.docx,.txt,.json,.md" onChange={(e) => handleDocSelect(e, 'compFigma')} />
 
       {/* Top Header & Tab Navigation Bar */}
@@ -8136,6 +8167,9 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                         activeLabel = 'defects';
                         activeCount = item.visualDefectsCount;
                       }
+                      // The contrast image also draws the UI issues; show the two counts
+                      // separately so they match the report (contrast N, UI issues M).
+                      const contrastCountLabel = contrastIssueCountLabel(item.issueHighlightedCount, item.visualDefectsCount, !!item.issueIncludesUi);
 
                       return (
                         <div key={item.id || idx} className="p-6 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
@@ -8175,7 +8209,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                                         : 'text-slate-500 hover:text-slate-900'
                                     }`}
                                   >
-                                    <Sparkles size={10} /> CHECK COLOR CONTRAST IN UI ({item.issueHighlightedCount})
+                                    <Sparkles size={10} /> CHECK COLOR CONTRAST IN UI ({contrastCountLabel.short})
                                   </button>
                                 )}
                                 {item.correctedVisualDefectsImage && (
@@ -8202,7 +8236,7 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
                                     ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
                                     : 'bg-rose-50 text-rose-600 border-rose-100'
                               }`}>
-                                {itemMode === 'corrected' ? 'RESOLVED' : `${activeCount} ${itemMode === 'visual_defects' || !isReportWithContrast ? 'DEFECTS AUDITED' : (item.issueIncludesUi ? 'CONTRAST + UI ISSUES' : 'CONTRAST ISSUES')}`}
+                                {itemMode === 'corrected' ? 'RESOLVED' : (itemMode === 'visual_defects' || !isReportWithContrast ? `${activeCount} DEFECTS AUDITED` : contrastCountLabel.badge)}
                               </span>
                             </div>
                           </div>
@@ -11198,6 +11232,10 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
 
                   {/* Highlighted Issues Screenshots if present */}
                   {(() => {
+                    // Only App UI reviews produce color contrast images. Figma reviews
+                    // and comparisons store their design-defect image in both lists;
+                    // those are shown once, under Defects & Discrepancy below.
+                    if (selectedRepoItem.type !== 'report') return null;
                     const rawHighlighted = [
                       ...(Array.isArray(selectedRepoItem.item.highlightedScreenshots) ? selectedRepoItem.item.highlightedScreenshots : []),
                       ...(Array.isArray(selectedRepoItem.item.figmaHighlightedScreenshots) ? selectedRepoItem.item.figmaHighlightedScreenshots : []),
@@ -11253,11 +11291,21 @@ ${activeVideoFrames.map((f, i) => `#### Frame ${i + 1} (@ Timestamp ${f.timestam
 
                   {/* Visual Defects Audit Screenshots if present */}
                   {(() => {
-                    const rawVisualDefects = [
-                      ...(Array.isArray(selectedRepoItem.item.visualDefectsScreenshots) ? selectedRepoItem.item.visualDefectsScreenshots : []),
-                      ...(Array.isArray(selectedRepoItem.item.figmaVisualDefectsScreenshots) ? selectedRepoItem.item.figmaVisualDefectsScreenshots : []),
-                      ...(Array.isArray(selectedRepoItem.item.compVisualDefectsScreenshots) ? selectedRepoItem.item.compVisualDefectsScreenshots : [])
+                    const asList = (value: any) => (Array.isArray(value) ? value : []);
+                    let rawVisualDefects = [
+                      ...asList(selectedRepoItem.item.visualDefectsScreenshots),
+                      ...asList(selectedRepoItem.item.figmaVisualDefectsScreenshots),
+                      ...asList(selectedRepoItem.item.compVisualDefectsScreenshots)
                     ];
+                    // Older Figma / comparison saves may hold the defect image only
+                    // in the highlighted list.
+                    if (rawVisualDefects.length === 0 && selectedRepoItem.type !== 'report') {
+                      rawVisualDefects = [
+                        ...asList(selectedRepoItem.item.highlightedScreenshots),
+                        ...asList(selectedRepoItem.item.figmaHighlightedScreenshots),
+                        ...asList(selectedRepoItem.item.compHighlightedScreenshots)
+                      ];
+                    }
                     const validVisualDefects = rawVisualDefects
                       .map(v => typeof v === 'object' ? (v?.url || v?.image || v?.dataUrl || v?.data || v?.downloadURL || '') : v)
                       .filter((v: any) => v && typeof v === 'string' && v.trim().length > 0);

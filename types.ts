@@ -936,6 +936,7 @@ export interface ProjectPlan {
   subscriptionRequestStatus?: 'none' | 'pending' | 'approved' | 'rejected';
   lastRenewedAt?: number;
   lastRenewedBy?: string;
+  isPlaceholder?: boolean; // temporary default used while no stored plan is known; never saved
 }
 
 export interface ProjectMemberCreditContribution {
@@ -968,6 +969,7 @@ export interface ProjectCreditSummary {
   cycleEndTimestamp: number;
   cycleEndDateFormatted: string;
   memberBreakdown: ProjectMemberCreditContribution[];
+  isPlanLoading: boolean; // the stored plan has not loaded yet, so the figures are not real
 }
 
 export interface FeaturePricingRate {

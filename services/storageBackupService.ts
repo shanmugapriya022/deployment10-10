@@ -12,6 +12,7 @@ import { Project, AutomationScript, AutomationScriptFile, PerformanceScript, Use
 import { generateUniqueFolderId } from '../utils/idGenerator';
 import { createCoalescingWriter } from '../utils/coalescingWriter';
 import { withNewestStoryText } from '../utils/userStoryEdits';
+import { isAutomationFolderRecord, withoutAutomationFolders } from '../utils/userStoryFolders';
 
 // 1. In-Memory Project Cache (survives component remounts and async calls)
 const memoryProjectCache = new Map<string, Project>();
@@ -1537,14 +1538,15 @@ export const mergeUserStoriesWithBackup = (
   const allBackupSources = [...backupUserStories, ...localBackupStories, ...memStories];
 
   const storyMap = new Map<string, UserStory>();
-  (projectUserStories || []).forEach(s => {
+  // Copies of Automation folders saved here by earlier versions are dropped.
+  withoutAutomationFolders(projectUserStories).forEach(s => {
     if (s && s.id && !deletedIds.has(s.id)) {
       storyMap.set(s.id, { ...s });
     }
   });
 
   allBackupSources.forEach(backupStory => {
-    if (!backupStory || !backupStory.id || deletedIds.has(backupStory.id)) return;
+    if (!backupStory || !backupStory.id || deletedIds.has(backupStory.id) || isAutomationFolderRecord(backupStory)) return;
 
     const existing = storyMap.get(backupStory.id);
     if (!existing) {

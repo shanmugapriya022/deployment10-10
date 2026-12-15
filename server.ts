@@ -50,6 +50,8 @@ import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_E
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import { fetchFigmaPreview, isFigmaUrl } from "./utils/figmaPreview";
 import { withNewestStoryText } from "./utils/userStoryEdits";
+import { isProjectNameAliasId } from "./utils/creditLogProject";
+import { withoutAutomationFolders } from "./utils/userStoryFolders";
 import {
   LARGE_FILE_CONFIG,
   validateUploadedFile,
@@ -4600,11 +4602,11 @@ async function startServer() {
           const foldersSnap = await adminDb.collection("projects").doc(id).collection("folders").get();
           const standaloneStoriesSnap = await adminDb.collection("projects").doc(id).collection("stories").get();
 
-          const folders = foldersSnap.docs.map((d: any) => ({
+          const folders = withoutAutomationFolders<any>(foldersSnap.docs.map((d: any) => ({
             id: d.id,
             storyId: 'USERSTORY_FOLDER',
             ...d.data()
-          }));
+          })));
 
           const childStoryPromises = folders.map(async (f: any) => {
             const snap = await adminDb.collection("projects").doc(id).collection("folders").doc(f.id).collection("stories").get();
@@ -4667,7 +4669,7 @@ async function startServer() {
             const raw = fs.readFileSync(backupPath, 'utf-8');
             const backupData = JSON.parse(raw);
             if (backupData && (backupData.userStories || backupData.folders)) {
-              const userStories = backupData.userStories || [];
+              const userStories = withoutAutomationFolders<any>(backupData.userStories);
               const diskFolders = userStories.filter((s: any) => s.storyId === 'USERSTORY_FOLDER');
               const diskStories = userStories.filter((s: any) => s.storyId !== 'USERSTORY_FOLDER');
               if (!hierarchy) {
@@ -10343,8 +10345,11 @@ function getProjectCurrentCycleLogsServer(plan: ProjectPlanRecord): any[] {
     const logProjId = (log.projectId || '').toLowerCase().trim();
     const logProjName = (log.project || '').toLowerCase().trim();
     const targetId = pIdLower.replace(/^proj-/, '');
+    // The plan is stored under the real project ID and under the name alias
+    // "proj-<name>"; a charge recorded under either belongs to this project.
+    // Matching only one of them recounted the project lower than its real use.
     const matchesProject = logProjId
-      ? logProjId.replace(/^proj-/, '') === targetId
+      ? logProjId.replace(/^proj-/, '') === targetId || isProjectNameAliasId(logProjId, plan.projectName)
       : logProjName === pNameLower || logProjName === pIdLower;
     if (!matchesProject) return false;
 

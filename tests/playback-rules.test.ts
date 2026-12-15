@@ -1,6 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { findOtpSteps, httpErrorMessage, isLoginUrl, isSameSiteLogin } from '../utils/playbackRules';
+import { findOtpSteps, httpErrorMessage, isLoginUrl, isRenderedDespite404, isSameSiteLogin } from '../utils/playbackRules';
+
+test('an app page that answers 404 but renders (saucedemo inventory) counts as reached', () => {
+  assert.equal(isRenderedDespite404(404, true, 'Swag Labs', 'Products\nSauce Labs Backpack\nAdd to cart'), true);
+});
+
+test('a real 404 page, a redirect away or an empty page still fails', () => {
+  assert.equal(isRenderedDespite404(404, true, '404 Not Found', 'Not Found'), false);
+  assert.equal(isRenderedDespite404(404, true, 'Shop', 'Sorry, this page does not exist.'), false);
+  assert.equal(isRenderedDespite404(404, false, 'Swag Labs', 'Epic sadface: You can only access this page when you are logged in.'), false);
+  assert.equal(isRenderedDespite404(404, true, 'Swag Labs', '   '), false);
+  assert.equal(isRenderedDespite404(500, true, 'Swag Labs', 'Products'), false);
+});
 
 const step = (action: string, name: string, value = '') => ({ action, locator: { primary: { value: name } }, value });
 

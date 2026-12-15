@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { replaceMobileSubset } from '../utils/mobileProjectBridge';
+import { replaceMobileSubset, settleWithin, MOBILE_SAVE_ACK_MS } from '../utils/mobileProjectBridge';
+
+test('a quick mobile save is confirmed as saved', async () => {
+  assert.equal(await settleWithin(Promise.resolve(), 50), 'saved');
+});
+
+test('a slow mobile save is confirmed as pending before the frame gives up', async () => {
+  const slow = new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(await settleWithin(slow, 20), 'pending');
+  assert.ok(MOBILE_SAVE_ACK_MS < 25000, 'host must answer before the 25s frame timeout');
+});
+
+test('a mobile save that fails in time is reported as a failure', async () => {
+  await assert.rejects(settleWithin(Promise.reject(new Error('denied')), 50), /denied/);
+});
 
 const ids = (items: { id: string }[]) => items.map(item => item.id);
 

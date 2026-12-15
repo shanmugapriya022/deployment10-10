@@ -81,6 +81,10 @@ import { VideoInputUploader, VideoWalkthroughData } from './VideoInputUploader';
 import { FolderVideoPlayer } from './FolderVideoPlayer';
 import { uploadAndPersistVideo, persistImageArtifact } from '../services/artifactStorage';
 import { appendGeneratedCases } from '../utils/generatedCaseAppend';
+import { settleWithin } from '../utils/settleWithin';
+
+// Longest wait for an approval's cloud write before the modal closes anyway.
+const APPROVAL_SAVE_WAIT_MS = 4000;
 import { validateAppUrlFormat, type AppUrlCheckResult } from '../utils/appUrlCheck';
 import { orderTestCasesNaturally } from '../utils/testCaseOrder';
 import { waitForCloudSync } from '../utils/cloudSync';
@@ -349,7 +353,10 @@ const persistInputScreenshots = async (images: string[], projectId: string, fold
       20000,
       ''
     );
-    if (stored && !stored.startsWith('ui_screenshot_id:')) return stored;
+    // Only cloud storage URLs are durable. A server-disk path (/artifacts/...)
+    // lives on one Cloud Run instance and breaks after a restart or on another
+    // instance, so it is not kept on the folder.
+    if (/^https?:\/\//.test(stored)) return stored;
     // Inline fallback: keep the folder document well under Firestore's 1 MiB limit.
     return withTimeoutFallback(compressImage(compact, 480, 480, 0.5), 4000, '');
   }));
@@ -560,6 +567,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
     newFolderName: string;
     newFolderDescription?: string;
   } | null>(null);
+  const [isApprovingToScriptGenerator, setIsApprovingToScriptGenerator] = useState(false);
 
   // Helper to parse steps from scenario description
   const helperParseSteps = (desc?: string): string[] => {
@@ -1852,7 +1860,7 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
 
   // Confirm Approval and Assign / Link Test Cases into Script Generator Folder
   const handleConfirmApproveToScriptGenerator = async () => {
-    if (!approveScriptModal) return;
+    if (!approveScriptModal || isApprovingToScriptGenerator) return;
     const { folderMode, selectedFolderId, selectedFolderName, newFolderName, newFolderDescription } = approveScriptModal;
     // Script Generator lists folder cases in stored order: store them in
     // natural test case ID order, not in the order they were collected.
@@ -2055,17 +2063,28 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
       return true;
     });
 
-    // 4. Update project state. Wait for it: navigating first opened Script
-    // Generator on the old project, which does not contain the new folder yet.
+    // 4. Update project state. onUpdateProject puts the approval into the
+    // project state and backups at once, then writes every scenario to the
+    // cloud, which takes long for large folders. Close once it is stored here;
+    // the cloud write continues and reports a failure on its own.
+    setIsApprovingToScriptGenerator(true);
     try {
-      await onUpdateProject({
+      const save = onUpdateProject({
         ...project,
         scenarios: finalScenariosList,
         automationFolders: updatedAutomationFolders
       });
+      const outcome = await settleWithin(Promise.resolve(save), APPROVAL_SAVE_WAIT_MS);
+      if (outcome === 'pending') {
+        Promise.resolve(save).catch((error: any) => {
+          toast.error(`Approval of ${testCases.length} test case(s) could not be synced to the cloud${error?.message ? `: ${error.message}` : ''}. Approve them again to retry.`);
+        });
+      }
     } catch (error: any) {
       toast.error(`Approval could not be saved${error?.message ? `: ${error.message}` : ''}. Please try again.`);
       return;
+    } finally {
+      setIsApprovingToScriptGenerator(false);
     }
 
     // 5. Clean up selection and close modal
@@ -7371,13 +7390,14 @@ export const TestCaseManager: React.FC<TestCaseManagerProps> = ({
                 type="button"
                 onClick={handleConfirmApproveToScriptGenerator}
                 disabled={
+                  isApprovingToScriptGenerator ||
                   (approveScriptModal.folderMode === 'existing' && (!approveScriptModal.selectedFolderId || scriptGeneratorFolders.length === 0)) ||
                   (approveScriptModal.folderMode === 'new' && !approveScriptModal.newFolderName.trim())
                 }
                 className="flex-2 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
-                <Check size={16} />
-                <span>Confirm & Approve</span>
+                {isApprovingToScriptGenerator ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
+                <span>{isApprovingToScriptGenerator ? 'Approving…' : 'Confirm & Approve'}</span>
               </button>
             </div>
           </div>
