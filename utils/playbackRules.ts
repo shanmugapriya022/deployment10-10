@@ -65,6 +65,20 @@ export const loginRequiredMessage = (actualUrl: string, expectedUrl: string): st
   `Login required: the website opened its login page (${hostOf(actualUrl)}${parse(actualUrl)?.pathname || ''}) instead of "${parse(expectedUrl)?.pathname || expectedUrl}". ` +
   'This flow was probably recorded while you were already logged in. Log out of the website, record the flow again including the login steps, and run playback again.';
 
+/** True when a page's title or opening text is an error page such as "404 Not Found". */
+export const looksLikeNotFoundPage = (title: string, text: string): boolean =>
+  /\b404\b|not\s+found|page\s+(?:does\s+not|doesn'?t|cannot\s+be)\s+(?:exist|found)|no\s+longer\s+(?:exists|available)/i
+    .test(`${title || ''}\n${(text || '').slice(0, 600)}`);
+
+/**
+ * Single-page apps (for example saucedemo.com) answer HTTP 404 when one of
+ * their inner pages is opened by address, then show that page anyway. Such a
+ * load counts as reached when the browser stays on the requested page and
+ * does not show an error page.
+ */
+export const isRenderedDespite404 = (status: number, stayedOnTarget: boolean, title: string, text: string): boolean =>
+  status === 404 && stayedOnTarget && (text || '').trim().length > 0 && !looksLikeNotFoundPage(title, text);
+
 /** 403 and 429 come from the website itself when it does not accept automated browsers. */
 export const httpErrorMessage = (status: number, statusText: string, url: string): string =>
   status === 403 || status === 429

@@ -5,7 +5,7 @@
  */
 import type { Express } from 'express';
 import type { Browser, BrowserContext, Frame, Page, Response as PlaywrightResponse } from 'playwright';
-import { findOtpSteps, httpErrorMessage, isLoginUrl, isSameSiteLogin, loginRequiredMessage } from '../utils/playbackRules';
+import { findOtpSteps, httpErrorMessage, isRenderedDespite404, isLoginUrl, isSameSiteLogin, loginRequiredMessage } from '../utils/playbackRules';
 import { getFallbackScreenshotSvg, isMobileAppTarget, sanitizeUrl, unwrapProxyUrl, urlsMatchOriginAndPath } from '../utils/playbackUrls';
 import { StructuredLocator, toPlaywrightScript, isStableId } from './structuredLocator';
 
@@ -1367,7 +1367,17 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
         await ensurePageFullyReady(targetPage, 15000);
 
         if (response && !response.ok() && !(allowNotFound && response.status() === 404)) {
-          throw new Error(httpErrorMessage(response.status(), response.statusText(), cleanNav));
+          const landedUrl = targetPage.url() || '';
+          const renderedAnyway = response.status() === 404 && isRenderedDespite404(
+            404,
+            urlsMatchOriginAndPath(landedUrl, cleanNav),
+            await targetPage.title().catch(() => ''),
+            await targetPage.evaluate(() => document.body?.innerText || '').catch(() => '')
+          );
+          if (!renderedAnyway) {
+            throw new Error(httpErrorMessage(response.status(), response.statusText(), cleanNav));
+          }
+          console.log(`[Playback Engine] ${cleanNav} answered HTTP 404 but the app rendered the page; continuing.`);
         }
 
         const finalPUrl = targetPage.url() || cleanNav;

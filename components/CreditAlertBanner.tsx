@@ -26,6 +26,8 @@ interface CreditAlertBannerProps {
   currentUserEmail?: string;
   currentUserName?: string;
   activeProject?: { id?: string; name?: string } | null;
+  /** The project list is still loading, so a null activeProject is not final. */
+  isProjectLoading?: boolean;
   onNavigateToCredits?: () => void;
 }
 
@@ -33,6 +35,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
   currentUserEmail, 
   currentUserName,
   activeProject,
+  isProjectLoading = false,
   onNavigateToCredits 
 }) => {
   const [creditsState, setCreditsState] = useState<{
@@ -44,6 +47,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
     isApproved: boolean;
     projectName?: string;
     planType?: string;
+    isLoading: boolean; // the real plan is not known yet, so show no numbers
   }>({
     totalUsed: 0,
     remaining: TOTAL_CREDIT_POOL,
@@ -52,7 +56,8 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
     pool: TOTAL_CREDIT_POOL,
     isApproved: false,
     projectName: undefined,
-    planType: 'Trial'
+    planType: 'Trial',
+    isLoading: true
   });
 
   const [isHovered, setIsHovered] = useState(false);
@@ -71,6 +76,12 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
   };
 
   const calculateCredits = () => {
+    // Without this the bar showed the user's all-time total ("100% credit limit
+    // reached") until the project list arrived.
+    if (isProjectLoading) {
+      setCreditsState(prev => ({ ...prev, projectName: undefined, threshold: 0, isLoading: true }));
+      return;
+    }
     const email = getResolvedEmail();
     // The app passes activeProject explicitly; null means the user has no
     // project assigned, so never fall back to a project remembered from an
@@ -135,7 +146,8 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
         pool,
         isApproved: !projSummary.isGated,
         projectName: effectiveProjName,
-        planType: projSummary.planType
+        planType: projSummary.planType,
+        isLoading: projSummary.isPlanLoading
       });
       setValidityInfo({
         planName: `${projSummary.planType} Plan`,
@@ -199,7 +211,8 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
       pool,
       isApproved,
       projectName: undefined,
-      planType: resolvedPlanType
+      planType: resolvedPlanType,
+      isLoading: false
     });
     setValidityInfo(summary.validity);
 
@@ -215,15 +228,17 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
   };
 
   useEffect(() => {
+    // Requests started for a previous project may finish after a switch; they
+    // must not overwrite the current project's numbers.
+    let isCurrent = true;
+    const recalculate = () => { if (isCurrent) calculateCredits(); };
+    if (isProjectLoading) calculateCredits();
+
     // Initial fetch of project plans and subscriptions so team members retrieve latest Paid plans immediately
     Promise.all([
       getProjectPlans().catch(() => []),
       getSubscriptionRequests().catch(() => [])
-    ]).then(() => {
-      calculateCredits();
-    }).catch(() => {
-      calculateCredits();
-    });
+    ]).then(recalculate, recalculate);
 
     const handleUpdate = () => {
       calculateCredits();
@@ -260,14 +275,11 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
     
     // Periodic check every 5 seconds to guarantee synchronization across all browser tabs
     const interval = setInterval(() => {
-      getProjectPlans().then(() => {
-        calculateCredits();
-      }).catch(() => {
-        calculateCredits();
-      });
+      getProjectPlans().then(recalculate, recalculate);
     }, 5000);
 
     return () => {
+      isCurrent = false;
       unsubscribeSubs();
       unsubscribePlans();
       window.removeEventListener('storage', handleUpdate);
@@ -278,9 +290,9 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
       window.removeEventListener('project-plan-updated', handleUpdate);
       clearInterval(interval);
     };
-  }, [currentUserEmail, currentUserName, activeProject?.id, activeProject?.name]);
+  }, [currentUserEmail, currentUserName, activeProject?.id, activeProject?.name, isProjectLoading]);
 
-  const { totalUsed, remaining, percentUsed, threshold, pool, isApproved, projectName, planType } = creditsState;
+  const { totalUsed, remaining, percentUsed, threshold, pool, isApproved, projectName, planType, isLoading } = creditsState;
 
   const handleSubscribeClick = async () => {
     setIsSubscribing(true);
@@ -376,7 +388,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
         {/* Permanent Text Label in Clear Format */}
         <div 
           id="permanent-credit-alert-label"
-          onClick={() => setIsModalOpen(true)}
+          onClick={() => { if (!isLoading) setIsModalOpen(true); }}
           className={`flex items-center gap-2.5 px-4 py-2 rounded-full border text-[11px] font-black uppercase tracking-wider transition-all duration-200 shadow-sm cursor-pointer select-none ${badgeClasses}`}
           title="Click to view Credit Allocation & Subscription details"
         >
@@ -393,7 +405,11 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
                 <Layers size={11} /> {projectName}
               </span>
             )}
-            {threshold === 101 ? (
+            {isLoading ? (
+              <span className="font-bold text-teal-800 tracking-tight" role="status">
+                Loading credits…
+              </span>
+            ) : threshold === 101 ? (
               <>
                 <span className="font-black text-amber-900 tracking-tight">
                   Plan Validity Expired:
@@ -437,7 +453,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
         </div>
 
         {/* Hover Info Tooltip Card */}
-        {isHovered && !isModalOpen && (
+        {isHovered && !isModalOpen && !isLoading && (
           <div className="absolute top-full right-0 mt-2 w-80 bg-slate-900 text-white rounded-2xl p-4 shadow-2xl border border-slate-800 z-[9999] animate-in fade-in slide-in-from-top-2 duration-200">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
               <div className="flex items-center gap-2">
@@ -487,7 +503,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
       </div>
 
       {/* CREDIT ALLOCATION & SUBSCRIBE MODAL */}
-      {isModalOpen && (
+      {isModalOpen && !isLoading && (
         <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md animate-in fade-in duration-200">
           <div className="bg-white rounded-[2rem] max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden animate-in zoom-in-95 duration-200">
             {/* Modal Header */}

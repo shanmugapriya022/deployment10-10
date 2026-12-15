@@ -75,7 +75,7 @@ import {
 import { generatePerformanceScenarios, generateJMeterArtifacts, analyzePerformanceResults, generateFallbackJmxXml } from '../geminiService';
 import { sanitizeJmxScript } from '../utils/jmxSanitizer';
 import { logActivity } from '../services/activityService';
-import { deductExportCredits } from '../services/creditService';
+import { deductExportCredits, deductProjectCredits } from '../services/creditService';
 import { addDeletedIds, getDeletedIds } from '../services/projectService';
 import { ragEnrichPrompt, indexSingleItem } from '../services/ragService';
 import { savePerformanceAnalysisReport } from '../services/artifactStorage';
@@ -85,7 +85,6 @@ import { saveArtifactPayload, loadArtifactPayload } from '../services/scriptPayl
 const PERFORMANCE_REPORT_PAYLOADS = 'performance_report_payloads';
 import { RAGStatusBadge } from './RAGStatusBadge';
 import { VectorSearchResult } from '../types';
-import { addTokenLog } from '../services/tokenConsumptionService';
 import { canPerformActionLocal } from '../services/creditService';
 
 interface PerformanceTestingProps {
@@ -414,6 +413,21 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
     return results;
   };
 
+  // One 50-credit charge per Generate JMX / Generate Report, recorded by the
+  // server (the AI calls behind them are told not to charge again).
+  const chargeApiPerformance = async (userStoryId: string, outputType: string, details: string) => {
+    const result = await deductProjectCredits(
+      project.id,
+      'api_performance',
+      'analysis',
+      { name: user.name, email: user.email, workspace: (user as any).company || 'AutomatiQA Workspace' },
+      { projectName: project.name, userStoryId, outputType, details }
+    );
+    if (!result.success) {
+      toast.error(result.error || 'Could not deduct API performance credits.');
+    }
+  };
+
   const handleGenerateScript = async () => {
     if (isGenerating) return;
     if (!inputContent.trim()) {
@@ -490,22 +504,14 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
       setScenarios(currentScenarios);
       setJmeterArtifacts(artifacts);
 
-      // Deduct 50 credits on GENERATE JMX SCRIPT click
-      addTokenLog({
-        user: user.name,
-        userEmail: user.email,
-        workspace: (user as any).company || 'AutomatiQA Workspace',
-        project: project.name,
-        projectId: project.id,
-        userStoryId: 'PERF-API-JMX',
-        feature: 'API performance testing',
-        inputModality: 'Document',
-        inputModalityDetails: `${inputType}: ${inputContent.slice(0, 60)}... (${cleanVus} VUs, ${duration}s, Loop: ${cleanLoop})`,
-        outputType: 'JMeter JMX Performance Plan & Test Data CSV',
-        itemsGenerated: 1,
-        creditsConsumed: 50,
-        cached: false
-      });
+      // Deduct 50 credits on GENERATE JMX SCRIPT click. The server records the
+      // charge and the project's plan together, so it never appears and then
+      // disappears again the way a browser-only log entry did.
+      await chargeApiPerformance(
+        'PERF-API-JMX',
+        'JMeter JMX Performance Plan & Test Data CSV',
+        `${inputType}: ${inputContent.slice(0, 60)}... (${cleanVus} VUs, ${duration}s, Loop: ${cleanLoop})`
+      );
 
       // Instead of saving immediately, open the naming modal
       setPendingArtifacts({ scenarios: currentScenarios, artifacts });
@@ -898,21 +904,11 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
         }
 
         // Deduct 50 credits on GENERATE REPORT click
-        addTokenLog({
-          user: user.name,
-          userEmail: user.email,
-          workspace: (user as any).company || 'AutomatiQA Workspace',
-          project: project.name,
-          projectId: project.id,
-          userStoryId: 'PERF-API-REPORT',
-          feature: 'API performance testing',
-          inputModality: 'Document',
-          inputModalityDetails: stagedCsvName || stagedGraphName || 'JTL/CSV Telemetry Log',
-          outputType: 'Performance Technical Report & Trend Graph Analytics',
-          itemsGenerated: 1,
-          creditsConsumed: 50,
-          cached: false
-        });
+        await chargeApiPerformance(
+          'PERF-API-REPORT',
+          'Performance Technical Report & Trend Graph Analytics',
+          stagedCsvName || stagedGraphName || 'JTL/CSV Telemetry Log'
+        );
 
         // Cleanup staged names/content after generation
         setStagedGraphContent(null);
@@ -2352,8 +2348,15 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
                         <div className="flex items-center justify-end gap-3 transition-all">
                            {(isAnalysisArtifact(item) || isGraphArtifact(item)) && (
                              <button 
-                               onClick={() => { 
-                                 setViewingReportId(item.id); 
+                               onClick={() => {
+                                 // Look again on every open: the data may have been shared since the last try.
+                                 setArtifactRestoreStatus(current => {
+                                   if (current[item.id] !== 'failed') return current;
+                                   const next = { ...current };
+                                   delete next[item.id];
+                                   return next;
+                                 });
+                                 setViewingReportId(item.id);
                                  setModalActiveTab(isGraphArtifact(item) && !isAnalysisArtifact(item) ? 'trends' : 'report');
                                  if (isGraphArtifact(item)) setModalActiveMetric('hits');
                                }} 
@@ -2538,7 +2541,7 @@ const PerformanceTesting: React.FC<PerformanceTestingProps> = ({ project, user, 
                                      </div>
                                   </div>
                                ) : (
-                                  <div className="py-32 text-center bg-white border-2 border-dashed border-slate-200 rounded-[3rem] opacity-30 font-black uppercase text-xs tracking-widest">{artifactRestoreStatus[artifact.id] === 'loading'
+                                  <div className="max-w-4xl mx-auto p-8 bg-amber-50 text-amber-900 rounded-3xl border border-amber-200 shadow-inner">{artifactRestoreStatus[artifact.id] === 'loading'
                                     ? 'Restoring the shared graph data…'
                                     : artifactRestoreStatus[artifact.id] === 'failed'
                                       ? 'The data for this graph was saved only in the browser that created it and is not in any shared copy yet. Open the Performance page once in that browser to share it, or run the test again.'

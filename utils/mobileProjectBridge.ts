@@ -16,3 +16,11 @@ export function replaceMobileSubset<T extends { id: string }>(all: T[], previous
   incomingItems.forEach(item => deduped.set(item.id, item));
   return [...all.filter(item => !replacedIds.has(item.id)), ...deduped.values()];
 }
+
+/**
+ * How long the host waits for a mobile save's Firestore write before
+ * confirming it to the frame. The frame gives up after 25 seconds.
+ */
+export const MOBILE_SAVE_ACK_MS = 12000;
+
+export { settleWithin } from './settleWithin';

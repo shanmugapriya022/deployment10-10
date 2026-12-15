@@ -485,7 +485,15 @@ async function clientProxy(functionName: string, args: any[]): Promise<any> {
           // The UI Testing page charges 50 itself once the report is ready;
           // the server must not charge the same analysis again (it was 100).
           (functionName === 'performUITesting' && Boolean(args?.[5]?.skipCreditLogging)) ||
-          (functionName === 'generateFlowAutomationProject' && args?.[0]?.platform === 'mobile'),
+          // Record & Play's Generate Scripts charges 50 itself before generating,
+          // for web and mobile; the server must not charge again (web was 100).
+          functionName === 'generateFlowAutomationProject' ||
+          // Performance API Testing charges 50 itself for Generate JMX and
+          // Generate Report (its only callers); a second server charge made
+          // the credit bar jump between two values.
+          functionName === 'analyzePerformanceResults' ||
+          functionName === 'generateJMeterArtifacts' ||
+          functionName === 'generatePerformanceScenarios',
         planType: currentProjPlan?.planType || 'Paid',
         clientPlanHint: currentProjPlan?.planType || 'Paid'
       };
@@ -684,7 +692,11 @@ async function clientProxy(functionName: string, args: any[]): Promise<any> {
       } catch (err: any) {
         lastError = err;
         const msg = err?.message || String(err);
-        if (attempt < maxAttempts && (msg.includes('Failed to fetch') || msg.includes('temporarily') || msg.includes('NetworkError'))) {
+        // The server's busy/timeout messages mean it already retried on the
+        // primary and backup models. Submitting the whole job again only
+        // doubles the wait and the load on an already overloaded AI service.
+        const serverExhaustedRetries = msg.includes(FRIENDLY_BUSY_MESSAGE) || msg.includes(FRIENDLY_TIMEOUT_MESSAGE);
+        if (attempt < maxAttempts && !serverExhaustedRetries && (msg.includes('Failed to fetch') || msg.includes('temporarily') || msg.includes('NetworkError'))) {
           console.warn(`[Client Proxy] Transient error on attempt ${attempt + 1}. Retrying...`);
           await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
           continue;

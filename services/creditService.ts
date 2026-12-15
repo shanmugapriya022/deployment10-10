@@ -359,7 +359,10 @@ export const canPerformAction = async (
     if (parsed.ok && parsed.data) {
       const data = parsed.data;
       if (data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, projectName);
+        // Cache only: the server owns the stored plan. Writing it back from the
+        // browser is denied for team members ("Missing or insufficient
+        // permissions" on project_plans) and could overwrite newer data.
+        syncAndUpdateCachedPlans(data.plan, projectId, projectName, true);
       }
       return {
         allowed: !!data.allowed,
@@ -586,7 +589,8 @@ export const deductProjectCredits = async (
     if (parsed.ok && parsed.data?.success) {
       const data = parsed.data;
       if (data.plan) {
-        syncAndUpdateCachedPlans(data.plan, projectId, metadata?.projectName);
+        // The server already saved this plan to Firestore; cache it only.
+        syncAndUpdateCachedPlans(data.plan, projectId, metadata?.projectName, true);
       }
       // Broadcast update event to all UI listeners across the app
       if (typeof window !== 'undefined') {

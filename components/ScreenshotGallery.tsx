@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, Maximize2, X, ChevronLeft, ChevronRight, Download } from 'lucide-react';
+import { getArtifact } from '../services/artifactStorage';
 
 interface ScreenshotGalleryProps {
   images?: string[];
@@ -12,10 +13,61 @@ const formatImgSrc = (src?: string): string | undefined => {
   if (!src) return undefined;
   const trimmed = src.trim();
   if (!trimmed) return undefined;
-  if (trimmed.startsWith('data:') || trimmed.startsWith('http:') || trimmed.startsWith('https:') || trimmed.startsWith('blob:')) {
+  if (
+    trimmed.startsWith('data:') || trimmed.startsWith('http:') || trimmed.startsWith('https:') ||
+    trimmed.startsWith('blob:') || trimmed.startsWith('/')
+  ) {
     return trimmed;
   }
+  // A reference to a locally cached artifact: resolved by useResolvedImage.
+  if (trimmed.startsWith('ui_screenshot_id:')) return undefined;
   return `data:image/png;base64,${trimmed}`;
+};
+
+/** The artifact-cache key of a stored image reference, if it has one. */
+const artifactKeyOf = (src?: string): string | null => {
+  const trimmed = (src || '').trim();
+  if (trimmed.startsWith('ui_screenshot_id:')) return trimmed.slice('ui_screenshot_id:'.length) || null;
+  // Server-disk copies (/artifacts/<key>.<ext>) are lost when the instance restarts.
+  const match = trimmed.match(/^\/artifacts\/([^/?#]+?)(\.[a-z0-9]+)?(?:[?#].*)?$/i);
+  return match ? match[1] : null;
+};
+
+/**
+ * The displayable source of a stored image. When the stored URL does not load
+ * (or is only a cache reference), the copy kept in the artifact cache is used.
+ */
+const useResolvedImage = (src?: string): { resolved?: string; onError: () => void } => {
+  const [resolved, setResolved] = useState<string | undefined>(() => formatImgSrc(src));
+  const [triedCache, setTriedCache] = useState(false);
+
+  const loadFromCache = React.useCallback(() => {
+    const key = artifactKeyOf(src);
+    if (!key || triedCache) return;
+    setTriedCache(true);
+    getArtifact(key)
+      .then(data => {
+        if (typeof data === 'string' && data) setResolved(formatImgSrc(data));
+      })
+      .catch(() => {});
+  }, [src, triedCache]);
+
+  useEffect(() => {
+    setResolved(formatImgSrc(src));
+    setTriedCache(false);
+  }, [src]);
+
+  useEffect(() => {
+    if (!resolved && artifactKeyOf(src)) loadFromCache();
+  }, [resolved, src, loadFromCache]);
+
+  return { resolved, onError: loadFromCache };
+};
+
+const StoredImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement> & { stored?: string }> = ({ stored, ...props }) => {
+  const { resolved, onError } = useResolvedImage(stored);
+  if (!resolved) return <div className={`${props.className || ''} bg-slate-800 animate-pulse`} />;
+  return <img {...props} src={resolved} onError={onError} />;
 };
 
 export const ScreenshotGallery: React.FC<ScreenshotGalleryProps> = ({
@@ -40,7 +92,6 @@ export const ScreenshotGallery: React.FC<ScreenshotGalleryProps> = ({
       )}
       <div className="flex flex-wrap gap-2.5 items-center">
         {images.map((imgUrl, idx) => {
-          const formattedSrc = formatImgSrc(imgUrl);
           return (
             <div
               key={idx}
@@ -52,8 +103,8 @@ export const ScreenshotGallery: React.FC<ScreenshotGalleryProps> = ({
                 compact ? 'w-16 h-16' : 'w-24 h-24 sm:w-28 sm:h-28'
               }`}
             >
-              <img
-                src={formattedSrc}
+              <StoredImage
+                stored={imgUrl}
                 alt={`Screenshot ${idx + 1}`}
                 className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
               />
@@ -120,8 +171,9 @@ export const ScreenshotGallery: React.FC<ScreenshotGalleryProps> = ({
 
             {/* Modal Content / Main Image */}
             <div className="relative flex-1 flex items-center justify-center p-6 bg-slate-950/60 overflow-auto max-h-[70vh]">
-              <img
-                src={formatImgSrc(images[selectedIndex])}
+              <StoredImage
+                key={selectedIndex}
+                stored={images[selectedIndex]}
                 alt={`Screenshot ${selectedIndex + 1}`}
                 className="max-h-[65vh] max-w-full object-contain rounded-2xl shadow-2xl border border-slate-800/80"
               />
@@ -167,7 +219,7 @@ export const ScreenshotGallery: React.FC<ScreenshotGalleryProps> = ({
                         : 'border-slate-800 opacity-60 hover:opacity-100'
                     }`}
                   >
-                    <img src={formatImgSrc(img)} alt="" className="w-full h-full object-cover" />
+                    <StoredImage stored={img} alt="" className="w-full h-full object-cover" />
                   </button>
                 ))}
               </div>

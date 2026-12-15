@@ -4,7 +4,7 @@ import { auth, db } from '../firebase';
 import { syncSetDoc, syncDeleteDoc } from './firestoreSync';
 import { getActiveUserSubscription, getUserCycleStartTimestamp } from './subscriptionService';
 import { CreditActionType, getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits } from './creditService';
-import { resolveLogProjectId } from '../utils/creditLogProject';
+import { resolveLogProjectId, isProjectNameAliasId, applyCycleUsageMark, CycleUsageMark } from '../utils/creditLogProject';
 
 export type { CreditActionType };
 export { getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits };
@@ -1060,13 +1060,17 @@ export const isLogMatchingProject = (
   const lpidStripped = lpidNorm.replace(/^proj-/, '');
 
   // A project ID is authoritative. Do not charge usage to another project
-  // merely because both projects share a display name.
+  // merely because both projects share a display name. The exception is the
+  // name-based alias ID ("proj-<name>"): the plan is stored under both the
+  // real ID and that alias, so a charge recorded under the alias belongs to
+  // the project with that name.
   if (lpidNorm) {
     return Boolean(
-      tIdNorm && (
+      (tIdNorm && (
         lpidNorm === tIdNorm ||
         lpidStripped === tIdStripped
-      )
+      )) ||
+      isProjectNameAliasId(lpidNorm, targetName)
     );
   }
 
@@ -1693,6 +1697,7 @@ export const recordFeatureConsumption = (
  * Delete a single token log by ID from both local storage and Firestore
  */
 export const deleteTokenLog = async (id: string): Promise<void> => {
+  clearProjectCycleUsageMarks();
   if (typeof window !== 'undefined') {
     localStorage.setItem(LOCAL_STORAGE_INITIALIZED_KEY, 'true');
   }
@@ -1723,6 +1728,7 @@ export const deleteTokenLog = async (id: string): Promise<void> => {
  */
 export const deleteTokenLogs = async (ids: string[]): Promise<void> => {
   if (!ids || ids.length === 0) return;
+  clearProjectCycleUsageMarks();
   if (typeof window !== 'undefined') {
     localStorage.setItem(LOCAL_STORAGE_INITIALIZED_KEY, 'true');
   }
@@ -1758,6 +1764,7 @@ export const deleteTokenLogs = async (ids: string[]): Promise<void> => {
  */
 export const resetDefaultTokenLogs = (): TokenLog[] => {
   cachedTokenLogs = [];
+  clearProjectCycleUsageMarks();
   if (typeof window !== 'undefined') {
     localStorage.setItem(LOCAL_STORAGE_INITIALIZED_KEY, 'true');
     localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify([]));
@@ -1776,6 +1783,7 @@ export const clearAllTokenLogs = async (): Promise<void> => {
   const currentLogs = getTokenLogs();
   const allIds = currentLogs.map(l => l.id);
   cachedTokenLogs = [];
+  clearProjectCycleUsageMarks();
 
   if (typeof window !== 'undefined') {
     localStorage.setItem(LOCAL_STORAGE_INITIALIZED_KEY, 'true');
@@ -2200,6 +2208,9 @@ export const checkAiGenerationPermission = (
 
 // In-memory cache of project plans
 let cachedProjectPlans: ProjectPlan[] = [];
+// True once the server or Firestore has answered with the stored plans. Until
+// then a project missing from the cache is still loading, not on a Trial plan.
+let projectPlansLoaded = false;
 
 /**
  * Real-time listener for project plans across all clients and team members
@@ -2222,6 +2233,7 @@ export const subscribeToProjectPlans = (callback?: (plans: ProjectPlan[]) => voi
         chooseCanonicalProjectPlans(fsPlans).forEach(p => {
           syncAndUpdateCachedPlans(p, p.projectId, p.projectName, true);
         });
+        if (!snapshot.metadata.fromCache) projectPlansLoaded = true;
         if (callback) callback(cachedProjectPlans);
       }
     }, (err) => {
@@ -2291,13 +2303,15 @@ const chooseCanonicalProjectPlans = (plans: ProjectPlan[]): ProjectPlan[] => {
  */
 export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
   let backendPlans: ProjectPlan[] = [];
+  let plansAnswered = false;
 
   // 1. Fetch from server endpoint
   try {
     const res = await fetch('/api/credits/all-project-plans');
     if (res.ok) {
       const data = await res.json();
-      if (data.success && Array.isArray(data.plans) && data.plans.length > 0) {
+      if (data.success && Array.isArray(data.plans)) {
+        plansAnswered = true;
         backendPlans = data.plans;
       }
     }
@@ -2310,6 +2324,8 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
   try {
     if (db) {
       const snap = await getDocs(collection(db, 'project_plans'));
+      // An empty result served from the offline cache is not an answer.
+      if (!snap.metadata.fromCache) plansAnswered = true;
       if (!snap.empty) {
         snap.forEach(d => {
           if (d.exists()) {
@@ -2475,6 +2491,9 @@ export const getProjectPlans = async (): Promise<ProjectPlan[]> => {
       });
   }
 
+  // Set together with the cache so no reader sees "loaded" without the plans.
+  if (plansAnswered) projectPlansLoaded = true;
+
   if (finalPlans.length > 0) {
     cachedProjectPlans = finalPlans;
     if (typeof window !== 'undefined') {
@@ -2604,7 +2623,8 @@ export const getProjectPlanSync = (projectId?: string, projectName?: string): Pr
     cycleStartDateFormatted: formatToIST(now),
     cycleEndTimestamp: endTimestamp,
     cycleEndDateFormatted: formatToIST(endTimestamp),
-    status: 'active'
+    status: 'active',
+    isPlaceholder: true
   };
 
   return defaultPlan;
@@ -2617,6 +2637,22 @@ export const getProjectPlanSync = (projectId?: string, projectName?: string): Pr
  * - Remaining Credits = MAX(plan credit limit - Used Credits, 0)
  * - Historical total consumption preserved separately as Lifetime Consumed
  */
+// Highest credits-used value seen per project for its current cycle (see
+// applyCycleUsageMark). Shared by the header credit bar and the Credit
+// Consumption page so both show the same, non-decreasing number.
+const projectCycleUsageMarks = new Map<string, CycleUsageMark>();
+
+const projectUsageMarkKey = (projectId?: string, projectName?: string): string => {
+  const id = (projectId || '').trim().toLowerCase();
+  if (id && !isProjectNameAliasId(id, projectName) && id !== 'proj-default') return `id:${id}`;
+  const name = (projectName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return name ? `name:${name}` : '';
+};
+
+export const clearProjectCycleUsageMarks = (): void => {
+  projectCycleUsageMarks.clear();
+};
+
 export const getProjectCreditSummary = (
   projectId?: string,
   projectName?: string,
@@ -2628,13 +2664,16 @@ export const getProjectCreditSummary = (
   const pIdLower = (plan.projectId || projectId || '').toLowerCase().trim();
   const pNameLower = (plan.projectName || projectName || '').toLowerCase().trim();
 
-  // All logs belonging to this project (by id, name, slug, or stripped id)
-  const projectLogs = allLogs.filter(log => {
-    return isLogMatchingProject(log, {
-      id: plan.projectId || projectId || '',
-      name: plan.projectName || projectName || ''
-    } as Project);
-  });
+  // All logs belonging to this project (by id, name, slug, or stripped id).
+  // The cached plan can be either of the project's two stored plan records
+  // (real ID or "proj-<name>" alias), so match the caller's project ID as well
+  // as the plan's; otherwise the count changes with whichever record loaded.
+  const matchName = plan.projectName || projectName || '';
+  const matchIds = Array.from(new Set([projectId, plan.projectId].map(id => (id || '').trim()).filter(Boolean)));
+  if (matchIds.length === 0) matchIds.push('');
+  const projectLogs = allLogs.filter(log =>
+    matchIds.some(id => isLogMatchingProject(log, { id, name: matchName } as Project))
+  );
 
   // Logs strictly within the current credit cycle (timestamp >= cycleStartTimestamp)
   const currentCycleLogs = plan.cycleStartTimestamp > 0
@@ -2655,7 +2694,15 @@ export const getProjectCreditSummary = (
   // STRICT CAPPING: Never display Used Credits > plan limit (100 for Trial, 1000 for Paid)
   const totalPool = plan.allocatedCredits;
   const cappedPlanConsumed = (typeof plan.consumedCredits === 'number' && plan.consumedCredits <= totalPool) ? plan.consumedCredits : 0;
-  const usedCredits = Math.min(Math.max(actualCurrentCycleRaw, cappedPlanConsumed), totalPool);
+  const computedUsed = Math.min(Math.max(actualCurrentCycleRaw, cappedPlanConsumed), totalPool);
+  // The placeholder plan's cycle starts "now". Remembering it would make the
+  // real plan, whose cycle started earlier, look stale and show 0 used.
+  const usedCredits = plan.isPlaceholder ? computedUsed : Math.min(totalPool, applyCycleUsageMark(
+    projectCycleUsageMarks,
+    projectUsageMarkKey(projectId || plan.projectId, matchName),
+    plan.cycleStartTimestamp || 0,
+    computedUsed
+  ));
   const remainingCredits = Math.max(0, totalPool - usedCredits);
   const percentageUsed = Math.min(100, Number(((usedCredits / totalPool) * 100).toFixed(1)));
 
@@ -2798,7 +2845,8 @@ export const getProjectCreditSummary = (
     cycleStartDateFormatted: plan.cycleStartDateFormatted,
     cycleEndTimestamp: effectiveCycleEnd,
     cycleEndDateFormatted: formatToIST(effectiveCycleEnd),
-    memberBreakdown
+    memberBreakdown,
+    isPlanLoading: Boolean(plan.isPlaceholder) && !projectPlansLoaded
   };
 };
 
@@ -2861,6 +2909,10 @@ export const syncAndUpdateCachedPlans = (
   originalName?: string,
   skipFirestoreSync?: boolean
 ): ProjectPlan[] => {
+  // The temporary default is not a real plan: saving it (an offline charge made
+  // before the plans load) would replace the project's stored plan with a Trial.
+  if (newPlan.isPlaceholder) return cachedProjectPlans;
+
   const targetId = (originalId || '').toLowerCase().trim();
   const targetName = (originalName || '').toLowerCase().trim();
   const newId = (newPlan.projectId || '').toLowerCase().trim();

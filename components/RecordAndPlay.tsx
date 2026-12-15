@@ -116,7 +116,7 @@ import {
 import { FormattedJsonViewer } from './FormattedJsonViewer';
 import { toast } from 'sonner';
 import { deductProjectCredits, deductExportCredits, canPerformAction, canPerformActionLocal } from '../services/creditService';
-import { replaceMobileSubset } from '../utils/mobileProjectBridge';
+import { replaceMobileSubset, settleWithin, MOBILE_SAVE_ACK_MS } from '../utils/mobileProjectBridge';
 import {
   detectExtension,
   configureExtensionBackend,
@@ -1258,7 +1258,9 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       start_recording: { featureKey: 'record_play_mobile', actionType: 'analysis', outputType: 'Mobile App Recording Session (Start Recording)' },
       copy_script: { featureKey: 'record_play_mobile', actionType: 'copy', outputType: 'Copy Mobile Script' },
       download_script: { featureKey: 'record_play_mobile', actionType: 'download', outputType: 'Download Mobile Script' },
-      playback: { featureKey: 'record_playback', actionType: 'analysis', outputType: 'Mobile Recorded Playback Session' }
+      playback: { featureKey: 'record_playback', actionType: 'analysis', outputType: 'Mobile Recorded Playback Session' },
+      // Playback export: 50 credits (record_playback export rate).
+      download_video: { featureKey: 'record_playback', actionType: 'download', outputType: 'Download Mobile Playback Video' }
     };
 
     const handleMobileCreditRequest = async (event: MessageEvent) => {
@@ -5089,13 +5091,24 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
       const forcePlatform = <T extends object>(items: T[]) => items.map(item => ({ ...item, platform: 'mobile' as const }));
 
       try {
-        await onUpdateProject({
+        // A project save writes every scenario and payload before the project
+        // document, which can take longer than the frame waits. The save is in
+        // this page's state and backups once started, so confirm it after a
+        // short wait and let the Firestore write finish in the background.
+        const save = onUpdateProject({
           ...project,
           recordedFlows: replaceById(project.recordedFlows || [], current.recordedFlows, forcePlatform(data.recordedFlows)),
           automationScripts: replaceById(project.automationScripts || [], current.automationScripts, forcePlatform(data.automationScripts)),
           automationFolders: replaceById(project.automationFolders || [], current.automationFolders, data.automationFolders)
         });
+        const outcome = await settleWithin(save, MOBILE_SAVE_ACK_MS);
         reply(true);
+        if (outcome === 'pending') {
+          save.catch((error: any) => {
+            console.error('[RecordAndPlay] Mobile project cloud sync failed:', error);
+            toast.error(`Mobile save is kept in this browser but could not sync to the cloud${error?.message ? `: ${error.message}` : ''}. Save again to retry.`);
+          });
+        }
       } catch (error: any) {
         console.error('[RecordAndPlay] Mobile project update failed:', error);
         reply(false, error?.message || 'Could not save to the project.');
