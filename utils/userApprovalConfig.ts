@@ -34,7 +34,9 @@ export const isCorporateEmailAddress = (value: string, allowedDomains: string[] 
 
 export const DEFAULT_USER_APPROVAL_ADMINS = [
   'sowbarnya@qaoncloud.com',
-  'shanmugapriya@qaoncloud.com'
+  'shanmugapriya@qaoncloud.com',
+  'udaya@qaoncloud.com',
+  'sushine@qaoncloud.com'
 ];
 
 export const isUserApprovalAdmin = (email?: string | null): boolean =>

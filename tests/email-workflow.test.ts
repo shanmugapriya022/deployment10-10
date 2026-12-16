@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_COMPANY_EMAIL_DOMAINS,
-  isCorporateEmailAddress
+  DEFAULT_USER_APPROVAL_ADMINS,
+  isCorporateEmailAddress,
+  isUserApprovalAdmin
 } from '../utils/userApprovalConfig.ts';
 import {
   accountActivationEmail,
@@ -25,6 +27,19 @@ test('registration accepts valid corporate domains and blocks personal providers
   assert.equal(isCorporateEmailAddress('qa.person@not-a-domain'), false);
   assert.equal(isCorporateEmailAddress('qa.person@company.com', ['qaoncloud.com']), false);
   assert.deepEqual(DEFAULT_COMPANY_EMAIL_DOMAINS, []);
+});
+
+test('every listed approver can open the approvals page, and nobody else can', () => {
+  assert.equal(DEFAULT_USER_APPROVAL_ADMINS.length, 4);
+  assert.equal(new Set(DEFAULT_USER_APPROVAL_ADMINS).size, 4);
+  for (const email of DEFAULT_USER_APPROVAL_ADMINS) {
+    // The server compares lower-case addresses, so the list must hold them that way.
+    assert.equal(email, email.trim().toLowerCase());
+    assert.equal(isCorporateEmailAddress(email), true);
+    assert.equal(isUserApprovalAdmin(` ${email.toUpperCase()} `), true);
+  }
+  assert.equal(isUserApprovalAdmin('someone.else@company.com'), false);
+  assert.equal(isUserApprovalAdmin(''), false);
 });
 
 test('email templates provide distinct subjects, dynamic content, HTML and text alternatives', () => {
