@@ -145,6 +145,29 @@ const isShortenedCopy = (current: string | undefined, full: string): boolean => 
   return cur.length === SILENT_TRUNCATION_LENGTH && complete.length > cur.length && complete.startsWith(cur);
 };
 
+/** True when a copy may have been cut by storage and must be compared with the stored code before saving. */
+export const mayBeShortened = (payload: ScriptPayload, contentIncomplete = false): boolean =>
+  contentIncomplete || [payload.content, ...(payload.files || []).map(file => file?.content)]
+    .some(text => String(text ?? '').length === SILENT_TRUNCATION_LENGTH);
+
+/**
+ * Puts the stored code back where the incoming copy is only the beginning of
+ * it, so saving a cut copy can never replace complete code. Real edits are kept.
+ */
+export const keepStoredCode = (incoming: ScriptPayload, stored: ScriptPayload | undefined, contentIncomplete = false): ScriptPayload => {
+  if (!stored) return incoming;
+  const keep = (current: string, full: string): string => {
+    const cutByStorage = isShortenedCopy(current, full) ||
+      (contentIncomplete && hasRealCode(current) && full.length > current.length && full.startsWith(current));
+    return cutByStorage ? full : current;
+  };
+  const storedFiles = new Map((stored.files || []).map(file => [file.path, String(file.content ?? '')]));
+  return {
+    content: keep(String(incoming.content ?? ''), String(stored.content ?? '')),
+    files: (incoming.files || []).map(file => ({ ...file, content: keep(String(file?.content ?? ''), storedFiles.get(file?.path) || '') })),
+  };
+};
+
 /**
  * Restores full code over trimmed copies. Newer local edits are never
  * overwritten: the stored payload wins only when the current copy is empty,

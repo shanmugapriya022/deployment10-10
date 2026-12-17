@@ -1264,6 +1264,22 @@ export const pruneProjectDataUltra = (project: any): any => {
   };
   const ultra = stripAllDataUrls(pruned);
 
+  // Code that was cut above must say so. An unmarked cut copy looks complete,
+  // and saving it later replaced the full code of large suites.
+  const markCut = (short: any, full: any) =>
+    typeof short === 'string' && typeof full === 'string' && short.length < full.length && full.startsWith(short) && short
+      ? `${short}... [trimmed for Firestore]` : short;
+  const fullScripts = new Map<any, any>((pruned.automationScripts || []).map((script: any) => [script?.id, script]));
+  (Array.isArray(ultra.automationScripts) ? ultra.automationScripts : []).forEach((script: any) => {
+    const full = fullScripts.get(script?.id);
+    if (!full) return;
+    script.content = markCut(script.content, full.content);
+    if (Array.isArray(script.files)) {
+      const fullFiles = new Map<any, any>((full.files || []).map((file: any) => [file?.path, file?.content]));
+      script.files.forEach((file: any) => { if (file) file.content = markCut(file.content, fullFiles.get(file.path)); });
+    }
+  });
+
   // Aggressive stripping of heavy fields to guarantee Firestore payload is under 450KB
   if (ultra.automationScripts && Array.isArray(ultra.automationScripts)) {
     ultra.automationScripts.forEach((s: any) => {
