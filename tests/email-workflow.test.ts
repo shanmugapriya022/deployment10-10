@@ -30,8 +30,8 @@ test('registration accepts valid corporate domains and blocks personal providers
 });
 
 test('every listed approver can open the approvals page, and nobody else can', () => {
-  assert.equal(DEFAULT_USER_APPROVAL_ADMINS.length, 4);
-  assert.equal(new Set(DEFAULT_USER_APPROVAL_ADMINS).size, 4);
+  assert.equal(DEFAULT_USER_APPROVAL_ADMINS.length, 5);
+  assert.equal(new Set(DEFAULT_USER_APPROVAL_ADMINS).size, 5);
   for (const email of DEFAULT_USER_APPROVAL_ADMINS) {
     // The server compares lower-case addresses, so the list must hold them that way.
     assert.equal(email, email.trim().toLowerCase());
@@ -44,11 +44,13 @@ test('every listed approver can open the approvals page, and nobody else can', (
 
 test('email templates provide distinct subjects, dynamic content, HTML and text alternatives', () => {
   const request = registrationApprovalRequestEmail(
-    { name: 'A <B>', email: 'a@company.com', companyName: 'Example & Co', requestedAt: '2026-11-30T10:00:00Z' },
+    { name: 'A <B>', email: 'a@company.com', companyName: 'Example & Co', heardFrom: 'Others: <friend>', requestedAt: '2026-11-30T10:00:00Z' },
     'https://app.example/approve', 'https://app.example/reject'
   );
   assert.match(request.html, /A &lt;B&gt;/);
   assert.match(request.html, /Example &amp; Co/);
+  assert.match(request.html, /Others: &lt;friend&gt;/);
+  assert.match(request.text, /Heard about AutomatiQA from: Others: <friend>/);
   assert.match(request.html, /Approve Account/);
   assert.match(request.text, /Registration time/);
 

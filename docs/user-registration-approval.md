@@ -36,8 +36,12 @@ so create it before the next staging deployment.
 
 ## Registration and activation
 
-The registration form accepts a full name, company email, and optional company
-name. It does not request a password. The server rejects known personal and
+The registration form accepts a full name, company email, optional company
+name, and a mandatory answer to "How do you know about AutomatiQA?" (options in
+`utils/registrationSource.ts`; Social Media and Others also need text). The
+answer is saved on the registration request and shown to approvers on the User
+Registration Approval page, the first item in their menu, and in the approval
+email. The form does not request a password. The server rejects known personal and
 disposable email domains, creates the Firebase Auth user disabled, and stores
 the pending profile and request. An authorized admin must sign in to approve or
 reject the request. The approval email's buttons open the authenticated admin

@@ -47,6 +47,7 @@ import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./se
 import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
 import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
 import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
+import { formatRegistrationSource, getRegistrationSourceError, normalizeSourceDetail } from "./utils/registrationSource";
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import { fetchFigmaPreview, isFigmaUrl } from "./utils/figmaPreview";
 import { withNewestStoryText } from "./utils/userStoryEdits";
@@ -8885,10 +8886,10 @@ async function startServer() {
   const isCompanyEmail = (email: string) => {
     return isCorporateEmailAddress(email, companyEmailDomains);
   };
-  const sendApprovalRequestEmail = async (requestId: string, email: string, name: string, companyName: string, requestedAt: string) => {
+  const sendApprovalRequestEmail = async (requestId: string, email: string, name: string, companyName: string, requestedAt: string, heardFrom: string) => {
     const approveUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=approve#user_approvals`;
     const rejectUrl = `${publicAppUrl}/?approvalRequestId=${encodeURIComponent(requestId)}&approvalAction=reject#user_approvals`;
-    const template = registrationApprovalRequestEmail({ name, email, companyName, requestedAt }, approveUrl, rejectUrl);
+    const template = registrationApprovalRequestEmail({ name, email, companyName, requestedAt, heardFrom }, approveUrl, rejectUrl);
     await sendAutomatiqaEmail({ to: approvalAdminEmails, ...template });
   };
   const sendApprovalConfirmationEmail = async (email: string, name: string) => {
@@ -8945,6 +8946,12 @@ async function startServer() {
     if (name.length < 2) {
       return res.status(400).json({ success: false, error: 'Enter your full name.' });
     }
+    const sourceError = getRegistrationSourceError(req.body?.referralSource, req.body?.referralSourceDetail);
+    if (sourceError) {
+      return res.status(400).json({ success: false, error: sourceError });
+    }
+    const referralSource = String(req.body.referralSource).trim();
+    const referralSourceDetail = normalizeSourceDetail(referralSource, req.body?.referralSourceDetail);
     if (!adminDb || !adminAuth) {
       return res.status(503).json({ success: false, error: 'Registration is temporarily unavailable.' });
     }
@@ -8989,6 +8996,8 @@ async function startServer() {
         email,
         name,
         companyName,
+        referralSource,
+        referralSourceDetail,
         status: 'pending',
         emailDeliveryStatus: 'queued',
         requestedAt: timestamp,
@@ -8997,7 +9006,7 @@ async function startServer() {
       await recordApprovalAudit({ action: 'registration_submitted', email, name, companyName, timestamp, actorEmail: email });
 
       try {
-        await sendApprovalRequestEmail(requestId, email, name, companyName, timestamp);
+        await sendApprovalRequestEmail(requestId, email, name, companyName, timestamp, formatRegistrationSource(referralSource, referralSourceDetail));
         await requestRef.set({ emailDeliveryStatus: 'sent', updatedAt: new Date().toISOString() }, { merge: true });
       } catch (mailError: any) {
         console.error('[UserApproval] Could not deliver signup request email:', mailError?.message || mailError);
@@ -9153,7 +9162,7 @@ async function startServer() {
 
       if (action === 'resend') {
         if (requestData.status === 'pending') {
-          await sendApprovalRequestEmail(requestRef.id, email, String(requestData.name || userData.name || email), String(requestData.companyName || userData.companyName || ''), String(requestData.requestedAt || timestamp));
+          await sendApprovalRequestEmail(requestRef.id, email, String(requestData.name || userData.name || email), String(requestData.companyName || userData.companyName || ''), String(requestData.requestedAt || timestamp), formatRegistrationSource(requestData.referralSource, requestData.referralSourceDetail));
           await requestRef.set({ emailDeliveryStatus: 'sent', updatedAt: timestamp }, { merge: true });
           return res.json({ success: true, message: 'Approval request email sent.' });
         }

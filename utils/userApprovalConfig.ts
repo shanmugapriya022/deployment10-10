@@ -36,7 +36,8 @@ export const DEFAULT_USER_APPROVAL_ADMINS = [
   'sowbarnya@qaoncloud.com',
   'shanmugapriya@qaoncloud.com',
   'udaya@qaoncloud.com',
-  'sushine@qaoncloud.com'
+  'sushine@qaoncloud.com',
+  'narayanan@qaoncloud.com'
 ];
 
 export const isUserApprovalAdmin = (email?: string | null): boolean =>
