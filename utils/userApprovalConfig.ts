@@ -40,5 +40,12 @@ export const DEFAULT_USER_APPROVAL_ADMINS = [
   'narayanan@qaoncloud.com'
 ];
 
+// Only these people are emailed when a user signs in. Every approver still
+// receives the registration approval requests.
+export const LOGIN_NOTIFICATION_RECIPIENTS = [
+  'sowbarnya@qaoncloud.com',
+  'shanmugapriya@qaoncloud.com'
+];
+
 export const isUserApprovalAdmin = (email?: string | null): boolean =>
   DEFAULT_USER_APPROVAL_ADMINS.includes(String(email || '').trim().toLowerCase());
