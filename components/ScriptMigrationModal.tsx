@@ -14,6 +14,7 @@ import {
   languagesForTarget,
   ResolvedScriptSource,
 } from '../utils/scriptMigration';
+import { detectSourceStack, expandZipEntries, readUploadEntries } from '../utils/migrationUpload';
 
 interface ScriptMigrationModalProps {
   isOpen: boolean;
@@ -37,19 +38,6 @@ interface ScriptMigrationModalProps {
   }) => AutomationScript;
 }
 
-const IGNORED_PATH = /(^|\/)(node_modules|\.git|dist|build|target|bin|obj|__pycache__|\.venv|venv)\//i;
-const BINARY_FILE = /\.(png|jpe?g|gif|webp|bmp|ico|zip|jar|class|exe|dll|pdf|mp4|mov|woff2?|ttf)$/i;
-
-const guessLanguage = (paths: string[]): string => {
-  const counts: Record<string, number> = {};
-  const byExt: Record<string, string> = { java: 'Java', py: 'Python', ts: 'TypeScript', js: 'JavaScript', cs: 'C#' };
-  paths.forEach(path => {
-    const lang = byExt[(path.split('.').pop() || '').toLowerCase()];
-    if (lang) counts[lang] = (counts[lang] || 0) + 1;
-  });
-  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Java';
-};
-
 const normalizeSourceTool = (tool: string): string => {
   const match = MIGRATION_SOURCES.find(option => option.toLowerCase() === String(tool || '').toLowerCase());
   return match || (String(tool || '').toLowerCase().includes('bdd') ? `${String(tool).split(' ')[0]} (BDD/Cucumber)` : tool) || 'Selenium';
@@ -62,6 +50,8 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   const [selectedScriptId, setSelectedScriptId] = useState('');
   const [uploadedFiles, setUploadedFiles] = useState<MigrationFile[]>([]);
   const [uploadLabel, setUploadLabel] = useState('');
+  const [skippedUploads, setSkippedUploads] = useState<string[]>([]);
+  const [isReadingUpload, setIsReadingUpload] = useState(false);
   const [sourceTool, setSourceTool] = useState('Selenium');
   const [sourceLanguage, setSourceLanguage] = useState('Java');
   const [targetTool, setTargetTool] = useState('Playwright');
@@ -143,7 +133,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   }, [migratableScripts]);
 
   const sameStack = isSameStack({ tool: sourceTool, language: sourceLanguage }, { tool: targetTool, language: targetLanguage });
-  const canMigrate = selectedFiles.length > 0 && !sameStack && !isMigrating && !isResolving;
+  const canMigrate = selectedFiles.length > 0 && !sameStack && !isMigrating && !isResolving && !isReadingUpload;
 
   if (!isOpen) return null;
 
@@ -159,35 +149,35 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
     }
   };
 
-  const readFiles = async (fileList: FileList | null, isFolder: boolean) => {
-    if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList).filter(file => {
-      const rel = ((file as any).webkitRelativePath || file.name).replace(/\\/g, '/');
-      if (IGNORED_PATH.test(`/${rel}`) || BINARY_FILE.test(file.name)) return false;
-      // Hidden files are skipped except environment templates the suite reads.
-      return !file.name.startsWith('.') || file.name === '.env' || file.name === '.env.example';
-    });
-    const read = await Promise.all(files.map(file => new Promise<MigrationFile | null>(resolve => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const rel = ((file as any).webkitRelativePath || file.name).replace(/\\/g, '/');
-        const path = isFolder && rel.includes('/') ? rel.split('/').slice(1).join('/') : rel;
-        const content = String(reader.result || '');
-        resolve(content.trim() ? { path, content } : null);
-      };
-      reader.onerror = () => resolve(null);
-      reader.readAsText(file);
-    })));
-    const valid = read.filter((file): file is MigrationFile => Boolean(file));
-    if (valid.length === 0) {
-      toast.error('No readable script files found.');
-      return;
+  // Takes a plain array: the browser empties the input's own FileList as soon as
+  // the input is cleared, which happens while these files are still being read.
+  const readFiles = async (picked: File[]) => {
+    if (picked.length === 0) return;
+    setIsReadingUpload(true);
+    try {
+      const entries = await expandZipEntries(picked.map(file => ({
+        path: file.webkitRelativePath || file.name,
+        read: () => file.arrayBuffer()
+      })));
+      const { files, rootFolder, skipped } = await readUploadEntries(entries);
+      if (files.length === 0) {
+        toast.error(skipped.length > 0
+          ? `No script code found. These files cannot be migrated: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ` +${skipped.length - 3} more` : ''}.`
+          : 'No script files found. Choose your test scripts, the folder that contains them, or a .zip of it.');
+        return;
+      }
+      setUploadedFiles(files);
+      setSkippedUploads(skipped);
+      setUploadLabel(rootFolder || (picked.length === 1 ? picked[0].name : 'Uploaded scripts'));
+      const detected = detectSourceStack(files);
+      if (detected.tool) setSourceTool(detected.tool);
+      if (detected.language) setSourceLanguage(detected.language);
+      resetResult();
+    } catch (err: any) {
+      toast.error(`Upload failed: ${err?.message || 'the files could not be read.'}`);
+    } finally {
+      setIsReadingUpload(false);
     }
-    const first = (fileList[0] as any).webkitRelativePath || '';
-    setUploadedFiles(valid);
-    setUploadLabel(isFolder && first.includes('/') ? first.split('/')[0] : valid.length === 1 ? valid[0].path : `${valid.length} files`);
-    setSourceLanguage(guessLanguage(valid.map(file => file.path)));
-    resetResult();
   };
 
   const handleTargetTool = (tool: string) => {
@@ -293,19 +283,19 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
               </select>
             ) : (
               <div className="flex flex-wrap items-center gap-2">
-                <button type="button" disabled={isMigrating} onClick={() => fileInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
+                <button type="button" disabled={isMigrating || isReadingUpload} onClick={() => fileInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
                   <Upload size={13} /> Files
                 </button>
-                <button type="button" disabled={isMigrating} onClick={() => folderInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
+                <button type="button" disabled={isMigrating || isReadingUpload} onClick={() => folderInputRef.current?.click()} className="px-3 py-2 border border-slate-200 rounded-xl text-[11px] font-black uppercase text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
                   <Folder size={13} /> Folder
                 </button>
-                <span className="text-[11px] text-slate-500 font-medium">{uploadLabel ? `${uploadLabel} • ${uploadedFiles.length} file(s)` : 'No files selected'}</span>
+                <span className="text-[11px] text-slate-500 font-medium">{isReadingUpload ? 'Reading files...' : uploadLabel ? `${uploadLabel} • ${uploadedFiles.length} file(s)` : 'No files selected. You can also choose a .zip file.'}</span>
                 <input ref={fileInputRef} type="file" multiple className="hidden"
-                  onChange={e => { void readFiles(e.target.files, false); e.target.value = ''; }} />
+                  onChange={e => { void readFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
                 <input ref={folderInputRef} type="file" multiple className="hidden"
                   // @ts-ignore non-standard directory selection attributes
                   webkitdirectory="true" directory="true"
-                  onChange={e => { void readFiles(e.target.files, true); e.target.value = ''; }} />
+                  onChange={e => { void readFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
               </div>
             )}
 
@@ -388,6 +378,12 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
                   <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">Only the selected files are migrated. Unselected files (for example config or data files a test depends on) will not be converted.</p>
                 )}
               </div>
+            )}
+            {sourceMode === 'upload' && skippedUploads.length > 0 && (
+              <p className="text-[11px] font-bold text-amber-700 flex items-start gap-1.5">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span>{skippedUploads.length} file(s) are empty or not text and will not be migrated: {skippedUploads.slice(0, 5).join(', ')}{skippedUploads.length > 5 ? ` +${skippedUploads.length - 5} more` : ''}.</span>
+              </p>
             )}
             {!isResolving && missingSourcePaths.length > 0 && sourceFiles.length > 0 && (
               <p className="text-[11px] font-bold text-amber-700 flex items-start gap-1.5">

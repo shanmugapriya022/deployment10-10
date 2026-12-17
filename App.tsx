@@ -2669,6 +2669,8 @@ const App: React.FC = () => {
   const contextualUser: User = rawContextualUser!;
 
   const mainNavItems = [
+    // Always first in the menu, for approvers only.
+    ...(isUserApprovalAdmin(user.email) ? [{ id: 'user_approvals', label: 'User Registration Approval', icon: <ShieldCheck size={20} /> }] : []),
     { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={20} /> },
     { id: 'projects', label: 'Projects', icon: <FolderKanban size={20} /> },
     ...(isSuperAdmin ? [{ id: 'rag', label: 'RAG Vector Search', icon: <Sparkles size={20} className="text-emerald-400 animate-pulse" /> }] : []),
@@ -2699,7 +2701,6 @@ const App: React.FC = () => {
     { id: 'ui_testing', label: 'UI Testing', icon: <Layout size={20} /> },
     ...(canViewReports ? [{ id: 'reports', label: 'Reports', icon: <BarChart3 size={20} /> }] : []),
     ...(isGlobalAdmin || isAdmin ? [{ id: 'user_management', label: 'Access Control', icon: <Users size={20} /> }] : []),
-    ...(isUserApprovalAdmin(user.email) ? [{ id: 'user_approvals', label: 'Registration Approvals', icon: <ShieldCheck size={20} /> }] : []),
   ];
 
   const renderContent = () => {

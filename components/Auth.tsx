@@ -14,6 +14,10 @@ import { signOut } from 'firebase/auth';
 import seededUsers from '../services/seededUsers';
 import { AutomatiqaLogo } from './AutomatiqaLogo';
 import { getWorkspaceEmailError } from '../utils/userApprovalConfig';
+import {
+  REGISTRATION_SOURCES, REGISTRATION_SOURCE_DETAIL_MAX, REGISTRATION_SOURCE_QUESTION,
+  findRegistrationSource, getRegistrationSourceError, normalizeSourceDetail
+} from '../utils/registrationSource';
 
 interface AuthProps {
   onLogin: (user: UserType) => void;
@@ -34,6 +38,9 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [companyName, setCompanyName] = useState('');
+  const [referralSource, setReferralSource] = useState('');
+  const [referralSourceDetail, setReferralSourceDetail] = useState('');
+  const selectedSource = findRegistrationSource(referralSource);
 
   const clearState = () => {
     setError('');
@@ -42,6 +49,8 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setPassword('');
     setName('');
     setCompanyName('');
+    setReferralSource('');
+    setReferralSourceDetail('');
     setShowPassword(false);
   };
 
@@ -56,12 +65,17 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     const normalizedEmail = email.trim().toLowerCase();
     if (!normalizedEmail) { setError('Email address is required.'); return; }
     if (getWorkspaceEmailError(normalizedEmail)) { setError(''); return; }
+    const sourceError = getRegistrationSourceError(referralSource, referralSourceDetail);
+    if (sourceError) { setError(sourceError); return; }
     setIsLoading(true);
     try {
       const response = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: normalizedEmail, name: name.trim(), companyName: companyName.trim() })
+        body: JSON.stringify({
+          email: normalizedEmail, name: name.trim(), companyName: companyName.trim(),
+          referralSource, referralSourceDetail: normalizeSourceDetail(referralSource, referralSourceDetail)
+        })
       });
       const result = await parseApiResponse<{ message?: string; emailDeliveryStatus?: string }>(response);
       if (!result.ok) throw new Error(result.error || 'Registration could not be completed.');
@@ -514,6 +528,38 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
                 </div>
                 {workspaceEmailError && <p id="signup-email-error" role="alert" className="text-xs font-semibold text-rose-600 pl-1">{workspaceEmailError}</p>}
               </div>
+
+              {/* How the person heard about AutomatiQA (mandatory) */}
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="signup-source" className={labelClass}>{REGISTRATION_SOURCE_QUESTION} <span className="text-rose-500" aria-hidden="true">*</span></label>
+                <select
+                  id="signup-source"
+                  name="referralSource"
+                  required
+                  value={referralSource}
+                  onChange={e => { setReferralSource(e.target.value); setReferralSourceDetail(''); setError(''); }}
+                  className={`w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm ${referralSource ? 'text-slate-700' : 'text-slate-400'}`}
+                >
+                  <option value="" disabled>Select an option</option>
+                  {REGISTRATION_SOURCES.map(option => <option key={option.id} value={option.id} className="text-slate-700">{option.label}</option>)}
+                </select>
+              </div>
+              {selectedSource?.detailLabel && (
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="signup-source-detail" className={labelClass}>{selectedSource.detailLabel} <span className="text-rose-500" aria-hidden="true">*</span></label>
+                  <input
+                    id="signup-source-detail"
+                    name="referralSourceDetail"
+                    type="text"
+                    required
+                    maxLength={REGISTRATION_SOURCE_DETAIL_MAX}
+                    value={referralSourceDetail}
+                    onChange={e => { setReferralSourceDetail(e.target.value); setError(''); }}
+                    className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-700 placeholder-slate-400 outline-none focus:ring-2 focus:ring-[#00A896]/20 focus:border-[#00A896] focus:bg-white transition-all shadow-sm"
+                    placeholder={selectedSource.detailPlaceholder}
+                  />
+                </div>
+              )}
 
               <div className="rounded-xl border border-teal-100 bg-teal-50 px-4 py-3 text-sm text-teal-800">
                 Set your password using the secure link sent to your company email after an admin approves your request.

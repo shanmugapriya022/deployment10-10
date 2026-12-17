@@ -8,6 +8,7 @@ export interface RegistrationEmailDetails {
   name: string;
   email: string;
   companyName?: string;
+  heardFrom?: string;
   requestedAt?: string;
 }
 
@@ -31,10 +32,11 @@ const button = (url: string, label: string, color = '#00a896'): string =>
 export function registrationApprovalRequestEmail(details: RegistrationEmailDetails, approveUrl: string, rejectUrl: string): EmailTemplate {
   const date = details.requestedAt || new Date().toISOString();
   const company = details.companyName || 'Not provided';
+  const heardFrom = details.heardFrom || 'Not recorded';
   return {
     subject: `AutomatiQA account approval requested: ${details.name}`,
-    text: `New AutomatiQA registration request\nName: ${details.name}\nCompany email: ${details.email}\nCompany: ${company}\nRegistration time: ${date}\n\nAn authorized admin must sign in before taking action.\nApprove: ${approveUrl}\nReject: ${rejectUrl}`,
-    html: layout('Registration approval requested', `<p>A user submitted an AutomatiQA account request.</p><p><strong>Name:</strong> ${escapeHtml(details.name)}<br/><strong>Company email:</strong> ${escapeHtml(details.email)}<br/><strong>Company:</strong> ${escapeHtml(company)}<br/><strong>Registration time:</strong> ${escapeHtml(date)}</p><p>Sign in as an authorized admin to review and confirm a decision.</p>${button(approveUrl, 'Approve Account')}${button(rejectUrl, 'Reject Account', '#b42318')}`)
+    text: `New AutomatiQA registration request\nName: ${details.name}\nCompany email: ${details.email}\nCompany: ${company}\nHeard about AutomatiQA from: ${heardFrom}\nRegistration time: ${date}\n\nAn authorized admin must sign in before taking action.\nApprove: ${approveUrl}\nReject: ${rejectUrl}`,
+    html: layout('Registration approval requested', `<p>A user submitted an AutomatiQA account request.</p><p><strong>Name:</strong> ${escapeHtml(details.name)}<br/><strong>Company email:</strong> ${escapeHtml(details.email)}<br/><strong>Company:</strong> ${escapeHtml(company)}<br/><strong>Heard about AutomatiQA from:</strong> ${escapeHtml(heardFrom)}<br/><strong>Registration time:</strong> ${escapeHtml(date)}</p><p>Sign in as an authorized admin to review and confirm a decision.</p>${button(approveUrl, 'Approve Account')}${button(rejectUrl, 'Reject Account', '#b42318')}`)
   };
 }
 
