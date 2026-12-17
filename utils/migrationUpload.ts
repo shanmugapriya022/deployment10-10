@@ -15,12 +15,26 @@ export interface UploadResult {
 }
 
 // Never part of a suite's own code.
-const ALWAYS_IGNORED = /(^|\/)(node_modules|\.git|\.svn|\.idea|\.vscode|\.gradle|__pycache__|\.venv|venv|__MACOSX|allure-results|allure-report|playwright-report|test-results|coverage)\//i;
+const ALWAYS_IGNORED = /(^|\/)(node_modules|\.git|\.svn|\.idea|\.vscode|\.gradle|__pycache__|\.venv|venv|__MACOSX|allure-results|allure-report|playwright-report|test-results|test-output|surefire-reports|coverage)\//i;
 // Usually build output, but some projects keep real scripts in these folders.
 const BUILD_OUTPUT = /(^|\/)(dist|build|target|bin|obj)\//i;
 // Generated and very large; would use up the migration size limit.
 const LOCK_FILE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock)$/i;
 const BINARY_FILE = /\.(png|jpe?g|gif|webp|bmp|ico|svg|zip|rar|7z|gz|tar|jar|war|class|pyc|exe|dll|pdb|so|pdf|docx?|xlsx?|pptx?|mp3|mp4|mov|avi|webm|woff2?|ttf|eot)$/i;
+
+/**
+ * Files a test run or the computer produced (reports, logs, results). They are
+ * listed but not selected, because they hold no test code and can be very large.
+ */
+export const isGeneratedFile = (file: MigrationFile): boolean => {
+  if (/\.(log|html?|css|map|tmp|bak|lst|iml)$|\.min\.js$|(^|\/)(testng-results|testng-failed|TEST-[^/]+)\.xml$/i.test(file.path)) return true;
+  // Cucumber and other JSON results, whatever the file is called.
+  if (/\.(json|ndjson)$/i.test(file.path)) {
+    const start = file.content.slice(0, 20_000);
+    return /"(duration|embeddings|result)"\s*:/.test(start) && /"(steps|elements|suites|stats)"\s*:/.test(start);
+  }
+  return false;
+};
 
 const cleanPath = (path: string) => String(path || '').replace(/\\/g, '/').replace(/^\.?\/+/, '');
 const baseName = (path: string) => path.split('/').pop() || path;

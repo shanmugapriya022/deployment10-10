@@ -7,14 +7,16 @@ import { AutomationScript } from '../types';
 import { runScriptMigration, MigrationResult, MigrationProgress } from '../services/scriptMigrationService';
 import {
   MigrationFile,
+  MAX_MIGRATION_SOURCE_CHARS,
   MIGRATION_LANGUAGES,
   MIGRATION_SOURCES,
   MIGRATION_TARGETS,
   isSameStack,
   languagesForTarget,
   ResolvedScriptSource,
+  totalSourceChars,
 } from '../utils/scriptMigration';
-import { detectSourceStack, expandZipEntries, readUploadEntries } from '../utils/migrationUpload';
+import { detectSourceStack, expandZipEntries, isGeneratedFile, readUploadEntries } from '../utils/migrationUpload';
 
 interface ScriptMigrationModalProps {
   isOpen: boolean;
@@ -100,17 +102,23 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   const sourceFiles: MigrationFile[] = sourceMode === 'repository' ? (resolvedSource?.files || []) : uploadedFiles;
   const missingSourcePaths = sourceMode === 'repository' ? (resolvedSource?.missingPaths || []) : [];
 
-  // Per-file selection. Every readable file is selected by default whenever
-  // the source changes; only selected files are migrated.
+  // Per-file selection. Whenever the source changes every file is selected,
+  // except uploaded reports and logs; only selected files are migrated.
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const sourceKey = sourceFiles.map(file => file.path).join('\n');
+  const generatedPaths = useMemo(() => new Set(
+    sourceMode === 'upload' ? uploadedFiles.filter(isGeneratedFile).map(file => file.path) : []
+  ), [sourceMode, uploadedFiles]);
   useEffect(() => {
-    setSelectedPaths(new Set(sourceFiles.map(file => file.path)));
+    setSelectedPaths(new Set(sourceFiles.filter(file => !generatedPaths.has(file.path)).map(file => file.path)));
     setCollapsedFolders(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
   const selectedFiles = sourceFiles.filter(file => selectedPaths.has(file.path));
+  const selectedChars = totalSourceChars(selectedFiles);
+  const isTooLarge = selectedChars > MAX_MIGRATION_SOURCE_CHARS;
+  const unselectedGenerated = Array.from(generatedPaths).filter(path => !selectedPaths.has(path)).length;
   const filesByFolder = useMemo(() => {
     const groups = new Map<string, MigrationFile[]>();
     sourceFiles.forEach(file => {
@@ -133,7 +141,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   }, [migratableScripts]);
 
   const sameStack = isSameStack({ tool: sourceTool, language: sourceLanguage }, { tool: targetTool, language: targetLanguage });
-  const canMigrate = selectedFiles.length > 0 && !sameStack && !isMigrating && !isResolving && !isReadingUpload;
+  const canMigrate = selectedFiles.length > 0 && !isTooLarge && !sameStack && !isMigrating && !isResolving && !isReadingUpload;
 
   if (!isOpen) return null;
 
@@ -364,6 +372,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
                               className="accent-violet-600 cursor-pointer" />
                             <FileCode size={12} className="text-slate-400 shrink-0" />
                             <span className="text-[11px] font-mono text-slate-700 truncate">{file.path.split('/').pop()}</span>
+                            {generatedPaths.has(file.path) && <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-bold text-slate-500 shrink-0">Report / log</span>}
                             <span className="ml-auto text-[10px] text-slate-400 shrink-0">{file.content.split('\n').length} lines</span>
                           </label>
                         ))}
@@ -374,7 +383,15 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
                 {selectedFiles.length === 0 && (
                   <p className="px-3 py-2 text-[11px] font-bold text-amber-700 bg-amber-50 border-t border-amber-200">Select at least one file to migrate.</p>
                 )}
-                {selectedFiles.length > 0 && selectedFiles.length < sourceFiles.length && (
+                {isTooLarge && (
+                  <p className="px-3 py-2 text-[11px] font-bold text-rose-700 bg-rose-50 border-t border-rose-200">
+                    Too large: {Math.round(selectedChars / 1000).toLocaleString()}K characters selected, the limit is {(MAX_MIGRATION_SOURCE_CHARS / 1000).toLocaleString()}K. Largest files: {[...selectedFiles].sort((a, b) => b.content.length - a.content.length).slice(0, 3).map(file => `${file.path.split('/').pop()} (${Math.round(file.content.length / 1000)}K)`).join(', ')}. Untick files that are not needed.
+                  </p>
+                )}
+                {unselectedGenerated > 0 && (
+                  <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">{unselectedGenerated} report or log file(s) are not selected because they contain no test code. Tick them if your tests need them.</p>
+                )}
+                {selectedFiles.length > 0 && selectedFiles.length + unselectedGenerated < sourceFiles.length && (
                   <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">Only the selected files are migrated. Unselected files (for example config or data files a test depends on) will not be converted.</p>
                 )}
               </div>

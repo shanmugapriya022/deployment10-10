@@ -5,12 +5,16 @@ import {
   MigrationPlanTest,
   MigrationStack,
   MAX_MIGRATION_SOURCE_CHARS,
+  conversionContext,
+  copyUnchangedFiles,
   findMissingTargetFiles,
   findMissingTests,
   isSameStack,
   mergeConvertedFiles,
+  mergeMigrationPlans,
   normalizePath,
   planConversionBatches,
+  planningChunks,
   totalSourceChars,
   unmappedSourceFiles,
 } from '../utils/scriptMigration';
@@ -34,6 +38,9 @@ export interface MigrationProgress {
   total: number;
 }
 
+/** Conversion requests running at the same time. */
+const PARALLEL_BATCHES = 3;
+
 /**
  * Runs a complete Script Migration in the browser: plan → batched conversion →
  * flow-preservation verification → one targeted repair pass. AI requests are
@@ -54,23 +61,50 @@ export async function runScriptMigration(options: {
     throw new Error('Source and target framework/language are the same. Choose a different target.');
   }
   if (totalSourceChars(sourceFiles) > MAX_MIGRATION_SOURCE_CHARS) {
-    throw new Error(`This suite is too large to migrate at once (over ${Math.round(MAX_MIGRATION_SOURCE_CHARS / 1000)}K characters). Migrate it in smaller folders.`);
+    throw new Error(`This suite is too large to migrate at once (over ${Math.round(MAX_MIGRATION_SOURCE_CHARS / 1000)}K characters). Untick files that are not needed, or migrate it in smaller folders.`);
   }
 
-  const base = { sourceFiles, source: options.source, target: options.target, instructions: options.instructions, skipCreditLogging: true };
+  const base = { source: options.source, target: options.target, instructions: options.instructions, skipCreditLogging: true, allSourcePaths: sourceFiles.map(file => file.path) };
   const report = (stage: string, current: number, total: number) => options.onProgress?.({ stage, current, total });
 
-  report('Analyzing source suite and planning the migration...', 0, 1);
-  const plan = await planScriptMigration(base);
+  const chunks = planningChunks(sourceFiles);
+  const plans: MigrationPlan[] = [];
+  const planPart = async (part: MigrationFile[]): Promise<void> => {
+    try {
+      const soFar = plans.length ? mergeMigrationPlans(plans) : null;
+      plans.push(await planScriptMigration({ ...base, sourceFiles: part, plannedSoFar: soFar ? { fileMap: soFar.fileMap, newFiles: soFar.newFiles } : undefined }));
+    } catch (err: any) {
+      // A part with very many tests can overflow the answer: plan it in halves.
+      if (part.length < 2 || !/unreadable/i.test(String(err?.message || ''))) throw err;
+      const middle = Math.ceil(part.length / 2);
+      await planPart(part.slice(0, middle));
+      await planPart(part.slice(middle));
+    }
+  };
+  for (let index = 0; index < chunks.length; index++) {
+    report(chunks.length === 1
+      ? 'Analyzing source suite and planning the migration...'
+      : `Analyzing a large suite (part ${index + 1} of ${chunks.length})...`, index, chunks.length);
+    await planPart(chunks[index]);
+  }
+  const plan = mergeMigrationPlans(plans);
   // Convert from what the code actually is, not only what the user declared.
   if (isSameStack(plan.detectedSource, options.target)) {
     throw new Error(`The source code is already ${plan.detectedSource.tool} (${plan.detectedSource.language}). Choose a different target.`);
   }
   base.source = plan.detectedSource;
 
-  const batches = planConversionBatches(plan, sourceFiles);
+  // Feature files and test data that need no change are copied exactly.
+  const copied = copyUnchangedFiles(plan, sourceFiles, options.target, options.instructions);
+  const copiedPaths = new Set(copied.map(file => normalizePath(file.path)));
+  const toConvert: MigrationPlan = {
+    ...plan,
+    fileMap: plan.fileMap.filter(entry => !copiedPaths.has(normalizePath(entry.targetPath))),
+    newFiles: plan.newFiles.filter(file => !copiedPaths.has(normalizePath(file.targetPath))),
+  };
+  const batches = planConversionBatches(toConvert, sourceFiles);
   const totalSteps = batches.length + 1;
-  let files: MigrationFile[] = [];
+  let files: MigrationFile[] = mergeConvertedFiles([], copied);
   const notes: string[] = [];
   const unsupported: string[] = [];
 
@@ -78,7 +112,7 @@ export async function runScriptMigration(options: {
     // One retry per batch absorbs a transient model or network failure.
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await convertScriptMigrationBatch({ ...base, plan, targetPaths, repairNotes });
+        return await convertScriptMigrationBatch({ ...base, sourceFiles: conversionContext(plan, sourceFiles, targetPaths), plan, targetPaths, repairNotes });
       } catch (err) {
         if (attempt === 1) throw err;
       }
@@ -86,35 +120,67 @@ export async function runScriptMigration(options: {
     throw new Error('Conversion failed.');
   };
 
-  for (let index = 0; index < batches.length; index++) {
-    report(`Converting files (batch ${index + 1} of ${batches.length})...`, index + 1, totalSteps);
-    const result = await convert(batches[index]);
-    files = mergeConvertedFiles(files, result.files);
-    notes.push(...result.notes);
-    unsupported.push(...result.unsupported);
-  }
+  // Runs a few batches at a time. One failed batch does not lose the others:
+  // its files are missing afterwards, so the repair pass requests them again.
+  const runBatches = async (list: string[][], label: string, notesFor?: (targetPaths: string[]) => string) => {
+    let next = 0;
+    let finished = 0;
+    let failed = 0;
+    let failedInARow = 0;
+    let lastError: unknown = null;
+    const worker = async () => {
+      while (next < list.length && failedInARow < PARALLEL_BATCHES) {
+        const targetPaths = list[next++];
+        try {
+          const result = await convert(targetPaths, notesFor?.(targetPaths));
+          failedInARow = 0;
+          files = mergeConvertedFiles(files, result.files);
+          notes.push(...result.notes);
+          unsupported.push(...result.unsupported);
+        } catch (err) {
+          failed++;
+          failedInARow++;
+          lastError = err;
+          console.warn('[ScriptMigration] Batch notice:', err);
+        }
+        finished++;
+        report(`${label} (${finished} of ${list.length} parts done)...`, finished, totalSteps);
+      }
+    };
+    report(`${label} (0 of ${list.length} parts done)...`, 0, totalSteps);
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_BATCHES, list.length) }, worker));
+    return { failed, stopped: failedInARow >= PARALLEL_BATCHES, lastError };
+  };
+
+  const firstPass = await runBatches(batches, 'Converting files');
+  // Failures in a row mean the AI service is unavailable: stop before charging.
+  if (firstPass.stopped || (batches.length > 0 && firstPass.failed === batches.length)) throw firstPass.lastError;
 
   // Verify that every original test and planned file exists; repair gaps once.
-  let missingTests = findMissingTests(plan, files);
+  const lostTests = () => findMissingTests(plan, files).filter(test => !copiedPaths.has(normalizePath(test.targetPath)));
+  let missingTests = lostTests();
   let missingFiles = findMissingTargetFiles(plan, files);
   if (missingTests.length > 0 || missingFiles.length > 0) {
-    report('Verifying test flow and repairing gaps...', totalSteps, totalSteps);
     const repairTargets = Array.from(new Set([...missingTests.map(test => test.targetPath), ...missingFiles]));
-    const repairNotes = [
-      missingTests.length
-        ? `These source tests are missing from the migrated files and must be present with exactly these names (return each affected file COMPLETE, keeping the tests already converted): ${missingTests.map(test => `"${test.targetTestName}" in ${test.targetPath} (source: "${test.sourceTitle}" in ${test.sourcePath})`).join('; ')}.`
-        : '',
-      missingFiles.length ? `These planned files were not produced: ${missingFiles.join(', ')}.` : '',
-    ].filter(Boolean).join('\n');
-    try {
-      const repaired = await convert(repairTargets, repairNotes);
-      files = mergeConvertedFiles(files, repaired.files);
-      notes.push(...repaired.notes);
-      unsupported.push(...repaired.unsupported);
-    } catch (repairErr) {
-      console.warn('[ScriptMigration] Repair pass notice:', repairErr);
-    }
-    missingTests = findMissingTests(plan, files);
+    const repairPaths = new Set(repairTargets.map(normalizePath));
+    const repairBatches = planConversionBatches({
+      ...plan,
+      fileMap: plan.fileMap.filter(entry => repairPaths.has(normalizePath(entry.targetPath))),
+      newFiles: repairTargets.map(targetPath => ({ targetPath, purpose: '' })),
+    }, sourceFiles);
+    const repairNotesFor = (targetPaths: string[]) => {
+      const wanted = new Set(targetPaths.map(normalizePath));
+      const tests = missingTests.filter(test => wanted.has(normalizePath(test.targetPath)));
+      const absent = missingFiles.filter(path => wanted.has(normalizePath(path)));
+      return [
+        tests.length
+          ? `These source tests are missing from the migrated files and must be present with exactly these names (return each affected file COMPLETE, keeping the tests already converted): ${tests.map(test => `"${test.targetTestName}" in ${test.targetPath} (source: "${test.sourceTitle}" in ${test.sourcePath})`).join('; ')}.`
+          : '',
+        absent.length ? `These planned files were not produced: ${absent.join(', ')}.` : '',
+      ].filter(Boolean).join('\n');
+    };
+    await runBatches(repairBatches, 'Verifying test flow and repairing gaps', repairNotesFor);
+    missingTests = lostTests();
     missingFiles = findMissingTargetFiles(plan, files);
   }
 
