@@ -20,6 +20,8 @@ import {
   fillMissingCode,
   isHollowPayload,
   hasRealCode,
+  keepStoredCode,
+  mayBeShortened,
 } from '../utils/scriptPayload';
 import { flowHasRichSteps, stepsForPayload } from '../utils/flowPayload';
 
@@ -54,7 +56,7 @@ export const saveAutomationScriptPayloads = async (
     if (!storedPayloads) {
       storedPayloads = await getDocs(ref)
         .then(snapshot => assemblePayloads(snapshot.docs.map(d => d.data() as any)))
-        .catch(() => new Map<string, ScriptPayload>());
+        .catch(() => null);
     }
     return storedPayloads;
   };
@@ -72,11 +74,20 @@ export const saveAutomationScriptPayloads = async (
     // A copy whose files lost their code (compact project copy) must not
     // erase stored code: keep the stored code for those files.
     let payload = incoming;
+    const contentIncomplete = Boolean((script as any).contentIncomplete);
+    const shortened = mayBeShortened(incoming, contentIncomplete);
     const missingCode = !hasRealCode(incoming.content) ||
       (incoming.files || []).some(file => file?.path && !String(file.content ?? '').trim());
-    if (missingCode) {
-      const stored = (await loadStored()).get(String(script.id));
-      payload = fillMissingCode(incoming, stored);
+    if (missingCode || shortened) {
+      const storedAll = await loadStored();
+      if (!storedAll) {
+        // The stored code could not be read, so it must not be replaced by a
+        // copy that may be incomplete. The next save tries again.
+        writtenSignatures.delete(cacheKey);
+        continue;
+      }
+      const stored = storedAll.get(String(script.id));
+      payload = keepStoredCode(fillMissingCode(incoming, stored), stored, contentIncomplete);
       if (isHollowPayload(payload)) continue;
       if (stored && payloadSignature(stored) === payloadSignature(payload)) continue;
     }
