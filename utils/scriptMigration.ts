@@ -35,9 +35,14 @@ export const MIGRATION_SOURCES: string[] = [
 export const MIGRATION_LANGUAGES = ['TypeScript', 'JavaScript', 'Python', 'Java', 'C#'];
 
 /** Hard limit on the source suite sent for migration (characters). */
-export const MAX_MIGRATION_SOURCE_CHARS = 600_000;
+export const MAX_MIGRATION_SOURCE_CHARS = 3_000_000;
 /** Approximate source characters converted per AI request (keeps each response bounded). */
 export const MIGRATION_BATCH_CHARS = 20_000;
+/** Largest part of a suite planned in one AI request; bigger suites are planned in parts. */
+export const PLAN_CHUNK_CHARS = 120_000;
+export const PLAN_CHUNK_FILES = 30;
+/** Source context sent with each conversion request. */
+export const CONVERSION_CONTEXT_CHARS = 150_000;
 
 export const isSameStack = (a: MigrationStack, b: MigrationStack): boolean =>
   a.tool.trim().toLowerCase() === b.tool.trim().toLowerCase() &&
@@ -161,6 +166,109 @@ export const planConversionBatches = (
   });
   if (current.length > 0) batches.push(current);
   return batches;
+};
+
+/** Splits a suite into parts small enough to plan in one AI request each. */
+export const planningChunks = (
+  sourceFiles: MigrationFile[],
+  maxChars: number = PLAN_CHUNK_CHARS,
+  maxFiles: number = PLAN_CHUNK_FILES
+): MigrationFile[][] => {
+  const chunks: MigrationFile[][] = [];
+  let current: MigrationFile[] = [];
+  let size = 0;
+  sourceFiles.forEach(file => {
+    if (current.length > 0 && (size + file.content.length > maxChars || current.length >= maxFiles)) {
+      chunks.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push(file);
+    size += file.content.length;
+  });
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+};
+
+/** Joins the plans of a suite's parts into one plan, without duplicate entries. */
+export const mergeMigrationPlans = (plans: MigrationPlan[]): MigrationPlan => {
+  if (plans.length === 1) return plans[0];
+  const uniqueBy = <T,>(items: T[], key: (item: T) => string): T[] =>
+    Array.from(new Map(items.map(item => [key(item), item] as const).reverse()).values()).reverse();
+  // The stack found in most tests is the suite's stack (a part may hold only data files).
+  const votes = new Map<string, { stack: MigrationStack; count: number }>();
+  plans.forEach(plan => {
+    const key = `${plan.detectedSource.tool}|${plan.detectedSource.language}`.toLowerCase();
+    const vote = votes.get(key) || { stack: plan.detectedSource, count: 0 };
+    vote.count += 1 + plan.tests.length;
+    votes.set(key, vote);
+  });
+  const fileMap = uniqueBy(plans.flatMap(plan => plan.fileMap), entry => normalizePath(entry.sourcePath));
+  const mappedTargets = new Set(fileMap.map(entry => normalizePath(entry.targetPath)));
+  return {
+    detectedSource: Array.from(votes.values()).sort((a, b) => b.count - a.count)[0].stack,
+    summary: plans[0].summary,
+    fileMap,
+    newFiles: uniqueBy(plans.flatMap(plan => plan.newFiles), file => normalizePath(file.targetPath))
+      .filter(file => !mappedTargets.has(normalizePath(file.targetPath))),
+    tests: uniqueBy(plans.flatMap(plan => plan.tests), test => [normalizePath(test.sourcePath), test.sourceTitle, test.targetTestName].join('|')),
+    apiMappings: Array.from(new Set(plans.flatMap(plan => plan.apiMappings))).slice(0, 80),
+    risks: Array.from(new Set(plans.flatMap(plan => plan.risks))).slice(0, 80),
+  };
+};
+
+/**
+ * Source files one conversion request needs: the whole suite when it is small;
+ * otherwise the files being converted plus the files they refer to by name
+ * (page objects, helpers), so method names stay consistent across requests.
+ */
+export const conversionContext = (
+  plan: MigrationPlan,
+  sourceFiles: MigrationFile[],
+  targetPaths: string[],
+  maxChars: number = CONVERSION_CONTEXT_CHARS
+): MigrationFile[] => {
+  if (totalSourceChars(sourceFiles) <= maxChars) return sourceFiles;
+  const targets = new Set(targetPaths.map(normalizePath));
+  const wanted = new Set(plan.fileMap.filter(entry => targets.has(normalizePath(entry.targetPath))).map(entry => normalizePath(entry.sourcePath)));
+  const context = sourceFiles.filter(file => wanted.has(normalizePath(file.path)));
+  const words = new Set(context.flatMap(file => file.content.match(/[A-Za-z_][\w-]*/g) || []));
+  let size = totalSourceChars(context);
+  sourceFiles.forEach(file => {
+    if (wanted.has(normalizePath(file.path))) return;
+    const name = (file.path.split('/').pop() || '').replace(/\..*$/, '');
+    if (name.length < 3 || !words.has(name) || size + file.content.length > maxChars) return;
+    context.push(file);
+    size += file.content.length;
+  });
+  return context;
+};
+
+/**
+ * Files whose content is already right for the target: Gherkin features when
+ * both sides are BDD, and test data. They are copied exactly, never rewritten.
+ */
+export const copyUnchangedFiles = (
+  plan: MigrationPlan,
+  sourceFiles: MigrationFile[],
+  target: MigrationStack,
+  instructions?: string
+): MigrationFile[] => {
+  if (instructions?.trim()) return [];
+  const isBdd = (stack: MigrationStack) => /bdd|cucumber/i.test(stack.tool);
+  const extension = (path: string) => (path.split('.').pop() || '').toLowerCase();
+  const sources = new Map(sourceFiles.map(file => [normalizePath(file.path), file]));
+  const uses = new Map<string, number>();
+  plan.fileMap.forEach(entry => uses.set(normalizePath(entry.targetPath), (uses.get(normalizePath(entry.targetPath)) || 0) + 1));
+  const hasFeatures = sourceFiles.some(file => extension(file.path) === 'feature');
+  return plan.fileMap.flatMap(entry => {
+    const source = sources.get(normalizePath(entry.sourcePath));
+    const ext = extension(entry.sourcePath);
+    if (!source || ext !== extension(entry.targetPath) || uses.get(normalizePath(entry.targetPath)) !== 1) return [];
+    const unchanged = (ext === 'feature' && hasFeatures && isBdd(target)) || ['csv', 'tsv', 'sql'].includes(ext) ||
+      (['json', 'txt', 'xml', 'yml', 'yaml'].includes(ext) && /data|fixture/i.test(entry.role || ''));
+    return unchanged ? [{ path: entry.targetPath, content: source.content }] : [];
+  });
 };
 
 /** Merges converted files; later results replace earlier ones for the same path. */

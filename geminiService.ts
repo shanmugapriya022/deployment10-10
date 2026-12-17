@@ -6063,6 +6063,8 @@ interface ScriptMigrationRequest {
   target: MigrationStack;
   instructions?: string;
   skipCreditLogging?: boolean;
+  /** Every path of the suite, when sourceFiles holds only a part of a large one. */
+  allSourcePaths?: string[];
 }
 
 const formatSourceFilesForPrompt = (files: MigrationFile[]): string =>
@@ -6084,16 +6086,20 @@ const parseJsonObjectResponse = (rawText: string): any => {
  * Step 1 of Script Migration: inventory the source suite and plan the target
  * layout, including every individual test and the exact name it must keep.
  */
-export const planScriptMigration = async (request: ScriptMigrationRequest): Promise<MigrationPlan> => {
+export const planScriptMigration = async (request: ScriptMigrationRequest & { plannedSoFar?: Pick<MigrationPlan, 'fileMap' | 'newFiles'> }): Promise<MigrationPlan> => {
   if (isBrowser) return clientProxy('planScriptMigration', [request]);
-  const { sourceFiles, source, target, instructions } = request;
+  const { sourceFiles, source, target, instructions, allSourcePaths, plannedSoFar } = request;
+  const isPart = (allSourcePaths?.length || 0) > sourceFiles.length;
   if (!Array.isArray(sourceFiles) || sourceFiles.length === 0) throw new Error('No source files were provided for migration.');
 
   const prompt = `You are a principal test automation architect. Plan the migration of an existing automation suite from ${source.tool} (${source.language}) to ${target.tool} (${target.language}).
 The migrated suite must keep the ORIGINAL FUNCTIONALITY AND TEST FLOW: the same tests, in the same order, with the same steps, test data, assertions and setup/teardown behaviour.
 
 ${instructions?.trim() ? `USER MIGRATION INSTRUCTIONS (binding where they do not break the original flow):\n${instructions.trim()}\n` : ''}
-SOURCE SUITE (${sourceFiles.length} file(s)):
+${isPart ? `This is a LARGE suite planned in parts. Plan ONLY the files given below; the other files are planned separately.
+ALL FILES OF THE SUITE: ${allSourcePaths!.join(', ')}
+ALREADY PLANNED (follow the same folder layout and naming, never reuse these target paths, never repeat these new files): ${JSON.stringify(plannedSoFar || { fileMap: [], newFiles: [] })}
+` : ''}SOURCE SUITE${isPart ? ' - THIS PART' : ''} (${sourceFiles.length} file(s)):
 ${formatSourceFilesForPrompt(sourceFiles)}
 
 Return a JSON migration plan:
@@ -6128,8 +6134,8 @@ Return a JSON migration plan:
       contents: attempt === 0
         ? prompt
         : `${prompt}\n\nIMPORTANT: your previous answer was not valid JSON. Return only valid JSON matching the schema; escape every double quote and backslash inside string values.`,
-      config: { temperature: 0, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema }
-    }));
+      config: { temperature: 0, maxOutputTokens: 32768, responseMimeType: 'application/json', responseSchema }
+    }), 2, SCRIPT_MODEL_CALL_TIMEOUT_MS);
     let parsedPlan: any;
     try {
       parsedPlan = parseJsonObjectResponse(result?.text || '');
@@ -6159,21 +6165,22 @@ export const convertScriptMigrationBatch = async (
   }
 ): Promise<{ files: MigrationFile[]; notes: string[]; unsupported: string[] }> => {
   if (isBrowser) return clientProxy('convertScriptMigrationBatch', [request]);
-  const { sourceFiles, source, target, instructions, plan, targetPaths, repairNotes } = request;
+  const { sourceFiles, source, target, instructions, plan, targetPaths, repairNotes, allSourcePaths } = request;
+  const isPart = (allSourcePaths?.length || 0) > sourceFiles.length;
 
   const batchTargets = new Set(targetPaths.map(normalizeMigrationPath));
   const batchSources = plan.fileMap.filter(entry => batchTargets.has(normalizeMigrationPath(entry.targetPath))).map(entry => normalizeMigrationPath(entry.sourcePath));
-  const includeAllSources = totalSourceChars(sourceFiles) <= 150_000;
-  const contextSources = includeAllSources
+  const includeAllSources = !isPart && totalSourceChars(sourceFiles) <= 150_000;
+  const contextSources = includeAllSources || isPart
     ? sourceFiles
     : sourceFiles.filter(file => batchSources.includes(normalizeMigrationPath(file.path)));
 
   const prompt = `You are a principal test automation engineer converting an automation suite from ${source.tool} (${source.language}) to ${target.tool} (${target.language}).
 
 MIGRATION PLAN (binding; use these exact target paths so imports between files resolve):
-${JSON.stringify({ fileMap: plan.fileMap, newFiles: plan.newFiles, tests: plan.tests, apiMappings: plan.apiMappings, risks: plan.risks })}
+${JSON.stringify({ fileMap: plan.fileMap, newFiles: plan.newFiles, tests: isPart ? plan.tests.filter(test => batchTargets.has(normalizeMigrationPath(test.targetPath))) : plan.tests, apiMappings: plan.apiMappings, risks: plan.risks })}
 
-${includeAllSources ? 'COMPLETE SOURCE SUITE' : `SOURCE FILES FOR THIS BATCH (full suite manifest: ${sourceFiles.map(file => file.path).join(', ')})`}:
+${includeAllSources ? 'COMPLETE SOURCE SUITE' : `SOURCE FILES FOR THIS BATCH AND THE FILES THEY USE (full suite manifest: ${(allSourcePaths || sourceFiles.map(file => file.path)).join(', ')})`}:
 ${formatSourceFilesForPrompt(contextSources)}
 
 ${instructions?.trim() ? `USER MIGRATION INSTRUCTIONS (binding where they do not break the original flow):\n${instructions.trim()}\n` : ''}${repairNotes ? `CORRECTION REQUIRED:\n${repairNotes}\n` : ''}
