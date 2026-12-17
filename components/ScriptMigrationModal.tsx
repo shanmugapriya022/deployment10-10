@@ -106,6 +106,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   // except uploaded reports and logs; only selected files are migrated.
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
+  const [showGenerated, setShowGenerated] = useState(false);
   const sourceKey = sourceFiles.map(file => file.path).join('\n');
   const generatedPaths = useMemo(() => new Set(
     sourceMode === 'upload' ? uploadedFiles.filter(isGeneratedFile).map(file => file.path) : []
@@ -113,15 +114,19 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
   useEffect(() => {
     setSelectedPaths(new Set(sourceFiles.filter(file => !generatedPaths.has(file.path)).map(file => file.path)));
     setCollapsedFolders(new Set());
+    setShowGenerated(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
   const selectedFiles = sourceFiles.filter(file => selectedPaths.has(file.path));
   const selectedChars = totalSourceChars(selectedFiles);
   const isTooLarge = selectedChars > MAX_MIGRATION_SOURCE_CHARS;
-  const unselectedGenerated = Array.from(generatedPaths).filter(path => !selectedPaths.has(path)).length;
+  const scriptFiles = sourceFiles.filter(file => !generatedPaths.has(file.path));
+  const generatedFiles = sourceFiles.filter(file => generatedPaths.has(file.path));
+  const selectedScriptCount = scriptFiles.filter(file => selectedPaths.has(file.path)).length;
+  const selectedGeneratedCount = selectedFiles.length - selectedScriptCount;
   const filesByFolder = useMemo(() => {
     const groups = new Map<string, MigrationFile[]>();
-    sourceFiles.forEach(file => {
+    sourceFiles.filter(file => !generatedPaths.has(file.path)).forEach(file => {
       const slash = file.path.lastIndexOf('/');
       const folder = slash > 0 ? file.path.slice(0, slash) : '';
       groups.set(folder, [...(groups.get(folder) || []), file]);
@@ -316,11 +321,11 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <div className="flex items-center justify-between px-3 py-2 bg-slate-50 border-b border-slate-200">
                   <span className="text-[11px] font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-                    <FileCode size={12} /> Files to migrate — {selectedFiles.length} of {sourceFiles.length} selected
+                    <FileCode size={12} /> Files to migrate — {selectedScriptCount} of {scriptFiles.length} selected
                   </span>
                   <div className="flex items-center gap-3 text-[11px] font-bold">
                     <button type="button" disabled={isMigrating}
-                      onClick={() => { setSelectedPaths(new Set(sourceFiles.map(file => file.path))); resetResult(); }}
+                      onClick={() => { setSelectedPaths(new Set(scriptFiles.map(file => file.path))); resetResult(); }}
                       className="text-violet-700 hover:text-violet-900 cursor-pointer disabled:opacity-50">Select all</button>
                     <button type="button" disabled={isMigrating}
                       onClick={() => { setSelectedPaths(new Set()); resetResult(); }}
@@ -372,7 +377,6 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
                               className="accent-violet-600 cursor-pointer" />
                             <FileCode size={12} className="text-slate-400 shrink-0" />
                             <span className="text-[11px] font-mono text-slate-700 truncate">{file.path.split('/').pop()}</span>
-                            {generatedPaths.has(file.path) && <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-bold text-slate-500 shrink-0">Report / log</span>}
                             <span className="ml-auto text-[10px] text-slate-400 shrink-0">{file.content.split('\n').length} lines</span>
                           </label>
                         ))}
@@ -388,10 +392,38 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
                     Too large: {Math.round(selectedChars / 1000).toLocaleString()}K characters selected, the limit is {(MAX_MIGRATION_SOURCE_CHARS / 1000).toLocaleString()}K. Largest files: {[...selectedFiles].sort((a, b) => b.content.length - a.content.length).slice(0, 3).map(file => `${file.path.split('/').pop()} (${Math.round(file.content.length / 1000)}K)`).join(', ')}. Untick files that are not needed.
                   </p>
                 )}
-                {unselectedGenerated > 0 && (
-                  <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">{unselectedGenerated} report or log file(s) are not selected because they contain no test code. Tick them if your tests need them.</p>
+                {generatedFiles.length > 0 && (
+                  <div className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">
+                    <div className="flex items-center justify-between gap-3">
+                      <span>{selectedGeneratedCount > 0
+                        ? `${selectedGeneratedCount} of ${generatedFiles.length} report or log file(s) added.`
+                        : `${generatedFiles.length} report or log file(s) left out. They contain no test code.`}</span>
+                      <button type="button" aria-expanded={showGenerated} onClick={() => setShowGenerated(value => !value)}
+                        className="font-bold text-violet-700 hover:text-violet-900 cursor-pointer shrink-0">{showGenerated ? 'Hide' : 'Show'}</button>
+                    </div>
+                    {showGenerated && (
+                      <div className="mt-2 max-h-32 overflow-y-auto">
+                        {generatedFiles.map(file => (
+                          <label key={file.path} className="flex items-center gap-2 py-1 cursor-pointer">
+                            <input type="checkbox" checked={selectedPaths.has(file.path)} disabled={isMigrating}
+                              onChange={() => {
+                                setSelectedPaths(previous => {
+                                  const next = new Set(previous);
+                                  next.has(file.path) ? next.delete(file.path) : next.add(file.path);
+                                  return next;
+                                });
+                                resetResult();
+                              }}
+                              className="accent-violet-600 cursor-pointer" />
+                            <span className="font-mono text-slate-700 truncate">{file.path}</span>
+                            <span className="ml-auto text-[10px] text-slate-400 shrink-0">{Math.max(1, Math.round(file.content.length / 1000)).toLocaleString()}K</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
-                {selectedFiles.length > 0 && selectedFiles.length + unselectedGenerated < sourceFiles.length && (
+                {selectedScriptCount > 0 && selectedScriptCount < scriptFiles.length && (
                   <p className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">Only the selected files are migrated. Unselected files (for example config or data files a test depends on) will not be converted.</p>
                 )}
               </div>
