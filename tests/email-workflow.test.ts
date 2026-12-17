@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   DEFAULT_COMPANY_EMAIL_DOMAINS,
   DEFAULT_USER_APPROVAL_ADMINS,
+  LOGIN_NOTIFICATION_RECIPIENTS,
   isCorporateEmailAddress,
   isUserApprovalAdmin
 } from '../utils/userApprovalConfig.ts';
@@ -40,6 +42,13 @@ test('every listed approver can open the approvals page, and nobody else can', (
   }
   assert.equal(isUserApprovalAdmin('someone.else@company.com'), false);
   assert.equal(isUserApprovalAdmin(''), false);
+});
+
+test('sign-in emails go to two people only, approval requests to every approver', () => {
+  assert.deepEqual(LOGIN_NOTIFICATION_RECIPIENTS.map(email => email.split('@')[0]), ['sowbarnya', 'shanmugapriya']);
+  const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  assert.match(server, /adminLoginNotificationEmail\([^;]+;\s+await sendAutomatiqaEmail\(\{ to: LOGIN_NOTIFICATION_RECIPIENTS,/);
+  assert.match(server, /registrationApprovalRequestEmail\([^;]+;\s+await sendAutomatiqaEmail\(\{ to: approvalAdminEmails,/);
 });
 
 test('email templates provide distinct subjects, dynamic content, HTML and text alternatives', () => {

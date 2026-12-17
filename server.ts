@@ -46,7 +46,7 @@ import { OAuth2Client } from "google-auth-library";
 import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./services/backupReplicationService";
 import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
 import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
-import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
+import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, LOGIN_NOTIFICATION_RECIPIENTS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
 import { formatRegistrationSource, getRegistrationSourceError, normalizeSourceDetail } from "./utils/registrationSource";
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import { fetchFigmaPreview, isFigmaUrl } from "./utils/figmaPreview";
@@ -9264,7 +9264,7 @@ async function startServer() {
       const timestamp = new Date().toISOString();
       const profile = profileSnap.data() || {};
       const template = adminLoginNotificationEmail(String(profile.name || email.split('@')[0]), email, timestamp);
-      await sendAutomatiqaEmail({ to: approvalAdminEmails, ...template });
+      await sendAutomatiqaEmail({ to: LOGIN_NOTIFICATION_RECIPIENTS, ...template });
       loginNoticeLastSentAt.set(email, now);
       return res.json({ success: true });
     } catch (error: any) {
