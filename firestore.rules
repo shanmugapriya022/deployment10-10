@@ -65,6 +65,19 @@ service cloud.firestore {
       }
     }
 
+    // Per-project feature switches and their audit log. Only the server writes
+    // them (Super Admin, checked server-side), so browsers cannot turn a
+    // switched-off feature back on.
+    match /project_features/{projectId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    match /project_feature_audit/{entryId} {
+      allow read: if isSuperAdmin();
+      allow create, update, delete: if false;
+    }
+
     // Environment-specific project deletion markers are written only by the
     // authenticated server API. Clients need read access to filter the shared
     // project list for their deployment; deletion audit events are admin-only.

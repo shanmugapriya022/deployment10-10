@@ -52,6 +52,8 @@ interface DashboardProps {
   user: UserType;
   projects: Project[];
   activeProject?: Project;
+  /** Metrics for features switched off in the open project. */
+  hiddenQualityTypes?: string[];
 }
 
 type QualityType = 
@@ -62,11 +64,17 @@ type QualityType =
   | 'API Testing Execution' 
   | 'Performance Testing Execution';
 
-const Dashboard: React.FC<DashboardProps> = ({ user, projects, activeProject }) => {
+const Dashboard: React.FC<DashboardProps> = ({ user, projects, activeProject, hiddenQualityTypes = [] }) => {
   const [qualityType, setQualityType] = useState<QualityType>('AI Scenarios');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(
     activeProject?.id || 'all'
   );
+  // Only while the dashboard shows the open project; "All Projects" keeps every metric.
+  const hiddenTypes = selectedWorkspaceId === activeProject?.id ? hiddenQualityTypes : [];
+  const hiddenKey = hiddenTypes.join('|');
+  useEffect(() => {
+    if (hiddenTypes.includes(qualityType)) setQualityType('AI Scenarios');
+  }, [hiddenKey, qualityType]);
   const [realTimeLogs, setRealTimeLogs] = useState<ActivityLog[]>([]);
   const [fallbackTrigger, setFallbackTrigger] = useState(0);
 
@@ -432,9 +440,9 @@ const Dashboard: React.FC<DashboardProps> = ({ user, projects, activeProject }) 
                 <option value="AI Scenarios">AI Scenarios</option>
                 <option value="AI Test Cases">AI Test Cases</option>
                 <option value="Manual Test Case Execution">Functional Test Case Execution</option>
-                <option value="Automation Test Script Execution">Automation Test Script Execution</option>
-                <option value="API Testing Execution">API Testing Execution</option>
-                <option value="Performance Testing Execution">Performance Testing Execution</option>
+                {!hiddenTypes.includes('Automation Test Script Execution') && <option value="Automation Test Script Execution">Automation Test Script Execution</option>}
+                {!hiddenTypes.includes('API Testing Execution') && <option value="API Testing Execution">API Testing Execution</option>}
+                {!hiddenTypes.includes('Performance Testing Execution') && <option value="Performance Testing Execution">Performance Testing Execution</option>}
               </select>
               <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#009B87] pointer-events-none" size={16} />
             </div>

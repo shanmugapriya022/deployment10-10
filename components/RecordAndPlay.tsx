@@ -162,6 +162,8 @@ interface RecordAndPlayProps {
   isFullScreen?: boolean;
   onToggleFullScreen?: () => void;
   initialPlatform?: 'web' | 'mobile';
+  /** Platforms switched on for this project; the others are hidden. All when left out. */
+  allowedPlatforms?: ReadonlyArray<'web' | 'mobile'>;
 }
 
 interface PlaybackDataRun {
@@ -435,7 +437,9 @@ const PLAYBACK_BROWSER_OPTIONS: PlaybackBrowserOption[] = [
 // Origin of the embedded Mobile App recorder (see the mobile-apk-live-frame iframe).
 const MOBILE_APP_ORIGIN = 'https://automatiqa-mobile-410621921692.asia-south1.run.app';
 
-const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdateProject, isFullScreen, onToggleFullScreen, initialPlatform = 'web' }) => {
+const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdateProject, isFullScreen, onToggleFullScreen, initialPlatform = 'web', allowedPlatforms }) => {
+  const canUseWeb = !allowedPlatforms || allowedPlatforms.includes('web');
+  const canUseMobile = !allowedPlatforms || allowedPlatforms.includes('mobile');
   const projectRef = useRef(project);
   projectRef.current = project;
   const isProjectSwitchRef = useRef(true);
@@ -488,6 +492,11 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
       setPlatform(initialPlatform);
     }
   }, [initialPlatform]);
+  // Never stay on a platform switched off for this project.
+  useEffect(() => {
+    if (platform === 'web' && !canUseWeb && canUseMobile) setPlatform('mobile');
+    if (platform === 'mobile' && !canUseMobile && canUseWeb) setPlatform('web');
+  }, [platform, canUseWeb, canUseMobile]);
   const [selectedFolder, setSelectedFolder] = useState('');
   const [isApproved, setIsApproved] = useState(false);
   const [selectedTool, setSelectedTool] = useState<AutomationTool>('Playwright');
@@ -1839,10 +1848,12 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
                 if (trimmed.startsWith('data:')) {
                   try {
                     const eventData = JSON.parse(trimmed.slice(5).trim());
-                    if (eventData.type === 'engine_start' || eventData.type === 'session_ready') {
+                    if (eventData.type === 'engine_start') {
+                      // The server got the request; the browser and first page are still loading.
+                    } else if (eventData.type === 'session_ready') {
                       clearTimeout(prepTimer);
                       setIsPreparingPlayback(false);
-                      if (eventData.type === 'session_ready' && eventData.initialUrl) setPlaybackActiveUrl(eventData.initialUrl);
+                      if (eventData.initialUrl) setPlaybackActiveUrl(eventData.initialUrl);
                     } else if (
                       eventData.type === 'repeat_boundary' &&
                       dataRun?.rowIndex === 0 &&
@@ -6407,7 +6418,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
             <div>
               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">Target Platform</label>
               <div className="grid grid-cols-2 p-1.5 bg-slate-100 rounded-2xl gap-1">
-                <button 
+                {canUseWeb && <button 
                   type="button"
                   onClick={() => setPlatform('web')}
                   className={`py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer ${
@@ -6415,8 +6426,8 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                   }`}
                 >
                   <Globe size={14} /> Web Application
-                </button>
-                <button 
+                </button>}
+                {canUseMobile && <button
                   type="button"
                   onClick={() => setPlatform('mobile')}
                   className={`py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer ${
@@ -6424,7 +6435,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                   }`}
                 >
                   <Smartphone size={14} /> Mobile Application
-                </button>
+                </button>}
               </div>
             </div>
 
@@ -6579,7 +6590,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
           <div>
             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">Target Platform</label>
             <div className="grid grid-cols-2 p-1.5 bg-slate-100 rounded-2xl gap-1">
-              <button 
+              {canUseWeb && <button 
                 type="button"
                 onClick={() => setPlatform('web')}
                 className={`py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer ${
@@ -6587,8 +6598,8 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                 }`}
               >
                 <Globe size={14} /> Web Application
-              </button>
-              <button 
+              </button>}
+              {canUseMobile && <button
                 type="button"
                 onClick={() => setPlatform('mobile')}
                 className={`py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer ${
@@ -6596,7 +6607,7 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                 }`}
               >
                 <Smartphone size={14} /> Mobile Application
-              </button>
+              </button>}
             </div>
           </div>
 
@@ -9370,13 +9381,13 @@ ${currentSteps.map(step => formatStepToScript(step, 'web')).join('\n')}
                 <div>
                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-2 mb-2 block">Platform</label>
                   <div className="flex p-1 bg-slate-100 rounded-2xl">
-                    <button 
+                    {canUseWeb && <button 
                       onClick={() => setPlatform('web')}
                       className={`flex-1 py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 ${platform === 'web' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}
                     >
                       <Globe size={16} /> Web
-                    </button>
-                    <button 
+                    </button>}
+                    <button
                       type="button"
                       disabled
                       onClick={() => toast.error('Mobile App recording option is currently disabled.')}
