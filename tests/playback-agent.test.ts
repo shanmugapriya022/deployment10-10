@@ -47,5 +47,7 @@ test('only AutomatiQA pages can use the playback agent', async () => {
 
 test('an old or foreign program on the agent port is recognised', () => {
   assert.equal(readPlaybackAgentState({ name: 'automatiqa-playback-agent', version: 0 }), 'outdated');
+  // Agents from before the checkbox fix must be replaced.
+  assert.equal(readPlaybackAgentState({ name: 'automatiqa-playback-agent', version: 1 }), 'outdated');
   assert.equal(readPlaybackAgentState({ status: 'ready' }), 'not_found');
 });
