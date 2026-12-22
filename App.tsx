@@ -110,6 +110,12 @@ import { APP_ENVIRONMENT, IS_LOCAL_DEVELOPMENT } from './utils/appEnvironment';
 import { filterProjectsForEnvironment, getDeletedProjectIdsForEnvironment, getHiddenItemIdsForEnvironment, hideDeletedItems, keepHiddenItems, findRecreatedFolderIds, listHiddenItems } from './utils/projectEnvironmentVisibility';
 import { getAllHiddenItems, getHiddenItemIds, setSavedHiddenItems, subscribeHiddenItems } from './utils/hiddenItemStore';
 import { DeletedItemsPanel } from './components/DeletedItemsPanel';
+import { FeatureDisabledPage } from './components/FeatureDisabledPage';
+import { PROJECT_FEATURES_EVENT, getCachedProjectFeatures, installProjectHeaderOnApiCalls, loadProjectFeatures, setActiveProjectForApi, type ProjectFeatureState } from './services/projectFeaturesClient';
+import { ProjectFeatureMap, isProjectFeatureEnabled, isTabAllowed } from './utils/projectFeatures';
+
+// The server blocks switched-off features per project; it reads the project from this header.
+installProjectHeaderOnApiCalls();
 
 type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
 
@@ -1656,6 +1662,28 @@ const App: React.FC = () => {
     [sharedActiveProject, environmentHiddenItems]
   );
 
+  // Feature choices for the open project. Null until loaded or when they could
+  // not be loaded: then every feature shows, as before this setting existed.
+  const activeProjectId = activeProject?.id || '';
+  const [projectFeatures, setProjectFeatures] = useState<ProjectFeatureMap | null>(null);
+  useEffect(() => {
+    setActiveProjectForApi(activeProjectId);
+    if (!activeProjectId || !user) { setProjectFeatures(null); return; }
+    setProjectFeatures(getCachedProjectFeatures(activeProjectId)?.saved || null);
+    let cancelled = false;
+    loadProjectFeatures(activeProjectId)
+      .then(state => { if (!cancelled) setProjectFeatures(state.saved); })
+      .catch(error => console.warn('[Project features] Could not load features; showing all:', error?.message || error));
+    const onChange = (event: Event) => {
+      const state = (event as CustomEvent<ProjectFeatureState>).detail;
+      if (state?.projectId === activeProjectId) setProjectFeatures(state.saved);
+    };
+    window.addEventListener(PROJECT_FEATURES_EVENT, onChange);
+    return () => { cancelled = true; window.removeEventListener(PROJECT_FEATURES_EVENT, onChange); };
+  }, [activeProjectId, user?.email]);
+  const tabAllowed = (tab: string) => !activeProjectId || isTabAllowed(projectFeatures, tab);
+  const featureOn = (key: Parameters<typeof isProjectFeatureEnabled>[1]) => !activeProjectId || isProjectFeatureEnabled(projectFeatures, key);
+
   const hiddenItems = useMemo(
     () => listHiddenItems(sharedActiveProject, sharedActiveProject ? environmentHiddenItems.get(sharedActiveProject.id) : undefined),
     [sharedActiveProject, environmentHiddenItems]
@@ -2680,17 +2708,19 @@ const App: React.FC = () => {
     { id: 'manual', label: 'Functional Test cases', icon: <BookOpen size={20} /> },
   ];
 
+  // Items for features switched off in this project are left out of the menu.
   const executionSubItems = [
     { id: 'execution_manual_cases', label: 'Test Cases Execution', icon: <Activity size={16} /> },
     { id: 'execution_scripts', label: 'Script Execution', icon: <Terminal size={16} /> },
     { id: 'execution_api', label: 'API Execution', icon: <Network size={16} /> },
     { id: 'execution_performance', label: 'Performance API Testing Execution', icon: <Zap size={16} /> },
-  ];
+  ].filter(item => tabAllowed(item.id));
 
   const automationSubItems = [
     { id: 'scripts', label: 'Script Generator', icon: <Terminal size={16} /> },
     { id: 'record_play', label: 'Record and Play', icon: <PlayCircle size={16} /> },
-  ];
+  ].filter(item => tabAllowed(item.id));
+  const recordPlayPlatforms = (['web', 'mobile'] as const).filter(platform => featureOn(platform === 'web' ? 'webRecordPlay' : 'mobileRecordPlay'));
 
   const bottomNavItems = [
     { id: 'api', label: 'API Testing', icon: <Network size={20} /> },
@@ -2701,7 +2731,7 @@ const App: React.FC = () => {
     { id: 'ui_testing', label: 'UI Testing', icon: <Layout size={20} /> },
     ...(canViewReports ? [{ id: 'reports', label: 'Reports', icon: <BarChart3 size={20} /> }] : []),
     ...(isGlobalAdmin || isAdmin ? [{ id: 'user_management', label: 'Access Control', icon: <Users size={20} /> }] : []),
-  ];
+  ].filter(item => tabAllowed(item.id));
 
   const renderContent = () => {
     if (!user) return null;
@@ -2744,9 +2774,18 @@ const App: React.FC = () => {
       );
     }
 
+    // A page opened directly (link, saved tab) for a switched-off feature.
+    if (activeProject && !tabAllowed(activeTab)) {
+      return <FeatureDisabledPage tab={activeTab} projectName={activeProject.name} onGoToDashboard={() => setActiveTab('dashboard')} />;
+    }
+
     switch (activeTab) {
       case 'user_approvals': return isUserApprovalAdmin(user.email) ? <UserApprovals /> : <div className="p-10 text-center">Unauthorized</div>;
-      case 'dashboard': return <Dashboard user={contextualUser} projects={displayedProjects} activeProject={activeProject} />;
+      case 'dashboard': return <Dashboard user={contextualUser} projects={displayedProjects} activeProject={activeProject} hiddenQualityTypes={[
+        ...(featureOn('scriptExecution') ? [] : ['Automation Test Script Execution']),
+        ...(featureOn('apiExecution') ? [] : ['API Testing Execution']),
+        ...(featureOn('performanceExecution') ? [] : ['Performance Testing Execution'])
+      ]} />;
       case 'projects': return <ProjectList user={contextualUser} projects={visibleProjects} setProjects={setProjects} onSelectProject={(id) => { setSelectedProjectId(id); setActiveTab('ai_user_generator'); }} />;
       case 'rag': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
@@ -3076,8 +3115,8 @@ const App: React.FC = () => {
       case 'web_performance': 
         if (!isSuperAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access - Super Admin Only</div>;
         return <PerformanceTestingWorkflow project={activeProject} user={contextualUser} initialMode="page" onUpdateProject={updateProject} />;
-      case 'record_play': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform="web" isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
-      case 'mobile_testing': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform="mobile" isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
+      case 'record_play': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform={recordPlayPlatforms.includes('web') ? 'web' : 'mobile'} allowedPlatforms={recordPlayPlatforms} isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
+      case 'mobile_testing': return <RecordAndPlay project={activeProject} user={contextualUser} onUpdateProject={updateProject} initialPlatform="mobile" allowedPlatforms={recordPlayPlatforms} isFullScreen={isRecorderFullScreen} onToggleFullScreen={() => setIsRecorderFullScreen(!isRecorderFullScreen)} />;
       case 'ui_testing': return <UITesting project={activeProject} user={contextualUser} onUpdateProject={updateProject} />;
       case 'user_management': 
         if (!isGlobalAdmin && !isAdmin) return <div className="p-10 text-center text-slate-400 font-bold uppercase tracking-widest">Unauthorized Access</div>;
@@ -3162,10 +3201,10 @@ const App: React.FC = () => {
           
           <div className="my-4 border-t border-slate-800/50" />
 
-          {/* Automation Section */}
-          <div>
-            <button 
-              onClick={() => { setIsAutomationExpanded(!isAutomationExpanded); if (!isAutomationExpanded) { setScriptInitialFolder(null); setActiveTab('scripts'); } }} 
+          {/* Automation Section (hidden when every automation feature is off) */}
+          {automationSubItems.length > 0 && <div>
+            <button
+              onClick={() => { setIsAutomationExpanded(!isAutomationExpanded); if (!isAutomationExpanded) { setScriptInitialFolder(null); setActiveTab(automationSubItems[0].id as ActiveTab); } }}
               className={`w-full flex items-center justify-between px-4 py-3 rounded-xl transition-all duration-200 border ${isAutomationActive && !isAutomationExpanded ? 'border-[#00E1C5]/40 bg-[#132d2f]/40 text-[#00E1C5] font-bold' : 'border-transparent text-slate-400 hover:bg-white/5 hover:text-white'}`}
             >
               <div className="flex items-center gap-3">
@@ -3191,7 +3230,7 @@ const App: React.FC = () => {
                 ))}
               </div>
             </div>
-          </div>
+          </div>}
 
           {/* Core Testing Tools */}
           {bottomNavItems.filter(i => ['api', 'performance', 'web_performance', 'ui_testing'].includes(i.id)).map(item => (
@@ -3269,7 +3308,7 @@ const App: React.FC = () => {
                     { id: 'settings_cache', label: 'AI Cache & Optimization', icon: <Zap size={16} className="text-yellow-400" /> },
                     { id: 'settings_credits', label: 'Credits Consumption', icon: <Coins size={16} className="text-[#00E1C5]" /> }
                   ] : [])
-                ].map(subItem => (
+                ].filter(subItem => tabAllowed(subItem.id)).map(subItem => (
                   <button 
                     key={subItem.id} 
                     onClick={() => setActiveTab(subItem.id as any)} 

@@ -4,10 +4,11 @@
  * this module, so a flow behaves the same in both places.
  */
 import type { Express } from 'express';
-import type { Browser, BrowserContext, Frame, Page, Response as PlaywrightResponse } from 'playwright';
+import type { Browser, BrowserContext, ElementHandle, Frame, Locator, Page, Response as PlaywrightResponse } from 'playwright';
 import { findOtpSteps, httpErrorMessage, isRenderedDespite404, isLoginUrl, isSameSiteLogin, loginRequiredMessage } from '../utils/playbackRules';
 import { getFallbackScreenshotSvg, isMobileAppTarget, sanitizeUrl, unwrapProxyUrl, urlsMatchOriginAndPath } from '../utils/playbackUrls';
 import { StructuredLocator, toPlaywrightScript, isStableId } from './structuredLocator';
+import { createSharedBrowserPool } from './sharedPlaybackBrowser';
 
 export interface PlaybackSummary {
   slackConfig?: any;
@@ -27,6 +28,11 @@ export interface PlaybackEngineOptions {
   /** Desktop Chrome keeps its own browser name and version. */
   keepBrowserIdentity?: boolean;
   onFinished?: (summary: PlaybackSummary) => void;
+  /**
+   * Keep one headless browser running between playbacks (the AutomatiQA server).
+   * Each playback gets its own context in it. Off for the playback agent.
+   */
+  reuseHeadlessBrowser?: boolean;
 }
 
 interface PersistentPlaybackSession {
@@ -34,7 +40,95 @@ interface PersistentPlaybackSession {
   context: BrowserContext;
   page: Page;
   pageMap: Map<string, Page>;
+  /** False when the browser is the shared one: close only the context. */
+  ownsBrowser: boolean;
   idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+/** The checkbox or radio a click step is meant to tick, with its state before the click. */
+export interface ToggleControl {
+  control: ElementHandle<HTMLInputElement>;
+  type: 'checkbox' | 'radio';
+  wasChecked: boolean;
+  isLabel: boolean;
+  /** A point inside the label that is not on a link, relative to the label. */
+  safePoint: { x: number; y: number } | null;
+}
+
+/** A radio click always ends checked; a checkbox click flips it. */
+export const desiredToggleState = (type: 'checkbox' | 'radio', wasChecked: boolean): boolean =>
+  type === 'radio' ? true : !wasChecked;
+
+/**
+ * Returns the checkbox/radio behind a click target: the input itself, or the
+ * input a label belongs to. Returns null for anything else, and for a link
+ * inside a label (that click is meant to open the link).
+ */
+export async function findToggleControl(locator: Locator): Promise<ToggleControl | null> {
+  // Clicks use strict: false, which acts on the first match; do the same here.
+  const target = locator.first();
+  try {
+    // No named helper functions inside page code: some builds wrap them in a
+    // helper that does not exist in the browser.
+    const handle = await target.evaluateHandle((el: Element) => {
+      const self = el as HTMLInputElement;
+      if (self.tagName === 'INPUT' && (self.type === 'checkbox' || self.type === 'radio')) return el;
+      if (el.closest('a, button')) return null;
+      const label = (el.tagName === 'LABEL' ? el : el.closest('label')) as HTMLLabelElement | null;
+      const control = label ? label.control as HTMLInputElement | null : null;
+      if (control && control.tagName === 'INPUT' && (control.type === 'checkbox' || control.type === 'radio')) return control;
+      return null;
+    });
+    const control = handle.asElement() as ElementHandle<HTMLInputElement> | null;
+    if (!control) { await handle.dispose(); return null; }
+    const details: Omit<ToggleControl, 'control'> = await target.evaluate((el: Element, input: any) => {
+      const isLabel = el !== input;
+      let safePoint: { x: number; y: number } | null = null;
+      if (isLabel) {
+        // Prefer the left edge (where custom boxes draw their circle), then the
+        // vertical middle; skip any point that lands on a link or button.
+        const box = el.getBoundingClientRect();
+        const candidates = [
+          { x: Math.min(10, box.width / 2), y: box.height / 2 },
+          { x: Math.min(10, box.width / 2), y: Math.min(10, box.height / 2) },
+          { x: box.width / 2, y: box.height / 2 }
+        ];
+        for (const point of candidates) {
+          const hit = document.elementFromPoint(box.left + point.x, box.top + point.y);
+          if (hit && el.contains(hit) && !hit.closest('a, button')) { safePoint = { x: Math.round(point.x), y: Math.round(point.y) }; break; }
+        }
+      }
+      return { type: input.type as 'checkbox' | 'radio', wasChecked: input.checked, isLabel, safePoint };
+    }, control as any);
+    return { control, ...details };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Makes sure the box ended in the state the click was meant to give it: tries
+ * the input itself, then sets it with the events a real click fires. Returns a
+ * warning when the box still is not right.
+ */
+export async function ensureToggleState(toggle: ToggleControl, stepDesc: string): Promise<string | null> {
+  const want = desiredToggleState(toggle.type, toggle.wasChecked);
+  const isRight = async () => (await toggle.control.evaluate((input: HTMLInputElement) => input.checked).catch(() => !want)) === want;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (await isRight()) return null;
+    await toggle.control.click({ force: true, timeout: 2000 }).catch(() => {});
+    if (await isRight()) return null;
+    await toggle.control.evaluate((input: HTMLInputElement, checked: boolean) => {
+      input.checked = checked;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, want).catch(() => {});
+    if (await isRight()) return null;
+    return `The ${toggle.type} for "${stepDesc}" did not become ${want ? 'checked' : 'unchecked'}.`;
+  } finally {
+    await toggle.control.dispose().catch(() => {});
+  }
 }
 
 // Helper to ensure web app fully loads the URL and waits until the page is completely ready
@@ -859,6 +953,17 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
       clickOptions.position = { x: Math.round(step.offsetX), y: Math.round(step.offsetY) };
     }
 
+    // A click on a checkbox/radio, or on its label, means "tick this box".
+    // Custom boxes hide the real input, and a label's centre can be a link
+    // ("I accept the Terms of Use") or, when the recording panel was narrower,
+    // the recorded spot can fall outside the label. Click a safe spot and
+    // confirm the box really changed.
+    const toggle = action === 'click' ? await findToggleControl(resolvedLoc) : null;
+    if (toggle) {
+      delete clickOptions.position;
+      if (toggle.isLabel && toggle.safePoint) clickOptions.position = toggle.safePoint;
+    }
+
     if (action === 'dblclick') {
       try {
         await resolvedLoc.dblclick(clickOptions);
@@ -885,6 +990,14 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
             el.click();
           }).catch(() => {});
         }
+      }
+    }
+
+    if (toggle) {
+      const toggleWarning = await ensureToggleState(toggle, stepDesc);
+      if (toggleWarning) {
+        console.warn(`[Playback Engine] ${toggleWarning}`);
+        stepWarnings.push(toggleWarning);
       }
     }
 
@@ -1056,10 +1169,15 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
     if (!session) return;
     persistentPlaybackSessions.delete(sessionId);
     if (session.idleTimer) clearTimeout(session.idleTimer);
-    await session.browser.close().catch(error => {
+    await (session.ownsBrowser ? session.browser.close() : session.context.close()).catch(error => {
       console.error(`[Playback Engine] Failed to close retained browser session ${sessionId}:`, error);
     });
   };
+  const sharedBrowser = options.reuseHeadlessBrowser
+    ? createSharedBrowserPool(() => options.launchBrowser({ headless: true }), message => console.log(`[Playback Engine] ${message}`))
+    : null;
+  // Start it now, so the first playback does not wait for a cold browser.
+  if (sharedBrowser) setTimeout(() => sharedBrowser.warm(), 1500);
 
   // Real-time Backend Playwright Playback Execution Engine
   app.post('/api/run-playback/otp', (req, res) => {
@@ -1153,6 +1271,8 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
     let playbackPageListener: ((newPage: Page) => void) | null = null;
     let playbackResponseListeners: Array<{ page: Page; listener: (response: PlaywrightResponse) => void }> = [];
     let retainSessionAfterRequest = retainBrowserSession;
+    // False while this playback uses the shared browser: then only its context is closed.
+    let ownsBrowser = true;
     const existingPersistentSession = playbackSessionId ? persistentPlaybackSessions.get(playbackSessionId) : undefined;
     const reuseBrowserSession = Boolean(existingPersistentSession?.browser.isConnected());
     if (existingPersistentSession?.idleTimer) clearTimeout(existingPersistentSession.idleTimer);
@@ -1173,9 +1293,22 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
         browser = existingPersistentSession.browser;
         context = existingPersistentSession.context;
         persistentPage = existingPersistentSession.page;
+        ownsBrowser = existingPersistentSession.ownsBrowser;
       } else {
         try {
-          browser = await options.launchBrowser({ headless: manualOtpInBrowser ? false : isHeadless !== false });
+          const headless = manualOtpInBrowser ? false : isHeadless !== false;
+          if (sharedBrowser && headless) {
+            const launchStartedAt = Date.now();
+            browser = await sharedBrowser.get().catch(sharedErr => {
+              console.warn('[Playback Engine] Shared browser unavailable; starting a separate one:', sharedErr?.message || sharedErr);
+              return null;
+            });
+            if (browser) {
+              ownsBrowser = false;
+              console.log(`[Playback Engine] Using the warm shared browser (${Date.now() - launchStartedAt} ms).`);
+            }
+          }
+          if (!browser) browser = await options.launchBrowser({ headless });
         } catch (browserErr: any) {
           console.error("[Playback Engine] Playwright launch error:", browserErr);
           if (isStreaming) {
@@ -1196,14 +1329,24 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
 
       if (!context) {
         if (!browser) throw new Error('Playback browser failed to initialize.');
-        context = await browser.newContext({
+        const contextOptions = {
           viewport: { width, height },
           deviceScaleFactor: isMobile ? 2 : 1,
           isMobile,
           hasTouch: isMobile,
           userAgent: options.keepBrowserIdentity && browserType !== 'firefox' && browserType !== 'safari' && !isMobile ? undefined : userAgent,
           ignoreHTTPSErrors: true
-        });
+        };
+        try {
+          context = await browser.newContext(contextOptions);
+        } catch (contextErr: any) {
+          if (ownsBrowser) throw contextErr;
+          // The shared browser closed just now: run this playback in its own browser.
+          console.warn('[Playback Engine] Shared browser could not open a context; starting a separate one:', contextErr?.message || contextErr);
+          browser = await options.launchBrowser({ headless: true });
+          ownsBrowser = true;
+          context = await browser.newContext(contextOptions);
+        }
       }
 
       // Track pages by pageId and maintain mapping
@@ -1362,8 +1505,10 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
 
         console.log(`[Playback Engine] Navigating to URL: ${cleanNav} (waiting for complete page load)...`);
         const response = await targetPage.goto(cleanNav, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await targetPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        await targetPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+        // goto already waited for the DOM. Pages that keep polling (analytics,
+        // chat widgets) never go network-idle, so cap that wait; ensurePageFullyReady
+        // then waits for the load event, and every step waits for its own element.
+        await targetPage.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
         await ensurePageFullyReady(targetPage, 15000);
 
         if (response && !response.ok() && !(allowNotFound && response.status() === 404)) {
@@ -2457,7 +2602,8 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
             browser,
             context,
             page: persistentPage,
-            pageMap: persistentPageMap || new Map<string, Page>()
+            pageMap: persistentPageMap || new Map<string, Page>(),
+            ownsBrowser
           };
           persistentPlaybackSessions.set(playbackSessionId, retainedSession);
           retainedSession.idleTimer = setTimeout(() => {
@@ -2472,7 +2618,9 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
         if (!sessionRetained) await closePersistentPlaybackSession(playbackSessionId);
       }
       if (browser && (!playbackSessionId || !persistentPlaybackSessions.has(playbackSessionId))) {
-        await browser.close().catch(() => {});
+        // The shared browser stays running for the next playback; this run's pages go.
+        if (ownsBrowser) await browser.close().catch(() => {});
+        else await context?.close().catch(() => {});
       }
     }
   });

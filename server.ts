@@ -1,6 +1,8 @@
 import "dotenv/config";
 import { isMobileAppTarget, sanitizeUrl, unwrapProxyUrl } from "./utils/playbackUrls";
 import { registerPlaybackRoutes } from "./services/playbackEngine";
+import { registerProjectFeatureRoutes } from "./services/projectFeatureRoutes";
+import { createFirestoreProjectFeatureStore } from "./services/projectFeatureStore";
 import { notifyPlaybackFinished } from "./services/playbackNotification";
 import { buildPlaybackAgentZip } from "./services/playbackAgentPackage";
 import { setupPlaywrightBrowsersPath, findChromiumExecutable, ensurePlaywrightReady, launchPlaywrightBrowser } from "./services/playwrightEnv";
@@ -622,9 +624,49 @@ async function openUrl(rawUrl: string, page: Page, sessionId?: string): Promise<
 
 async function startServer() {
   const app = express();
-  app.use(compression());
+  // Live event streams (playback steps) must reach the browser at once;
+  // compression would hold small events back until its buffer fills.
+  app.use(compression({
+    filter: (req, res) => !String(res.getHeader('Content-Type') || '').includes('text/event-stream') && compression.filter(req, res)
+  }));
   app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ limit: '100mb', extended: true }));
+
+  // ---- Project features (Super Admin switches features on/off per project) ----
+  // Mounted before every other route: a call to a switched-off feature gets
+  // 403 FEATURE_DISABLED before any Gemini call, browser launch or file work.
+  {
+    const userRole = async (email: string) => adminDb
+      ? String((await adminDb.collection('users').doc(email).get()).data()?.role || '').toLowerCase().trim()
+      : '';
+    // Looked up on each call: the database may connect after routes are mounted.
+    const featureStore = {
+      get: async (projectId: string) => adminDb ? createFirestoreProjectFeatureStore(adminDb).get(projectId) : {},
+      save: async (...args: Parameters<ReturnType<typeof createFirestoreProjectFeatureStore>['save']>) => {
+        if (!adminDb) throw new Error('Project feature storage is unavailable.');
+        return createFirestoreProjectFeatureStore(adminDb).save(...args);
+      }
+    };
+    const projectFeatureGate = registerProjectFeatureRoutes(app, {
+      store: featureStore,
+      signedInEmail: async req => {
+        const verified = await verifyFirebaseTokenHeader(req);
+        return verified.authenticated && verified.userEmail ? verified.userEmail : null;
+      },
+      isSuperAdmin: async email => ['super admin', 'super_admin', 'superadmin'].includes(await userRole(email)),
+      canAccessProject: async (email, projectId) => {
+        if (!adminDb) return false;
+        const project = (await adminDb.collection('projects').doc(projectId).get()).data();
+        if (!project) return false;
+        const lower = email.toLowerCase();
+        if (String(project.ownerEmail || '').toLowerCase() === lower) return true;
+        if ((project.allocatedUserEmails || []).some((member: string) => String(member).toLowerCase() === lower)) return true;
+        const profile = (await adminDb.collection('users').doc(email).get()).data();
+        return (profile?.assignedProjectIds || []).includes(projectId);
+      }
+    });
+    app.use('/api', projectFeatureGate.gateAll);
+  }
   // Health check mounted immediately first for zero-latency probe response
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
@@ -6701,6 +6743,8 @@ async function startServer() {
   registerPlaybackRoutes(app, {
     launchBrowser: launchPlaywrightBrowser,
     hasScreen: !process.env.K_SERVICE, // Cloud Run has no screen.
+    // Keep a warm headless browser so playback starts without a cold launch.
+    reuseHeadlessBrowser: true,
     onFinished: notifyPlaybackFinished
   });
   // A playback agent cannot read the project's Slack token, so the page reports its result here.

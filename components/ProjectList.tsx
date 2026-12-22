@@ -5,6 +5,9 @@ import { saveProject, allocateProject, removeProjectMember, deleteProject, updat
 import { logActivity } from "../services/activityService";
 import { createNotification, notifyAdmins } from "../services/notificationService";
 import { APP_ENVIRONMENT } from '../utils/appEnvironment';
+import { ProjectFeaturesEditor } from './ProjectFeaturesEditor';
+import { saveProjectFeatures } from '../services/projectFeaturesClient';
+import { PROJECT_FEATURES, ProjectFeatureKey } from '../utils/projectFeatures';
 
 import { 
   FolderPlus, 
@@ -96,6 +99,10 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
   const isAdminRole = user.role === UserRole.ADMIN || userRoleStr === 'admin';
 
   const canCreateProject = user.role === UserRole.SUPER_ADMIN || userRoleStr === 'super admin';
+  // Only Super Admins switch project features; the server checks this again.
+  const canEditFeatures = canCreateProject || userRoleStr === 'super_admin';
+  const [newProjectFeatures, setNewProjectFeatures] = useState<Record<ProjectFeatureKey, boolean> | null>(null);
+  const handleNewFeatureDraft = React.useCallback((draft: Record<ProjectFeatureKey, boolean>) => setNewProjectFeatures(draft), []);
 
   const handleAddMemberToProject = async () => {
     if (!viewingMembersProject || !newMemberEmail.trim()) return;
@@ -259,6 +266,15 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
         ownerName: user.name,
         allocatedUserEmails: [user.email]
       });
+
+      // Save feature choices only when they differ from the defaults.
+      if (newProjectFeatures && PROJECT_FEATURES.some(feature => newProjectFeatures[feature.key] !== feature.default)) {
+        try {
+          await saveProjectFeatures(newProjectId, newProjectFeatures);
+        } catch (featureErr: any) {
+          alert(`Project created, but its features could not be saved: ${featureErr?.message || featureErr}. Open Edit Project to set them.`);
+        }
+      }
 
       await logActivity(user.email, user.name, `Created new project: ${newName}`, newProjectId, newName);
 
@@ -679,7 +695,7 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
       {/* CREATE MODAL */}
       {isAdding && canCreateProject && (
         <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-slate-950/40 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-[2.5rem] shadow-2xl overflow-hidden animate-in zoom-in-95">
+          <div className="bg-white w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-[2.5rem] shadow-2xl animate-in zoom-in-95">
             <div className="p-8">
               <div className="flex items-center gap-4 mb-8">
                 <div className="p-3 bg-indigo-600 rounded-2xl text-white">
@@ -727,7 +743,9 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
                     <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none group-hover:text-indigo-500 transition-colors" size={20} />
                   </div>
                 </div>
-                
+
+                <ProjectFeaturesEditor canEdit={canEditFeatures} onDraftChange={handleNewFeatureDraft} />
+
                 <div className="flex flex-col gap-3 pt-4">
                   <button 
                     onClick={addProject} 
@@ -752,7 +770,7 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
       {/* EDIT MODAL */}
       {editingProject && (
         <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-slate-950/40 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-[2.5rem] shadow-2xl overflow-hidden animate-in zoom-in-95">
+          <div className="bg-white w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-[2.5rem] shadow-2xl animate-in zoom-in-95">
             <div className="p-8">
               <div className="flex items-center gap-4 mb-8">
                 <div className="p-3 bg-indigo-600 rounded-2xl text-white">
@@ -804,7 +822,10 @@ const ProjectList: React.FC<ProjectListProps> = ({ user, projects, onSelectProje
                     <ChevronDown className="absolute right-5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none group-hover:text-indigo-500 transition-colors" size={20} />
                   </div>
                 </div>
-                
+
+                {/* Saved with its own button; Save Changes below saves name, description and status. */}
+                <ProjectFeaturesEditor projectId={editingProject.id} canEdit={canEditFeatures} />
+
                 <div className="flex flex-col gap-3 pt-4">
                   <button 
                     onClick={handleSaveEdit} 
