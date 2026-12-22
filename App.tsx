@@ -23,7 +23,8 @@ import {
   LogOut, 
   Layout, 
   Users, 
-  ShieldCheck, 
+  ShieldCheck,
+  CreditCard,
   Briefcase, 
   Bell, 
   Inbox, 
@@ -76,6 +77,7 @@ import Reports from './components/Reports';
 import RecordAndPlay from './components/RecordAndPlay';
 import AuthComponent from './components/Auth';
 import UserApprovals from './components/UserApprovals';
+import PaymentsAdmin from './components/PaymentsAdmin';
 import { isUserApprovalAdmin } from './utils/userApprovalConfig';
 import { AutomatiqaLogo } from './components/AutomatiqaLogo';
 import { JiraSettings } from './components/JiraSettings';
@@ -117,7 +119,7 @@ import { ProjectFeatureMap, isProjectFeatureEnabled, isTabAllowed } from './util
 // The server blocks switched-off features per project; it reads the project from this header.
 installProjectHeaderOnApiCalls();
 
-type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
+type ActiveTab = 'dashboard' | 'projects' | 'rag' | 'ai_user_generator' | 'scenarios' | 'cases' | 'manual' | 'execution' | 'execution_manual_cases' | 'execution_scripts' | 'execution_api' | 'execution_performance' | 'scripts' | 'record_play' | 'mobile_testing' | 'api' | 'performance' | 'web_performance' | 'ui_testing' | 'reports' | 'token_consumption' | 'user_management' | 'user_approvals' | 'payments_admin' | 'settings_jira' | 'settings_github' | 'settings_slack' | 'settings_cache' | 'settings_credits';
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 Minutes
 
@@ -2731,6 +2733,7 @@ const App: React.FC = () => {
     { id: 'ui_testing', label: 'UI Testing', icon: <Layout size={20} /> },
     ...(canViewReports ? [{ id: 'reports', label: 'Reports', icon: <BarChart3 size={20} /> }] : []),
     ...(isGlobalAdmin || isAdmin ? [{ id: 'user_management', label: 'Access Control', icon: <Users size={20} /> }] : []),
+    ...(isSuperAdmin ? [{ id: 'payments_admin', label: 'Payments', icon: <CreditCard size={20} /> }] : []),
   ].filter(item => tabAllowed(item.id));
 
   const renderContent = () => {
@@ -2781,6 +2784,7 @@ const App: React.FC = () => {
 
     switch (activeTab) {
       case 'user_approvals': return isUserApprovalAdmin(user.email) ? <UserApprovals /> : <div className="p-10 text-center">Unauthorized</div>;
+      case 'payments_admin': return isSuperAdmin ? <PaymentsAdmin /> : <div className="p-10 text-center">Unauthorized</div>;
       case 'dashboard': return <Dashboard user={contextualUser} projects={displayedProjects} activeProject={activeProject} hiddenQualityTypes={[
         ...(featureOn('scriptExecution') ? [] : ['Automation Test Script Execution']),
         ...(featureOn('apiExecution') ? [] : ['API Testing Execution']),
@@ -3273,7 +3277,7 @@ const App: React.FC = () => {
           </div>
 
           {/* Reports & Management */}
-          {bottomNavItems.filter(i => ['reports', 'user_management'].includes(i.id)).map(item => (
+          {bottomNavItems.filter(i => ['reports', 'user_management', 'payments_admin'].includes(i.id)).map(item => (
             <button 
               key={item.id} 
               onClick={() => setActiveTab(item.id as any)} 

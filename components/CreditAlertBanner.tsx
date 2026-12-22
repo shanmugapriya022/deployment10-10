@@ -20,6 +20,8 @@ import {
   getActiveUserSubscription,
   syncSubscriptionState
 } from '../services/subscriptionService';
+import { refreshPurchasedCredits } from '../services/creditPaymentsClient';
+import { BuyCreditsModal } from './BuyCreditsModal';
 import { AlertTriangle, ShieldAlert, Sparkles, AlertCircle, Coins, ArrowRight, X, Send, CheckCircle2, Crown, RefreshCw, Layers, Clock } from 'lucide-react';
 
 interface CreditAlertBannerProps {
@@ -62,6 +64,7 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
 
   const [isHovered, setIsHovered] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isBuyOpen, setIsBuyOpen] = useState(false);
   const [isSubscribing, setIsSubscribing] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [subscriptionSent, setSubscriptionSent] = useState(false);
@@ -112,14 +115,18 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
 
       const remainingPercent = pool > 0 ? Number(((remaining / pool) * 100).toFixed(1)) : 0;
 
-      const isExhausted = remaining <= 0 || percentUsed >= 100;
-      const isPlanExpired = projSummary.isExpired && remaining > 0;
+      // Purchased credits keep the project usable after the plan pool is used up.
+      const hasPurchased = projSummary.purchasedCredits > 0;
+      const isExhausted = remaining <= 0 || (percentUsed >= 100 && !hasPurchased);
+      const isPlanExpired = projSummary.isExpired && remaining > 0 && !hasPurchased;
 
       let threshold = 0;
       if (isExhausted) {
         threshold = 100;
       } else if (isPlanExpired) {
         threshold = 101;
+      } else if (hasPurchased) {
+        threshold = 0;
       } else if (remainingPercent <= 25 || percentUsed >= 75) {
         threshold = 75;
       } else if (remainingPercent <= 50 || percentUsed >= 50) {
@@ -237,7 +244,8 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
     // Initial fetch of project plans and subscriptions so team members retrieve latest Paid plans immediately
     Promise.all([
       getProjectPlans().catch(() => []),
-      getSubscriptionRequests().catch(() => [])
+      getSubscriptionRequests().catch(() => []),
+      activeProject?.id ? refreshPurchasedCredits(activeProject.id).catch(() => null) : null
     ]).then(recalculate, recalculate);
 
     const handleUpdate = () => {
@@ -666,7 +674,23 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
                       <RefreshCw size={14} className={isSyncing ? 'animate-spin' : ''} />
                       {isSyncing ? 'Checking status...' : 'Check If Approved by Admin'}
                     </button>
+                    {activeProject?.id && (
+                      <button
+                        onClick={() => { setIsModalOpen(false); setIsBuyOpen(true); }}
+                        className="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-2xl text-xs font-black uppercase tracking-wider transition-colors flex items-center justify-center gap-2"
+                      >
+                        <Coins size={14} /> Buy Credits Now
+                      </button>
+                    )}
                   </div>
+                ) : activeProject?.id ? (
+                  <button
+                    id="credit-allocation-buy-button"
+                    onClick={() => { setIsModalOpen(false); setIsBuyOpen(true); }}
+                    className="w-full py-3.5 bg-gradient-to-r from-[#00E1C5] to-teal-500 hover:from-[#00cbb2] hover:to-teal-600 text-slate-950 rounded-2xl font-black text-sm uppercase tracking-wider shadow-lg shadow-teal-500/20 active:scale-95 transition-all flex items-center justify-center gap-2"
+                  >
+                    <Coins size={16} /> Subscribe Now: Buy Credits
+                  </button>
                 ) : (
                   <button
                     id="credit-allocation-subscribe-button"
@@ -702,6 +726,15 @@ export const CreditAlertBanner: React.FC<CreditAlertBannerProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {activeProject?.id && (
+        <BuyCreditsModal
+          isOpen={isBuyOpen}
+          onClose={() => setIsBuyOpen(false)}
+          projectId={activeProject.id}
+          projectName={activeProject.name || ''}
+          onCredited={() => calculateCredits()}
+        />
       )}
     </>
   );

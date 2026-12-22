@@ -1499,7 +1499,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
   // Migration is one user action: check before any AI work, charge once after
   // the whole plan + conversion + verification completes (AI calls skip charging).
   const handleMigrationCreditCheck = async () => {
-    const permission = await canPerformAction(project.id, 'automation_script_generation', 'analysis', project.name);
+    const permission = await canPerformAction(project.id, 'script_migration', 'analysis', project.name);
     if (!permission.allowed) {
       toast.error(permission.reason || 'Project credits exhausted. Please subscribe to continue.');
       return false;
@@ -1510,7 +1510,7 @@ export const ScriptGenerator: React.FC<ScriptGeneratorProps> = ({
   const handleMigrationCharge = async () => {
     const creditResult = await deductProjectCredits(
       project.id,
-      'automation_script_generation',
+      'script_migration',
       'analysis',
       { name: user.name, email: user.email },
       { projectName: project.name, details: 'Script Migration' }

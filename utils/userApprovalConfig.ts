@@ -37,7 +37,8 @@ export const DEFAULT_USER_APPROVAL_ADMINS = [
   'shanmugapriya@qaoncloud.com',
   'udaya@qaoncloud.com',
   'sushine@qaoncloud.com',
-  'narayanan@qaoncloud.com'
+  'narayanan@qaoncloud.com',
+  'nidhikumar@qaoncloud.com'
 ];
 
 // Only these people are emailed when a user signs in. Every approver still

@@ -27,7 +27,7 @@ interface ScriptMigrationModalProps {
   resolveSourceFiles: (script: AutomationScript) => Promise<ResolvedScriptSource>;
   /** Checks credits before any AI work. Returns false to abort. */
   onBeforeMigrate: () => Promise<boolean>;
-  /** Charges credits once the migration succeeded. Returns false if the charge failed. */
+  /** Charges 100 credits once, on click, before any AI work. Returns false if the charge failed. */
   onChargeMigration: () => Promise<boolean>;
   /** Receives the migrated suite as a draft script. */
   onMigrated: (draft: AutomationScript, result: MigrationResult, openSave: boolean) => void;
@@ -207,6 +207,8 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
     resetResult();
     try {
       if (!(await onBeforeMigrate())) return;
+      // 100 credits are charged once, on click, before any AI work starts.
+      if (!(await onChargeMigration())) return;
       const source = { tool: sourceTool, language: sourceLanguage };
       const target = { tool: targetTool, language: targetLanguage };
       const migration = await runScriptMigration({
@@ -216,9 +218,6 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
         instructions: instructions.trim() || undefined,
         onProgress: setProgress,
       });
-      if (!(await onChargeMigration())) {
-        throw new Error('Unable to deduct credits for script migration.');
-      }
       const sourceLabel = sourceMode === 'repository' ? (selectedScript?.title || 'Script') : (uploadLabel || 'Uploaded scripts');
       const newDraft = buildDraft({ result: migration, sourceScript: sourceMode === 'repository' ? selectedScript : null, sourceLabel, source: migration.plan.detectedSource, target });
       setResult(migration);
@@ -560,7 +559,7 @@ export const ScriptMigrationModal: React.FC<ScriptMigrationModalProps> = ({
 
         <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-between gap-3">
           <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
-            {result ? 'Added to the repository as a draft' : 'Charged once when the migration completes'}
+            {result ? 'Added to the repository as a draft' : '100 credits are charged when you click Migrate script'}
           </p>
           <div className="flex gap-2">
             <button type="button" onClick={handleClose} disabled={isMigrating} className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-black uppercase text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50">

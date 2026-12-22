@@ -12,7 +12,8 @@ import {
   accountActivationEmail,
   accountRejectionEmail,
   adminLoginNotificationEmail,
-  registrationApprovalRequestEmail
+  registrationApprovalRequestEmail,
+  registrationApprovedAdminEmail
 } from '../services/emailTemplates.ts';
 import {
   createAutomatiqaEmailSender,
@@ -32,8 +33,9 @@ test('registration accepts valid corporate domains and blocks personal providers
 });
 
 test('every listed approver can open the approvals page, and nobody else can', () => {
-  assert.equal(DEFAULT_USER_APPROVAL_ADMINS.length, 5);
-  assert.equal(new Set(DEFAULT_USER_APPROVAL_ADMINS).size, 5);
+  assert.equal(DEFAULT_USER_APPROVAL_ADMINS.length, 6);
+  assert.equal(new Set(DEFAULT_USER_APPROVAL_ADMINS).size, 6);
+  assert.ok(DEFAULT_USER_APPROVAL_ADMINS.some(email => email.startsWith('nidhikumar@')));
   for (const email of DEFAULT_USER_APPROVAL_ADMINS) {
     // The server compares lower-case addresses, so the list must hold them that way.
     assert.equal(email, email.trim().toLowerCase());
@@ -49,6 +51,20 @@ test('sign-in emails go to two people only, approval requests to every approver'
   const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
   assert.match(server, /adminLoginNotificationEmail\([^;]+;\s+await sendAutomatiqaEmail\(\{ to: LOGIN_NOTIFICATION_RECIPIENTS,/);
   assert.match(server, /registrationApprovalRequestEmail\([^;]+;\s+await sendAutomatiqaEmail\(\{ to: approvalAdminEmails,/);
+});
+
+test('every approver is told when a registration is approved', () => {
+  const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  assert.match(server, /to: approvalAdminEmails,\s+\.\.\.registrationApprovedAdminEmail\(/);
+  const mail = registrationApprovedAdminEmail(
+    { name: 'A <B>', email: 'a@company.com', companyName: 'Example & Co', heardFrom: 'Google' },
+    'approver@company.com', '2026-12-22T10:00:00Z'
+  );
+  assert.match(mail.subject, /approved: A <B>/);
+  assert.match(mail.html, /A &lt;B&gt;/);
+  assert.match(mail.html, /Example &amp; Co/);
+  assert.match(mail.text, /Approved by: approver@company.com/);
+  assert.match(mail.text, /Heard about AutomatiQA from: Google/);
 });
 
 test('email templates provide distinct subjects, dynamic content, HTML and text alternatives', () => {

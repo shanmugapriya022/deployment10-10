@@ -9,16 +9,16 @@ import {
   normalizeSourceDetail
 } from '../utils/registrationSource.ts';
 
-test('the dropdown offers the five agreed answers in order', () => {
+test('the dropdown offers the six agreed answers in order', () => {
   assert.deepEqual(REGISTRATION_SOURCES.map(option => option.label),
-    ['LinkedIn', 'IITM Research Park', 'QAonCloud', 'Social Media', 'Others']);
+    ['LinkedIn', 'IITM Research Park', 'QAonCloud', 'Google', 'Social Media', 'Others']);
 });
 
 test('an answer is mandatory and unknown values are refused', () => {
   for (const value of ['', undefined, null, 'newspaper', {}]) {
     assert.notEqual(getRegistrationSourceError(value, 'x'), '');
   }
-  for (const value of ['linkedin', 'iitm_research_park', 'qaoncloud']) {
+  for (const value of ['linkedin', 'iitm_research_park', 'qaoncloud', 'google']) {
     assert.equal(getRegistrationSourceError(value, ''), '');
   }
 });

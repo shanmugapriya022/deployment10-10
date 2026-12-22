@@ -904,6 +904,8 @@ export interface TokenLog {
   outputType?: string;
   itemsGenerated?: number;
   creditsConsumed?: number;
+  /** Part of creditsConsumed paid from purchased credit packs, not the plan. */
+  purchasedCreditsUsed?: number;
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -956,12 +958,15 @@ export interface ProjectCreditSummary {
   totalPool: number; // 200 or 1,000
   validityDays: number;
   usedCredits: number; // strictly MIN(actualCurrentCycleRaw, totalPool)
-  remainingCredits: number; // MAX(totalPool - usedCredits, 0)
+  remainingCredits: number; // plan credits left + active purchased credits
+  planRemainingCredits: number; // MAX(totalPool - usedCredits, 0)
+  purchasedCredits: number; // active purchased credits (each pack expires 30 days after purchase)
+  purchasedCreditsExpiresAt: number | null; // expiry of the pack that expires first
   percentageUsed: number; // MIN((usedCredits / totalPool) * 100, 100)
   actualCurrentCycleRaw: number;
   historicalLifetimeUsed: number; // uncapped lifetime sum across all cycles
   isExpired: boolean;
-  isGated: boolean; // remainingCredits <= 0 || isExpired
+  isGated: boolean; // (plan used up || isExpired) and no purchased credits
   daysRemaining: number;
   daysElapsed: number;
   cycleStartTimestamp: number;
