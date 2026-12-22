@@ -5,9 +5,16 @@ const stepLabel = (step: any): string =>
 const actionOf = (step: any): string => String(step?.action || '').toLowerCase();
 const isFill = (step: any) => ['fill', 'type'].includes(actionOf(step));
 
-const OTP_LABEL = /otp|one.?time.?code|verification code|authenticator/i;
+// "otp" only as a word: "footer", "photo" or "hotpink" are not code fields.
+const OTP_LABEL = /\botp\b|one.?time.?code|verification code|authenticator/i;
 // "Request OTP" sends the code; the tester can only enter it afterwards.
 const OTP_REQUEST = /\b(?:request|send|get|resend|generate|login|log in|sign in|continue)\b.{0,20}\botp\b/i;
+// A checkbox or sentence that only mentions codes ("I consent to receive
+// one-time password (OTP) ... messages") is a consent, not a place to type one.
+const MENTIONS_CODE_ONLY = /\b(?:consent|agree|accept|receive|terms|privacy|policy|subscribe|notif\w*|messages?)\b/i;
+const isClickOnCodeField = (step: any, label: string) =>
+  OTP_LABEL.test(label) && !OTP_REQUEST.test(label) && !MENTIONS_CODE_ONLY.test(label) &&
+  !/checkbox|radio/i.test(`${step?.inputType || ''} ${step?.type || ''} ${step?.role || ''} ${step?.structuredLocator?.role || ''}`);
 
 /**
  * Steps that enter a one-time code. A recorded code is never valid again, so
@@ -18,8 +25,8 @@ export const findOtpSteps = (steps: any[]): Set<number> => {
   const found = new Set<number>();
   steps.forEach((step, index) => {
     const label = stepLabel(step);
-    if (isFill(step) && OTP_LABEL.test(label)) found.add(index);
-    if (['click', 'focus'].includes(actionOf(step)) && OTP_LABEL.test(label) && !OTP_REQUEST.test(label)) found.add(index);
+    if (isFill(step) && OTP_LABEL.test(label) && !MENTIONS_CODE_ONLY.test(label)) found.add(index);
+    if (['click', 'focus'].includes(actionOf(step)) && isClickOnCodeField(step, label)) found.add(index);
 
     // One field with a short number, followed by a Verify button.
     if (isFill(step) && /^\d{4,8}$/.test(String(step.value ?? '').trim()) &&

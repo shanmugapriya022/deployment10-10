@@ -23,7 +23,7 @@ test('checkbox and label clicks ignore the recorded spot and avoid links inside 
 
 test('after the click the box state is confirmed and corrected', () => {
   assert.match(clickBranch, /if \(toggle\) \{\s*const toggleWarning = await ensureToggleState\(toggle, stepDesc\);/);
-  const ensure = engine.slice(engine.indexOf('export async function ensureToggleState'), engine.indexOf('// Helper to ensure web app fully loads'));
+  const ensure = engine.slice(engine.indexOf('export async function ensureToggleState'), engine.indexOf('export async function waitForDomQuiet'));
   assert.match(ensure, /toggle\.control\.click\(\{ force: true/);
   assert.match(ensure, /dispatchEvent\(new Event\('change', \{ bubbles: true \}\)\)/);
 });

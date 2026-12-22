@@ -63,6 +63,25 @@ export const flowsToBackfill = <T extends AnyFlow>(
 };
 
 /**
+ * Next stored-steps map after a live update of the stored records. A flow
+ * whose records are mid-rewrite (its manifest exists but the parts do not yet
+ * match) keeps its previous steps instead of disappearing; a flow whose
+ * manifest is gone (deleted) is dropped.
+ */
+export const mergeFlowPayloadUpdate = (
+  previous: Map<string, AnyStep[]>,
+  assembled: Map<string, AnyStep[]>,
+  manifestIds: Iterable<string>
+): Map<string, AnyStep[]> => {
+  const next = new Map(assembled);
+  for (const id of manifestIds) {
+    const key = String(id);
+    if (!next.has(key) && previous.has(key)) next.set(key, previous.get(key)!);
+  }
+  return next;
+};
+
+/**
  * Restores stored steps over stripped copies. A step is replaced only when the
  * current copy is stripped and the stored one is not; an empty step list is
  * replaced by the stored list. Rich (possibly newer) steps are never touched.
