@@ -5,6 +5,8 @@ import { syncSetDoc, syncDeleteDoc } from './firestoreSync';
 import { getActiveUserSubscription, getUserCycleStartTimestamp } from './subscriptionService';
 import { CreditActionType, getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits } from './creditService';
 import { resolveLogProjectId, isProjectNameAliasId, applyCycleUsageMark, CycleUsageMark } from '../utils/creditLogProject';
+import { planCreditsOf } from '../utils/creditLots';
+import { getCachedPurchasedCredits } from './creditPaymentsClient';
 
 export type { CreditActionType };
 export { getCreditCost, FEATURE_CREDIT_RULES, TRIAL_PLAN, PAID_PLAN, canPerformAction, deductProjectCredits };
@@ -2685,9 +2687,9 @@ export const getProjectCreditSummary = (
       })
     : projectLogs;
 
-  // Raw current-cycle consumption
+  // Raw current-cycle plan consumption (charges paid from purchased packs excluded)
   const actualCurrentCycleRaw = currentCycleLogs.reduce((sum, log) => {
-    const c = log.creditsConsumed ?? calculateCreditsConsumed(log.feature, log.itemsGenerated || 1, log.cached);
+    const c = planCreditsOf(log, calculateCreditsConsumed(log.feature, log.itemsGenerated || 1, log.cached));
     return sum + c;
   }, 0);
 
@@ -2703,7 +2705,13 @@ export const getProjectCreditSummary = (
     plan.cycleStartTimestamp || 0,
     computedUsed
   ));
-  const remainingCredits = Math.max(0, totalPool - usedCredits);
+  const planRemainingCredits = Math.max(0, totalPool - usedCredits);
+  const purchasedSummary = getCachedPurchasedCredits(projectId, plan.projectId);
+  const purchasedCredits = purchasedSummary ? purchasedSummary.lots
+    .filter(lot => lot.expiresAt > Date.now())
+    .reduce((sum, lot) => sum + lot.remaining, 0) : 0;
+  const purchasedCreditsExpiresAt = purchasedCredits > 0 ? purchasedSummary!.nextExpiry : null;
+  const remainingCredits = planRemainingCredits + purchasedCredits;
   const percentageUsed = Math.min(100, Number(((usedCredits / totalPool) * 100).toFixed(1)));
 
   // Historical Lifetime consumption across all cycles (uncapped)
@@ -2727,8 +2735,8 @@ export const getProjectCreditSummary = (
   const daysRemaining = Math.max(0, Math.ceil(msRemaining / ONE_DAY_MS));
   const daysElapsed = Math.min(effectiveValidityDays, Math.floor(Math.max(0, now - plan.cycleStartTimestamp) / ONE_DAY_MS) + 1);
 
-  // Hard limit gated check
-  const isGated = usedCredits >= totalPool || remainingCredits <= 0 || isExpired;
+  // Hard limit gated check: purchased credits keep the project usable.
+  const isGated = (usedCredits >= totalPool || planRemainingCredits <= 0 || isExpired) && purchasedCredits <= 0;
 
   // Individual user contribution breakdown for this project
   const userMap = new Map<string, {
@@ -2834,6 +2842,9 @@ export const getProjectCreditSummary = (
     validityDays: effectiveValidityDays,
     usedCredits,
     remainingCredits,
+    planRemainingCredits,
+    purchasedCredits,
+    purchasedCreditsExpiresAt,
     percentageUsed,
     actualCurrentCycleRaw,
     historicalLifetimeUsed,

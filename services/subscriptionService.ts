@@ -5,6 +5,7 @@ import { syncSetDoc, syncUpdateDoc, syncDeleteDoc } from "./firestoreSync";
 import { createNotification, notifyAdmins } from "./notificationService";
 import { formatToIST, TOTAL_CREDIT_POOL } from "./tokenConsumptionService";
 import { logActivity } from "./activityService";
+import { safeFetchJson } from "./apiUtils";
 
 const LOCAL_STORAGE_KEY = 'automatiqa_subscription_requests';
 
@@ -261,14 +262,15 @@ export const createSubscriptionRequest = async (
   // the plan's pending state. Avoid writing a second client-generated record.
   if (pId) {
     try {
-      const response = await fetch(`/api/credits/project-plan/${encodeURIComponent(pId)}/request-subscription`, {
+      // safeFetchJson sends the login token; the server requires it.
+      const response = await safeFetchJson<any>(`/api/credits/project-plan/${encodeURIComponent(pId)}/request-subscription`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requestedPlanType: planReq, userEmail: cleanEmail, userName: userName || cleanEmail.split('@')[0], projectName: pName, message: requestObj.notes })
       });
-      const result = await response.json();
+      const result = response.data || {};
       if (response.ok && result.request) Object.assign(requestObj, result.request);
-      else if (!response.ok && !/already pending/i.test(result.error || '')) throw new Error(result.error || 'Failed to submit request');
+      else if (!response.ok && !/already pending/i.test(response.error || '')) throw new Error(response.error || 'Failed to submit request');
     } catch (err) {
       console.warn("Backend project subscription request warning:", err);
       throw err;
@@ -323,7 +325,7 @@ export const createSubscriptionRequest = async (
   // 5. Also trigger backend notification / email route
   if (!pId) {
     try {
-      await fetch('/api/subscription/request', {
+      await safeFetchJson('/api/subscription/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userEmail: cleanEmail, userName, currentUsedCredits, notes: requestObj.notes })
@@ -483,7 +485,7 @@ export const reEnableUserSubscription = async (
     const localReqs = getLocalSubscriptionRequests();
     const matchedReq = localReqs.find(r => r.id === requestId || r.userEmail === cleanEmail);
 
-    await fetch('/api/subscription/approve', {
+    await safeFetchJson('/api/subscription/approve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

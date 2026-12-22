@@ -1,5 +1,7 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { toast } from 'sonner';
+import { BuyCreditsModal } from './BuyCreditsModal';
+import { refreshPurchasedCredits } from '../services/creditPaymentsClient';
 import { 
   Coins, 
   Search, 
@@ -327,6 +329,8 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
 
   // Project Subscription Request State
   const [isSubscribeModalOpen, setIsSubscribeModalOpen] = useState(false);
+  // Project whose "Subscribe Now" opened the Buy Credits window.
+  const [buyTarget, setBuyTarget] = useState<{ id: string; name: string } | null>(null);
   const [isSubscribingProject, setIsSubscribingProject] = useState(false);
   const [subscribeNotes, setSubscribeNotes] = useState('');
 
@@ -872,6 +876,12 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
   const projectCreditSummary = useMemo(() => {
     return getProjectCreditSummary(currentProjectId, currentProjectName, logs);
   }, [currentProjectId, currentProjectName, logs, projectPlansVersion]);
+
+  // Purchased credit packs and their expiry (also refreshed after a purchase).
+  useEffect(() => {
+    if (!currentProjectObj?.id) return;
+    refreshPurchasedCredits(currentProjectObj.id).then(() => setProjectPlansVersion(v => v + 1)).catch(() => {});
+  }, [currentProjectObj?.id]);
 
   // Action type breakdown for current scope (strictly capped at project's current cycle used credits)
   const actionTypeBreakdown = useMemo(() => {
@@ -1580,7 +1590,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
           <div
             id="current-project-credit-alert"
             className={`rounded-2xl p-5 border transition-all shadow-sm ${
-              projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100
+              projectCreditSummary.isGated
                 ? 'bg-gradient-to-r from-rose-50 via-rose-100/50 to-amber-50/40 border-rose-300 ring-2 ring-rose-500/20'
                 : projectCreditSummary.percentageUsed >= 75
                 ? 'bg-gradient-to-r from-amber-50 via-orange-50/50 to-yellow-50/40 border-amber-300 ring-2 ring-amber-500/20'
@@ -1593,7 +1603,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
               {/* Left Column: Icon + Project Alert Title + Subtitle */}
               <div className="flex items-start sm:items-center gap-3.5">
                 <div className={`p-3 rounded-2xl shrink-0 ${
-                  projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100
+                  projectCreditSummary.isGated
                     ? 'bg-rose-500 text-white shadow-md shadow-rose-500/20 animate-pulse'
                     : projectCreditSummary.percentageUsed >= 75
                     ? 'bg-amber-500 text-white shadow-md shadow-amber-500/20'
@@ -1601,7 +1611,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                     ? 'bg-indigo-600 text-white'
                     : 'bg-[#00E1C5]/10 text-teal-800'
                 }`}>
-                  {projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100 ? (
+                  {projectCreditSummary.isGated ? (
                     <AlertTriangle size={22} />
                   ) : projectCreditSummary.percentageUsed >= 75 ? (
                     <ShieldAlert size={22} />
@@ -1618,7 +1628,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                     <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide bg-slate-900 text-white">
                       {projectCreditSummary.planType} Plan ({projectCreditSummary.totalPool} Pts)
                     </span>
-                    {projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100 ? (
+                    {projectCreditSummary.isGated ? (
                       <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide bg-rose-600 text-white animate-pulse">
                         🚨 100% Credits Exhausted
                       </span>
@@ -1638,9 +1648,9 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                   </div>
 
                   <p className="text-xs text-slate-600 font-medium">
-                    {projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100 ? (
+                    {projectCreditSummary.isGated ? (
                       <span className="text-rose-900 font-semibold">
-                        All <strong className="font-black">{projectCreditSummary.totalPool} credits</strong> for project <strong>"{currentProjectName}"</strong> are exhausted. Click <strong className="font-bold underline">Subscribe</strong> to request re-enablement from the Super Admin.
+                        All <strong className="font-black">{projectCreditSummary.totalPool} credits</strong> for project <strong>"{currentProjectName}"</strong> are exhausted. Click <strong className="font-bold underline">Subscribe Now</strong> to buy more credits.
                       </span>
                     ) : projectCreditSummary.percentageUsed >= 75 ? (
                       <span className="text-amber-900 font-semibold">
@@ -1681,6 +1691,20 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                       {projectCreditSummary.daysRemaining}d left
                     </p>
                   </div>
+                  {projectCreditSummary.purchasedCredits > 0 && (
+                    <>
+                      <div className="h-6 w-px bg-slate-200" />
+                      <div className="text-left" title="Included in Remaining. Each purchase is valid for 30 days.">
+                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Purchased</p>
+                        <p className="text-xs font-black font-mono text-teal-700">
+                          {projectCreditSummary.purchasedCredits} pts
+                          {projectCreditSummary.purchasedCreditsExpiresAt && (
+                            <span className="font-sans font-bold text-slate-500"> · expires {new Date(projectCreditSummary.purchasedCreditsExpiresAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
+                          )}
+                        </p>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {/* Actions depending on state & role */}
@@ -1703,7 +1727,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                     </div>
                   )
                 ) : (
-                  (projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100) ? (
+                  (projectCreditSummary.isGated) ? (
                     isSuperAdmin ? (
                       <div className="flex items-center gap-2">
                         <button
@@ -1717,41 +1741,32 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                         </button>
                         <button
                           id="subscribe-project-modal-btn"
-                          onClick={() => setIsSubscribeModalOpen(true)}
+                          onClick={() => setBuyTarget({ id: currentProjectId, name: currentProjectName })}
                           className="px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black transition-all"
                         >
-                          Subscribe
+                          Subscribe Now
                         </button>
                       </div>
                     ) : (
                       <button
                         id="subscribe-project-exhausted-btn"
-                        onClick={() => setIsSubscribeModalOpen(true)}
+                        onClick={() => setBuyTarget({ id: currentProjectId, name: currentProjectName })}
                         className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black shadow-lg shadow-rose-600/30 transition-all active:scale-95 flex items-center gap-1.5 animate-bounce cursor-pointer"
-                        title="Send credit renewal request to Super Admin"
+                        title="Buy a credit package for this project"
                       >
-                        <Send size={15} />
-                        <span>Send Renewal Request</span>
+                        <Coins size={15} />
+                        <span>Subscribe Now</span>
                       </button>
                     )
                   ) : (
                     <button
                       id="subscribe-project-early-btn"
-                      onClick={() => setIsSubscribeModalOpen(true)}
+                      onClick={() => setBuyTarget({ id: currentProjectId, name: currentProjectName })}
                       className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-                      title={isSuperAdmin ? "Request plan upgrade or re-enablement" : "Send credit subscription or plan request to Super Admin"}
+                      title="Buy a credit package for this project"
                     >
-                      {isSuperAdmin ? (
-                        <>
-                          <Crown size={14} className="text-amber-400" />
-                          <span>Subscribe</span>
-                        </>
-                      ) : (
-                        <>
-                          <Send size={14} className="text-[#00E1C5]" />
-                          <span>Send Request</span>
-                        </>
-                      )}
+                      <Coins size={14} className="text-[#00E1C5]" />
+                      <span>Subscribe Now</span>
                     </button>
                   )
                 )}
@@ -1763,7 +1778,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 mb-1.5">
                 <span>{currentProjectName} Credit Usage: {projectCreditSummary.usedCredits} of {projectCreditSummary.totalPool} ({projectCreditSummary.percentageUsed}%)</span>
                 <span>
-                  {projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100
+                  {projectCreditSummary.isGated
                     ? '0 Credits Remaining • AI Modules Paused'
                     : `${projectCreditSummary.remainingCredits} Credits Available • Cycle ends ${projectCreditSummary.cycleEndDateFormatted}`}
                 </span>
@@ -1771,7 +1786,7 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
               <div className="w-full h-2.5 bg-slate-200/80 rounded-full overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-500 ${
-                    projectCreditSummary.isGated || projectCreditSummary.percentageUsed >= 100
+                    projectCreditSummary.isGated
                       ? 'bg-rose-600'
                       : projectCreditSummary.percentageUsed >= 75
                       ? 'bg-amber-500'
@@ -2496,12 +2511,12 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
                               ) : (
                                 <button
                                   id={`send-request-btn-${pSummary.projectId}`}
-                                  onClick={() => setIsSubscribeModalOpen(true)}
+                                  onClick={() => setBuyTarget({ id: pSummary.projectId, name: pSummary.projectName })}
                                   className="px-3 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-black transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shadow-xs"
-                                  title="Send credit subscription or plan request to Super Admin"
+                                  title="Buy a credit package for this project"
                                 >
-                                  <Send size={11} className="text-indigo-600" />
-                                  <span>SEND REQUEST</span>
+                                  <Coins size={11} className="text-indigo-600" />
+                                  <span>BUY CREDITS</span>
                                 </button>
                               )
                             )}
@@ -3516,6 +3531,15 @@ export const CreditConsumption: React.FC<CreditConsumptionProps> = ({ currentUse
             </div>
           </div>
         </div>
+      )}
+      {buyTarget && (
+        <BuyCreditsModal
+          isOpen={Boolean(buyTarget)}
+          onClose={() => setBuyTarget(null)}
+          projectId={buyTarget.id}
+          projectName={buyTarget.name}
+          onCredited={() => setProjectPlansVersion(v => v + 1)}
+        />
       )}
       {/* PROJECT SUBSCRIBE / RE-ENABLE REQUEST MODAL */}
       {isSubscribeModalOpen && (

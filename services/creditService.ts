@@ -4,6 +4,7 @@ import { PlanType, ProjectPlan, ProjectCreditSummary, TokenLog, User } from '../
 import { toast } from 'sonner';
 import { getProjectCreditSummary, getProjectPlanSync, syncAndUpdateCachedPlans, addTokenLog } from './tokenConsumptionService';
 import { safeFetchJson } from './apiUtils';
+import { setCachedPurchasedCredits } from './creditPaymentsClient';
 
 export type CreditActionType = 'analysis' | 'export' | 'copy' | 'download' | string;
 
@@ -192,6 +193,13 @@ export const FEATURE_CREDIT_RULES: Record<string, FeatureCreditRule> = {
     paid: { analysis: 50, export: 50 },
     description: 'Generate a complete Page Object Model (POM) suite from selected test cases.'
   },
+  script_migration: {
+    featureKey: 'script_migration',
+    displayName: 'Script Migration',
+    trial: { analysis: 100, export: 50 },
+    paid: { analysis: 100, export: 50 },
+    description: 'Convert an automation suite to another framework. Charged once when Migrate script is clicked.'
+  },
   record_play_web: {
     featureKey: 'record_play_web',
     displayName: 'Automation - Record and play - Web app',
@@ -356,6 +364,8 @@ export const canPerformAction = async (
       })
     });
 
+    // Sent with allowed and refused answers alike.
+    setCachedPurchasedCredits([projectId, parsed.data?.plan?.projectId], parsed.data?.purchasedCredits);
     if (parsed.ok && parsed.data) {
       const data = parsed.data;
       if (data.plan) {
@@ -588,6 +598,7 @@ export const deductProjectCredits = async (
 
     if (parsed.ok && parsed.data?.success) {
       const data = parsed.data;
+      setCachedPurchasedCredits([projectId, data.plan?.projectId], data.purchasedCredits);
       if (data.plan) {
         // The server already saved this plan to Firestore; cache it only.
         syncAndUpdateCachedPlans(data.plan, projectId, metadata?.projectName, true);

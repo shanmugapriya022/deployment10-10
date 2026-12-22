@@ -16,6 +16,7 @@ export const REGISTRATION_SOURCES: RegistrationSourceOption[] = [
   { id: 'linkedin', label: 'LinkedIn' },
   { id: 'iitm_research_park', label: 'IITM Research Park' },
   { id: 'qaoncloud', label: 'QAonCloud' },
+  { id: 'google', label: 'Google' },
   { id: 'social_media', label: 'Social Media', detailLabel: 'Social media name', detailPlaceholder: 'For example: Instagram, YouTube' },
   { id: 'others', label: 'Others', detailLabel: 'Please specify', detailPlaceholder: 'Tell us how you heard about us' }
 ];

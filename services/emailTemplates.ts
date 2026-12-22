@@ -48,6 +48,17 @@ export function accountActivationEmail(name: string, activationUrl: string): Ema
   };
 }
 
+// Sent to every approver after one of them approves a registration.
+export function registrationApprovedAdminEmail(details: RegistrationEmailDetails, approvedBy: string, approvedAt: string): EmailTemplate {
+  const company = details.companyName || 'Not provided';
+  const heardFrom = details.heardFrom || 'Not recorded';
+  return {
+    subject: `AutomatiQA account approved: ${details.name}`,
+    text: `An AutomatiQA account request was approved.\nName: ${details.name}\nCompany email: ${details.email}\nCompany: ${company}\nHeard about AutomatiQA from: ${heardFrom}\nApproved by: ${approvedBy}\nApproved at: ${approvedAt}\n\nNo action is needed.`,
+    html: layout('Account request approved', `<p>An AutomatiQA account request was approved. No action is needed.</p><p><strong>Name:</strong> ${escapeHtml(details.name)}<br/><strong>Company email:</strong> ${escapeHtml(details.email)}<br/><strong>Company:</strong> ${escapeHtml(company)}<br/><strong>Heard about AutomatiQA from:</strong> ${escapeHtml(heardFrom)}<br/><strong>Approved by:</strong> ${escapeHtml(approvedBy)}<br/><strong>Approved at:</strong> ${escapeHtml(approvedAt)}</p>`)
+  };
+}
+
 export function passwordResetEmail(name: string, resetUrl: string): EmailTemplate {
   return {
     subject: 'Reset your AutomatiQA password',

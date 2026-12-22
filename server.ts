@@ -47,13 +47,20 @@ import multer from "multer";
 import { OAuth2Client } from "google-auth-library";
 import { getBackupStatus, restoreBackupSnapshot, runFullReplication } from "./services/backupReplicationService";
 import { isAutomatiqaEmailDeliveryConfigured, sendAutomatiqaEmail } from "./services/emailDelivery";
-import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail } from "./services/emailTemplates";
+import { accountActivationEmail, accountRejectionEmail, adminLoginNotificationEmail, passwordResetEmail, registrationApprovalRequestEmail, registrationApprovedAdminEmail } from "./services/emailTemplates";
 import { DEFAULT_COMPANY_EMAIL_DOMAINS, DEFAULT_USER_APPROVAL_ADMINS, LOGIN_NOTIFICATION_RECIPIENTS, PERSONAL_EMAIL_DOMAINS, isCorporateEmailAddress } from "./utils/userApprovalConfig";
 import { formatRegistrationSource, getRegistrationSourceError, normalizeSourceDetail } from "./utils/registrationSource";
 import { sanitizeInstructionAnalysis } from "./utils/instructionAnalysis";
 import { fetchFigmaPreview, isFigmaUrl } from "./utils/figmaPreview";
 import { withNewestStoryText } from "./utils/userStoryEdits";
 import { isProjectNameAliasId } from "./utils/creditLogProject";
+import { CreditLot, planCreditsOf, splitDeduction, summarizeLots } from "./utils/creditLots";
+import { createCreditPaymentService, CreditPaymentService } from "./services/creditPaymentsServer";
+import { registerCreditPaymentRoutes } from "./services/creditPaymentRoutes";
+import { createFirestorePaymentStore } from "./services/paymentStore";
+import { createRazorpayClient, isRazorpayConfigured, razorpayMode, readRazorpayConfig } from "./services/razorpayGateway";
+import { createExchangeRateProvider } from "./services/exchangeRateServer";
+import { creditPurchaseAdminAlertEmail, creditPurchaseReceiptEmail } from "./services/creditPurchaseEmail";
 import { withoutAutomationFolders } from "./utils/userStoryFolders";
 import {
   LARGE_FILE_CONFIG,
@@ -629,7 +636,11 @@ async function startServer() {
   app.use(compression({
     filter: (req, res) => !String(res.getHeader('Content-Type') || '').includes('text/event-stream') && compression.filter(req, res)
   }));
-  app.use(express.json({ limit: '100mb' }));
+  app.use(express.json({
+    limit: '100mb',
+    // Payment webhooks are signed over the exact bytes received; keep them.
+    verify: (req: any, _res, buf) => { if (String(req.originalUrl || '').startsWith('/api/payments/webhook')) req.rawBody = Buffer.from(buf); }
+  }));
   app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
   // ---- Project features (Super Admin switches features on/off per project) ----
@@ -667,6 +678,7 @@ async function startServer() {
     });
     app.use('/api', projectFeatureGate.gateAll);
   }
+
   // Health check mounted immediately first for zero-latency probe response
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
@@ -9253,6 +9265,20 @@ async function startServer() {
           console.error('[UserApproval] Account approved but confirmation email failed:', mailError?.message || mailError);
         }
         await requestRef.set({ confirmationEmailDeliveryStatus: confirmationEmailSent ? 'sent' : 'failed' }, { merge: true });
+        // Tell every approver, so nobody tries to handle the same request again.
+        try {
+          await sendAutomatiqaEmail({
+            to: approvalAdminEmails,
+            ...registrationApprovedAdminEmail({
+              name: String(requestData.name || userData.name || email),
+              email,
+              companyName: String(requestData.companyName || userData.companyName || ''),
+              heardFrom: formatRegistrationSource(requestData.referralSource, requestData.referralSourceDetail)
+            }, adminEmail, timestamp)
+          });
+        } catch (mailError: any) {
+          console.error('[UserApproval] Approver notification email failed:', mailError?.message || mailError);
+        }
         return res.json({ success: true, confirmationEmailSent, message: confirmationEmailSent ? 'Account approved and confirmation email sent.' : 'Account approved, but the confirmation email could not be delivered.' });
       }
 
@@ -9524,6 +9550,9 @@ function calculateCreditsConsumedServer(
   // A Script Generator click can issue several AI requests for batching and
   // coverage repair, but the user is charged 50 credits once for the completed POM suite.
   if (f === 'automation script generation') return 50;
+
+  // Script Migration is charged 100 credits once, when Migrate script is clicked.
+  if (f === 'script migration') return isExport ? 50 : 100;
 
   // Recorded playback runs are charged once per session, including data-driven batches.
   if (f.includes('playback')) return 50;
@@ -10365,7 +10394,7 @@ function getOrInitProjectPlanServer(projectIdOrName: string, fallbackProjectName
     // Calculate actual remaining & consumed
     const cycleLogs = getProjectCurrentCycleLogsServer(found);
     const rawConsumed = cycleLogs.reduce((sum, l) => {
-      const c = l.creditsConsumed ?? calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', found.planType);
+      const c = planCreditsOf(l, calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', found.planType));
       return sum + c;
     }, 0);
     // A non-empty current-cycle log set is the source of truth. Persisted plan
@@ -10423,20 +10452,57 @@ function getProjectCurrentCycleLogsServer(plan: ProjectPlanRecord): any[] {
   return uniqueLogs;
 }
 
+// ---- Purchased credit packs ----
+// Set in startServer once Firestore is available.
+let creditPaymentService: CreditPaymentService | null = null;
+// Short cache so the many synchronous credit checks can include packs. Every
+// charge re-reads the packs, and spending them is a Firestore transaction.
+const purchasedLotsCache = new Map<string, { lots: CreditLot[]; at: number }>();
+const PURCHASED_CACHE_MS = 30 * 1000;
+
+const projectCreditIds = (plan: ProjectPlanRecord, requested?: string): string[] => {
+  const slug = plan.projectName ? 'proj-' + plan.projectName.toLowerCase().replace(/[^a-z0-9]/g, '-') : '';
+  return [...new Set([plan.projectId, requested || '', slug].map(id => String(id || '').trim()).filter(id => id && !id.includes('/')))];
+};
+
+async function refreshPurchasedLots(plan: ProjectPlanRecord, requested?: string): Promise<CreditLot[]> {
+  if (!adminDb) return [];
+  const ids = projectCreditIds(plan, requested);
+  try {
+    const snap = await adminDb.collection('credit_lots').where('projectId', 'in', ids.slice(0, 10)).get();
+    const lots = snap.docs.map((d: any) => d.data() as CreditLot);
+    purchasedLotsCache.set(plan.projectId, { lots, at: Date.now() });
+    return lots;
+  } catch (error: any) {
+    console.warn('[credits] Purchased credits could not be read:', error?.message || error);
+    return purchasedLotsCache.get(plan.projectId)?.lots || [];
+  }
+}
+
+function cachedPurchasedLots(plan: ProjectPlanRecord, requested?: string): CreditLot[] {
+  const cached = purchasedLotsCache.get(plan.projectId);
+  if (!cached || Date.now() - cached.at > PURCHASED_CACHE_MS) refreshPurchasedLots(plan, requested).catch(() => {});
+  return cached?.lots || [];
+}
+
 function checkProjectCreditsServer(
   projectIdOrName: string,
   featureName: string,
   actionType: 'AI_ANALYSIS' | 'COPY' | 'DOWNLOAD' | 'analysis' | 'export' = 'AI_ANALYSIS',
   fallbackProjectName?: string,
-  clientPlanHint?: string
+  clientPlanHint?: string,
+  lotsOverride?: CreditLot[]
 ): {
   allowed: boolean;
   error?: string;
   code?: 'PLAN_EXPIRED' | 'CREDITS_EXHAUSTED' | 'INSUFFICIENT_CREDITS' | 'PLAN_DISABLED';
   plan: ProjectPlanRecord;
+  /** Plan credits left plus active purchased credits. */
   remainingCredits: number;
   usedCredits: number;
   featureCredits: number;
+  planRemaining: number;
+  purchasedAvailable: number;
 } {
   const plan = getOrInitProjectPlanServer(projectIdOrName, fallbackProjectName, clientPlanHint);
   const normAction = (actionType || 'AI_ANALYSIS').toUpperCase();
@@ -10469,7 +10535,7 @@ function checkProjectCreditsServer(
   // Calculate actual remaining from logs and tracked properties
   const cycleLogs = getProjectCurrentCycleLogsServer(plan);
   const rawConsumed = cycleLogs.reduce((sum, l) => {
-    const c = l.creditsConsumed ?? calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', plan.planType);
+    const c = planCreditsOf(l, calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', plan.planType));
     return sum + c;
   }, 0);
 
@@ -10477,27 +10543,35 @@ function checkProjectCreditsServer(
   let usedCredits = Math.min(plan.allocatedCredits || 1000, reconciledConsumed);
   let remainingCredits = Math.max(0, (plan.allocatedCredits || 1000) - usedCredits);
 
+  // plan.remainingCredits stays plan-only; purchased packs are added on top.
   plan.consumedCredits = usedCredits;
   plan.remainingCredits = remainingCredits;
+  const planRemaining = remainingCredits;
+  const purchasedAvailable = summarizeLots(lotsOverride || cachedPurchasedLots(plan, projectIdOrName), Date.now()).available;
+  const totalRemaining = planRemaining + purchasedAvailable;
 
-  if (remainingCredits < featureCredits) {
+  if (totalRemaining < featureCredits) {
     return {
       allowed: false,
-      error: `Insufficient project credits. Action requires ${featureCredits} credits, but project "${plan.projectName}" has only ${remainingCredits} credits remaining (${plan.planType} plan).`,
+      error: `Insufficient project credits. Action requires ${featureCredits} credits, but project "${plan.projectName}" has only ${totalRemaining} credits remaining (${plan.planType} plan${purchasedAvailable ? `, including ${purchasedAvailable} purchased` : ''}).`,
       code: 'INSUFFICIENT_CREDITS',
       plan,
-      remainingCredits,
+      remainingCredits: totalRemaining,
       usedCredits,
-      featureCredits
+      featureCredits,
+      planRemaining,
+      purchasedAvailable
     };
   }
 
   return {
     allowed: true,
     plan,
-    remainingCredits,
+    remainingCredits: totalRemaining,
     usedCredits,
-    featureCredits
+    featureCredits,
+    planRemaining,
+    purchasedAvailable
   };
 }
 
@@ -10539,7 +10613,8 @@ async function deductProjectCreditsServer(params: {
   return acquireProjectLock(lockKey, async () => {
     const plan = getOrInitProjectPlanServer(params.projectIdOrName, params.fallbackProjectName, params.clientPlanHint);
     const actionType = params.actionType || 'AI_ANALYSIS';
-    const check = checkProjectCreditsServer(params.projectIdOrName, params.featureName, actionType, params.fallbackProjectName, params.clientPlanHint);
+    const lots = await refreshPurchasedLots(plan, params.projectIdOrName);
+    const check = checkProjectCreditsServer(params.projectIdOrName, params.featureName, actionType, params.fallbackProjectName, params.clientPlanHint, lots);
 
     if (!check.allowed) {
       return {
@@ -10553,12 +10628,31 @@ async function deductProjectCreditsServer(params: {
     }
 
     const creditsToDeduct = check.featureCredits;
-    const currentRemaining = check.remainingCredits;
     const currentUsed = check.usedCredits;
-    const remainingAfter = Math.max(0, currentRemaining - creditsToDeduct);
-    const newUsed = Math.min(plan.allocatedCredits, currentUsed + creditsToDeduct);
+    // Earliest expiry first: plan credits or purchased packs.
+    const split = splitDeduction(creditsToDeduct, check.planRemaining, plan.cycleEndTimestamp, lots, Date.now()) ||
+      { fromPlan: Math.min(creditsToDeduct, check.planRemaining), fromLots: [] };
+    const purchasedCreditsUsed = split.fromLots.reduce((sum, part) => sum + part.amount, 0);
+    if (purchasedCreditsUsed > 0) {
+      const spent = creditPaymentService ? await creditPaymentService.spendFromLots(split.fromLots) : false;
+      if (!spent) {
+        await refreshPurchasedLots(plan, params.projectIdOrName);
+        return {
+          success: false,
+          deducted: 0,
+          remainingCredits: check.planRemaining,
+          plan: check.plan,
+          error: 'Purchased credits changed while charging. Please try again.',
+          code: 'INSUFFICIENT_CREDITS' as const
+        };
+      }
+      refreshPurchasedLots(plan, params.projectIdOrName).catch(() => {});
+    }
+    const remainingAfter = Math.max(0, check.remainingCredits - creditsToDeduct);
+    const newUsed = Math.min(plan.allocatedCredits, currentUsed + split.fromPlan);
 
-    plan.remainingCredits = remainingAfter;
+    // Plan-only numbers are stored on the plan; packs are tracked separately.
+    plan.remainingCredits = Math.max(0, check.planRemaining - split.fromPlan);
     plan.consumedCredits = newUsed;
     if (remainingAfter <= 0) {
       plan.status = 'exhausted';
@@ -10620,7 +10714,8 @@ async function deductProjectCreditsServer(params: {
       tier: params.tier,
       outputType: params.outputType,
       creditsOverride: creditsToDeduct,
-      remainingAfterOverride: remainingAfter
+      remainingAfterOverride: remainingAfter,
+      purchasedCreditsUsed
     });
 
     return {
@@ -10655,6 +10750,8 @@ async function recordTokenLogServer(params: {
   outputType?: string;
   creditsOverride?: number;
   remainingAfterOverride?: number;
+  /** Part of the charge paid from purchased credit packs, not the plan. */
+  purchasedCreditsUsed?: number;
 }) {
   const timestamp = Date.now();
   const dateFormatted = formatToISTServer(timestamp);
@@ -10676,7 +10773,7 @@ async function recordTokenLogServer(params: {
   if (remainingCreditsAfter === undefined) {
     const cycleLogs = getProjectCurrentCycleLogsServer(projectPlan);
     const rawConsumed = cycleLogs.reduce((sum, l) => {
-      const c = l.creditsConsumed ?? calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', projectPlan.planType);
+      const c = planCreditsOf(l, calculateCreditsConsumedServer(l.feature, l.itemsGenerated || 1, l.cached, l.actionType || 'analysis', projectPlan.planType));
       return sum + c;
     }, 0);
     const currentUsed = Math.min(rawConsumed, projectPlan.allocatedCredits);
@@ -10710,6 +10807,7 @@ async function recordTokenLogServer(params: {
     outputType: params.outputType,
     itemsGenerated: params.itemsGenerated,
     creditsConsumed,
+    purchasedCreditsUsed: params.purchasedCreditsUsed || undefined,
     model: params.model || 'Gemini 3.8 Flash',
     inputTokens: params.inputTokens,
     outputTokens: params.outputTokens,
@@ -10946,6 +11044,94 @@ async function recordTokenLogServer(params: {
     return verified.userEmail;
   };
 
+  // Any signed-in user. Returns the verified email, or null after replying 401.
+  const requireSignedInEmail = async (req: express.Request, res: express.Response): Promise<string | null> => {
+    const verified = await verifyFirebaseTokenHeader(req);
+    if (!verified.authenticated || !verified.userEmail) {
+      res.status(401).json({ success: false, error: verified.error || 'Sign in is required.' });
+      return null;
+    }
+    return verified.userEmail;
+  };
+
+  // ---- Credit package purchases (Razorpay) ----
+  {
+    const razorpayConfig = readRazorpayConfig();
+    const paymentsReady = () => Boolean(adminDb) && isRazorpayConfigured(razorpayConfig);
+    const signedInEmail = async (req: express.Request) => {
+      const verified = await verifyFirebaseTokenHeader(req);
+      return verified.authenticated && verified.userEmail ? verified.userEmail : null;
+    };
+    const userDoc = async (email: string) => (adminDb ? (await adminDb.collection('users').doc(email).get()).data() || {} : {});
+    const paymentAlertRecipients = () => {
+      const configured = String(process.env.PAYMENT_ALERT_EMAILS || '').split(',').map(e => e.trim().toLowerCase()).filter(e => /^[^@\s]+@[^@\s]+$/.test(e));
+      return configured.length ? configured : [...LOGIN_NOTIFICATION_RECIPIENTS];
+    };
+    if (adminDb) {
+      const rates = createExchangeRateProvider({
+        store: {
+          load: async () => (await adminDb.collection('payment_settings').doc('exchange_rate').get()).data() || null,
+          save: async rate => { await adminDb.collection('payment_settings').doc('exchange_rate').set(rate); }
+        }
+      });
+      creditPaymentService = createCreditPaymentService({
+        store: createFirestorePaymentStore(adminDb),
+        gateway: isRazorpayConfigured(razorpayConfig) ? createRazorpayClient(razorpayConfig) : null,
+        config: razorpayConfig,
+        getRate: fallback => rates.get(fallback),
+        onCredited: order => { purchasedLotsCache.delete(order.projectId); },
+        sendReceipt: async order => {
+          if (!isAutomatiqaEmailDeliveryConfigured()) return;
+          await sendAutomatiqaEmail({ to: order.userEmail, ...creditPurchaseReceiptEmail(order) });
+        },
+        alertAdmins: async (subject, order, detail) => {
+          console.warn(`[Payments] ${subject}: order ${order.orderId}. ${detail}`);
+          if (!isAutomatiqaEmailDeliveryConfigured()) return;
+          await sendAutomatiqaEmail({ to: paymentAlertRecipients(), ...creditPurchaseAdminAlertEmail(subject, order, detail) });
+        }
+      });
+      registerCreditPaymentRoutes(app, {
+        service: creditPaymentService,
+        signedInEmail,
+        isSuperAdmin: async email => isSuperAdminEmailOrRole(email, (await userDoc(email)).role),
+        userName: async email => String((await userDoc(email)).name || email.split('@')[0]),
+        configured: paymentsReady,
+        mode: () => razorpayMode(razorpayConfig),
+        resolveProject: async (email, projectId) => {
+          const [projectSnap, userData] = await Promise.all([adminDb.collection('projects').doc(projectId).get(), userDoc(email)]);
+          if (!projectSnap.exists) return null;
+          const projectData = projectSnap.data() || {};
+          const listValues = (value: any): string[] => (Array.isArray(value) ? value : Object.entries(value || {}).flat())
+            .filter((entry: unknown): entry is string => typeof entry === 'string').map((entry: string) => entry.trim().toLowerCase());
+          const hasAccess = isSuperAdminEmailOrRole(email, userData.role) ||
+            String(projectData.ownerEmail || projectData.data?.ownerEmail || '').toLowerCase().trim() === email ||
+            listValues(projectData.allocatedUserEmails || projectData.data?.allocatedUserEmails).includes(email) ||
+            listValues(userData.assignedProjectIds).includes(projectId.toLowerCase());
+          if (!hasAccess) return null;
+          const projectName = String(projectData.name || projectData.data?.name || projectId);
+          await syncProjectPlanFromFirestore(projectId, projectName).catch(() => null);
+          const plan = getOrInitProjectPlanServer(projectId, projectName);
+          return { projectId, projectName, aliasIds: projectCreditIds(plan, projectId).filter(id => id !== projectId) };
+        },
+        isSchedulerRequest: async req => {
+          const expectedEmail = String(process.env.PAYMENTS_SCHEDULER_SERVICE_ACCOUNT || '').trim().toLowerCase();
+          const audience = String(process.env.PAYMENTS_SCHEDULER_AUDIENCE || '').trim();
+          const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
+          if (!expectedEmail || !audience || !token) return false;
+          try {
+            const payload = (await backupSchedulerAuthClient.verifyIdToken({ idToken: token, audience })).getPayload();
+            return Boolean(payload?.email_verified) && String(payload?.email || '').toLowerCase() === expectedEmail;
+          } catch {
+            return false;
+          }
+        }
+      });
+      console.log(`[Payments] Credit purchases ${paymentsReady() ? `enabled (${razorpayMode(razorpayConfig)} mode)` : 'not configured: set the RAZORPAY_* variables'}.`);
+    } else {
+      app.all('/api/payments/*rest', (_req, res) => { res.status(503).json({ success: false, error: 'Payments are unavailable: the database is not connected.' }); });
+    }
+  }
+
   const persistRenewedProjectPlan = async (plan: ProjectPlanRecord, requestedProjectId: string, action: 'renew' | 'switch' | 'approve'): Promise<void> => {
     if (!adminDb) throw new Error('Shared project credit storage is unavailable.');
     const ids = new Set([plan.projectId, requestedProjectId].filter(id => !!id && !id.includes('/')));
@@ -11027,7 +11213,9 @@ async function recordTokenLogServer(params: {
         console.warn('[credits/check-permission] Firestore plan refresh notice:', syncErr?.message || syncErr);
       });
       const effectiveFeature = featureKey || featureName;
-      const check = checkProjectCreditsServer(target, effectiveFeature, actionType || 'analysis', projectName, planType);
+      const lots = await refreshPurchasedLots(getOrInitProjectPlanServer(target, projectName, planType), target);
+      const check = checkProjectCreditsServer(target, effectiveFeature, actionType || 'analysis', projectName, planType, lots);
+      const purchasedCredits = summarizeLots(lots, Date.now());
       if (!check.allowed) {
         return res.json({
           allowed: false,
@@ -11036,14 +11224,16 @@ async function recordTokenLogServer(params: {
           code: check.code,
           cost: check.featureCredits,
           remainingCredits: check.remainingCredits,
-          plan: check.plan
+          plan: check.plan,
+          purchasedCredits
         });
       }
       return res.json({
         allowed: true,
         cost: check.featureCredits,
         remainingCredits: check.remainingCredits,
-        plan: check.plan
+        plan: check.plan,
+        purchasedCredits
       });
     } catch (err: any) {
       console.warn("[/api/credits/check-permission] Handled error:", err?.message || err);
@@ -11091,7 +11281,8 @@ async function recordTokenLogServer(params: {
         deducted: result.deducted,
         remainingCredits: result.remainingCredits,
         logRecord: result.logRecord,
-        plan: result.plan
+        plan: result.plan,
+        purchasedCredits: summarizeLots(purchasedLotsCache.get(result.plan.projectId)?.lots || [], Date.now())
       });
     } catch (err: any) {
       console.warn("[/api/credits/deduct] Handled error:", err?.message || err);
@@ -11179,6 +11370,7 @@ async function recordTokenLogServer(params: {
   // Get all subscription requests
   app.get("/api/subscription/requests", async (req, res) => {
     try {
+      if (!(await authorizeProjectPlanMutation(req, res))) return;
       const fileRequests = loadSubscriptionRequestsServer();
       return res.json({ success: true, requests: fileRequests });
     } catch (e: any) {
@@ -11189,7 +11381,10 @@ async function recordTokenLogServer(params: {
   // Project-Level Subscription Request endpoint
   app.post("/api/credits/project-plan/:projectId/request-subscription", async (req, res) => {
     const { projectId } = req.params;
-    const { requestedPlanType, userEmail, userName, projectName, message } = req.body;
+    const signedInEmail = await requireSignedInEmail(req, res);
+    if (!signedInEmail) return;
+    const { requestedPlanType, userName, projectName, message } = req.body;
+    const userEmail = signedInEmail;
     const plan = getOrInitProjectPlanServer(projectId, projectName);
     
     // Check if subscription request is already pending
@@ -11286,7 +11481,9 @@ async function recordTokenLogServer(params: {
   // Project-Level Subscription Reject endpoint
   app.post("/api/credits/project-plan/:projectId/reject-subscription", async (req, res) => {
     const { projectId } = req.params;
-    const { adminEmail, adminName, reason } = req.body;
+    const adminEmail = await authorizeProjectPlanMutation(req, res);
+    if (!adminEmail) return;
+    const { reason } = req.body;
     const plans = loadProjectPlansServer();
     const plan = getOrInitProjectPlanServer(projectId);
 
@@ -11294,7 +11491,7 @@ async function recordTokenLogServer(params: {
     const updatedPlans = plans.map(p => (p.projectId === plan.projectId ? plan : p));
     saveProjectPlansServer(updatedPlans);
 
-    await updateSubscriptionRequestStatusServer(plan.projectId, 'rejected', adminEmail || 'Super Admin', reason);
+    await updateSubscriptionRequestStatusServer(plan.projectId, 'rejected', adminEmail, reason);
 
     try {
       if (adminDb) {
@@ -11313,7 +11510,9 @@ async function recordTokenLogServer(params: {
 
   // Subscription Request endpoint: records user renewal request and notifies Super Admins
   app.post("/api/subscription/request", async (req, res) => {
-    const { userEmail, userName, currentUsedCredits, notes, requestedAtFormatted, projectId, projectName } = req.body;
+    const userEmail = await requireSignedInEmail(req, res);
+    if (!userEmail) return;
+    const { userName, currentUsedCredits, notes, requestedAtFormatted, projectId, projectName } = req.body;
     console.log(`[SUBSCRIPTION REQUEST] User ${userName} (${userEmail}) requested renewal at ${requestedAtFormatted || new Date().toISOString()}`);
     
     // Also record into subscription_requests
@@ -11345,7 +11544,11 @@ async function recordTokenLogServer(params: {
 
   // Subscription Approve endpoint: Super Admin re-enables subscription
   app.post("/api/subscription/approve", async (req, res) => {
-    const { requestId, userEmail, adminEmail, adminName, creditsGranted, projectId, projectName } = req.body;
+    const adminEmail = await authorizeProjectPlanMutation(req, res);
+    if (!adminEmail) return;
+    const { requestId, userEmail, adminName, projectId, projectName } = req.body;
+    const requestedCredits = Number(req.body?.creditsGranted);
+    const creditsGranted = Number.isInteger(requestedCredits) && requestedCredits > 0 && requestedCredits <= 100000 ? requestedCredits : 1000;
     if (projectId) {
       const plans = loadProjectPlansServer();
       const plan = getOrInitProjectPlanServer(projectId, projectName);
@@ -11427,7 +11630,9 @@ async function recordTokenLogServer(params: {
 
   // Subscription Reject endpoint
   app.post("/api/subscription/reject", async (req, res) => {
-    const { requestId, userEmail, adminEmail, reason, projectId } = req.body;
+    const adminEmail = await authorizeProjectPlanMutation(req, res);
+    if (!adminEmail) return;
+    const { requestId, userEmail, reason, projectId } = req.body;
     if (projectId) {
       await updateSubscriptionRequestStatusServer(projectId, 'rejected', adminEmail || 'Super Admin', reason);
     }
