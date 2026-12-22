@@ -1,7 +1,8 @@
 /** The playback agent runs on the tester's computer and opens a visible browser there. */
 
 // Raise the version when testers must download the agent again.
-export const PLAYBACK_AGENT_VERSION = 1;
+// 2: checkbox/radio clicks that avoid links in labels, faster steps, OTP fix.
+export const PLAYBACK_AGENT_VERSION = 2;
 export const PLAYBACK_AGENT_PORT = 9335;
 export const PLAYBACK_AGENT_URL = `http://127.0.0.1:${PLAYBACK_AGENT_PORT}`;
 
