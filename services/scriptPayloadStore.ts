@@ -8,7 +8,7 @@
  * own subcollection, split into chunks well below the per-document limit, and
  * restored over any trimmed copy when a project loads.
  */
-import { collection, doc, getDocs, query, where, writeBatch } from 'firebase/firestore';
+import { collection, doc, getDocs, onSnapshot, query, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import type { AutomationScript } from '../types';
 import {
@@ -23,7 +23,7 @@ import {
   keepStoredCode,
   mayBeShortened,
 } from '../utils/scriptPayload';
-import { flowHasRichSteps, stepsForPayload } from '../utils/flowPayload';
+import { flowHasRichSteps, stepsForPayload, mergeFlowPayloadUpdate } from '../utils/flowPayload';
 
 const PAYLOAD_COLLECTION = 'automation_script_payloads';
 const MAX_BATCH_OPERATIONS = 400;
@@ -173,11 +173,9 @@ export const saveFlowPayloads = async (
   }
 };
 
-export const loadFlowPayloads = async (projectId: string, collectionName: string): Promise<Map<string, any[]>> => {
+const flowStepsFromRecords = (records: Array<Record<string, any>>): Map<string, any[]> => {
   const result = new Map<string, any[]>();
-  if (!projectId || !db) return result;
-  const snapshot = await getDocs(collection(db, 'projects', projectId, collectionName));
-  assemblePayloads(snapshot.docs.map(d => d.data() as any)).forEach((payload, flowId) => {
+  assemblePayloads(records).forEach((payload, flowId) => {
     try {
       const steps = JSON.parse(payload.content);
       if (Array.isArray(steps) && steps.length > 0) result.set(flowId, steps);
@@ -186,6 +184,38 @@ export const loadFlowPayloads = async (projectId: string, collectionName: string
     }
   });
   return result;
+};
+
+export const loadFlowPayloads = async (projectId: string, collectionName: string): Promise<Map<string, any[]>> => {
+  if (!projectId || !db) return new Map();
+  const snapshot = await getDocs(collection(db, 'projects', projectId, collectionName));
+  return flowStepsFromRecords(snapshot.docs.map(d => d.data() as any));
+};
+
+/**
+ * Live version of loadFlowPayloads: calls onChange with every flow's full
+ * steps now and whenever any device records or edits a flow, so a flow
+ * recorded elsewhere shows its locators without reopening the project.
+ * Returns the function that stops listening.
+ */
+export const subscribeFlowPayloads = (
+  projectId: string,
+  collectionName: string,
+  onChange: (steps: Map<string, any[]>) => void,
+  onError: (error: Error) => void
+): (() => void) => {
+  if (!projectId || !db) { onChange(new Map()); return () => {}; }
+  let current = new Map<string, any[]>();
+  return onSnapshot(
+    collection(db, 'projects', projectId, collectionName),
+    snapshot => {
+      const records = snapshot.docs.map(d => d.data() as any);
+      const manifestIds = records.filter(r => r?.kind === 'manifest' && r.scriptId).map(r => String(r.scriptId));
+      current = mergeFlowPayloadUpdate(current, flowStepsFromRecords(records), manifestIds);
+      onChange(current);
+    },
+    error => onError(error)
+  );
 };
 
 /**

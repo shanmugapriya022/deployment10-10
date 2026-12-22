@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isRichStep, isStrippedStep, flowHasRichSteps, stepsForPayload, restoreFlowSteps, flowsToBackfill } from '../utils/flowPayload';
+import { isRichStep, isStrippedStep, flowHasRichSteps, stepsForPayload, restoreFlowSteps, flowsToBackfill, mergeFlowPayloadUpdate } from '../utils/flowPayload';
+import { readFileSync } from 'node:fs';
 
 const rich = (id: string, text: string) => ({
   id, action: 'click', value: text,
@@ -69,4 +70,30 @@ test('backfill never replaces stored steps and skips stripped or deleted flows',
 test('an empty step list gets the stored steps', () => {
   const [restored] = restoreFlowSteps([{ id: 'flow-1', steps: [] }], new Map([['flow-1', [rich('s1', 'A')]]]));
   assert.equal(restored.steps!.length, 1);
+});
+
+test('a flow recorded on another device reaches this page through the live update and restores its locators', () => {
+  const before = new Map<string, any[]>();
+  const assembled = new Map<string, any[]>([['flow-new', [rich('s1', 'I accept')]]]);
+  const next = mergeFlowPayloadUpdate(before, assembled, ['flow-new']);
+  const stripped = [{ id: 'flow-new', steps: [{ id: 's1', action: 'click', value: 'I accept' }] }];
+  const [restored] = restoreFlowSteps(stripped, next);
+  assert.equal(isRichStep(restored.steps![0]), true);
+});
+
+test('a flow being rewritten keeps its previous steps; a deleted flow is dropped', () => {
+  const previous = new Map<string, any[]>([['flow-a', [rich('s1', 'A')]], ['flow-b', [rich('s2', 'B')]]]);
+  // flow-a: manifest present but parts mid-rewrite (not assembled); flow-b: manifest gone.
+  const next = mergeFlowPayloadUpdate(previous, new Map(), ['flow-a']);
+  assert.deepEqual([...next.keys()], ['flow-a']);
+  assert.equal(next.get('flow-a'), previous.get('flow-a'));
+});
+
+test('App watches stored flow steps live instead of loading them once', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /subscribeFlowPayloads\(\s*projectId,\s*collectionName,/);
+  assert.doesNotMatch(app, /loadFlowPayloads\(selectedProjectId/);
+  assert.match(app, /stops\.forEach\(stop => stop\(\)\)/);
+  const store = readFileSync(new URL('../services/scriptPayloadStore.ts', import.meta.url), 'utf8');
+  assert.match(store, /export const subscribeFlowPayloads[\s\S]*?onSnapshot\(/);
 });

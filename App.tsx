@@ -99,7 +99,7 @@ import { logActivity } from './services/activityService';
 import { markAsRead } from './services/notificationService';
 import { cleanFirestoreData, updateProjectFirestore, getSharedDeletedIds, addDeletedIds, restoreDeletedIds, cleanProjectDeletedItems, filterUserAccessibleProjects, loadScenariosFromFirestore, saveScenariosToFirestore } from './services/projectService';
 import { findScenariosToHeal } from './utils/scenarioHeal';
-import { loadAutomationScriptPayloads, restoreScriptPayloads, getWrittenScriptPayloads, loadFlowPayloads, saveFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from './services/scriptPayloadStore';
+import { loadAutomationScriptPayloads, restoreScriptPayloads, getWrittenScriptPayloads, subscribeFlowPayloads, saveFlowPayloads, RECORDED_FLOW_PAYLOADS, VIDEO_FLOW_PAYLOADS } from './services/scriptPayloadStore';
 import { restoreFlowSteps, flowsToBackfill, stepsForPayload } from './utils/flowPayload';
 import { getProjectBackup } from './services/storageBackupService';
 import { getSubscriptionRequests, subscribeToSubscriptionRequests } from './services/subscriptionService';
@@ -1695,17 +1695,34 @@ const App: React.FC = () => {
     [accessibleProjects, environmentHiddenItems]
   );
 
+  // Flow steps are watched live: a flow recorded or edited on another device
+  // (or in another tab) gets its locators here at once, not only when the
+  // project is reopened. Before, a flow recorded after this page loaded showed
+  // "Locator not captured" because only the trimmed project copy reached it.
   useEffect(() => {
     if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
     let cancelled = false;
-    Promise.all([
-      loadFlowPayloads(selectedProjectId, RECORDED_FLOW_PAYLOADS),
-      loadFlowPayloads(selectedProjectId, VIDEO_FLOW_PAYLOADS),
-      loadAutomationScriptPayloads(selectedProjectId).catch(() => new Map())
-    ]).then(([recorded, video, scripts]) => {
-      if (!cancelled) setFlowPayloads({ projectId: selectedProjectId, recorded, video, scripts });
-    }).catch(err => console.warn('[App] Error loading stored flow steps:', err));
-    return () => { cancelled = true; };
+    const parts: { recorded?: Map<string, any[]>; video?: Map<string, any[]>; scripts?: Map<string, any> } = {};
+    const publish = () => {
+      if (cancelled || !parts.recorded || !parts.video || !parts.scripts) return;
+      setFlowPayloads({ projectId, recorded: parts.recorded, video: parts.video, scripts: parts.scripts });
+    };
+    loadAutomationScriptPayloads(projectId)
+      .catch(() => new Map())
+      .then(scripts => { parts.scripts = scripts; publish(); });
+    const stops = ([[RECORDED_FLOW_PAYLOADS, 'recorded'], [VIDEO_FLOW_PAYLOADS, 'video']] as const).map(([collectionName, key]) =>
+      subscribeFlowPayloads(
+        projectId,
+        collectionName,
+        steps => { parts[key] = steps; publish(); },
+        error => {
+          console.warn(`[App] Error watching stored flow steps (${collectionName}):`, error?.message || error);
+          if (!parts[key]) { parts[key] = new Map(); publish(); }
+        }
+      )
+    );
+    return () => { cancelled = true; stops.forEach(stop => stop()); };
   }, [selectedProjectId]);
 
   // One-time copy of flows recorded before full steps were stored in Firestore:

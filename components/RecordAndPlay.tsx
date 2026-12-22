@@ -2089,25 +2089,26 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
         setActiveTypingText('');
 
         // Smooth mouse travel delay to locate and focus on target element
-        await new Promise(r => setTimeout(r, Math.max(35, Math.round(200 / playbackSpeed))));
+        await new Promise(r => setTimeout(r, Math.max(25, Math.round(110 / playbackSpeed))));
 
         // Perform visual action animation strictly in sequence
         if (step.action === 'click' || step.action === 'dblclick') {
           setIsClicking(true);
-          await new Promise(r => setTimeout(r, Math.max(35, Math.round(140 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(25, Math.round(90 / playbackSpeed))));
           setIsClicking(false);
-          await new Promise(r => setTimeout(r, Math.max(30, Math.round(120 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(20, Math.round(50 / playbackSpeed))));
         } else if ((step.action === 'fill' || step.action === 'type') && step.value !== undefined) {
           // 1. Click the exact recorded input field first to focus it
           setIsClicking(true);
-          await new Promise(r => setTimeout(r, Math.max(35, Math.round(140 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(25, Math.round(90 / playbackSpeed))));
           setIsClicking(false);
-          await new Promise(r => setTimeout(r, Math.max(30, Math.round(100 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(20, Math.round(50 / playbackSpeed))));
 
           // 2. Enter recorded value steadily character by character
           const fullText = String(step.value);
-          const charStep = playbackSpeed >= 4 ? 2 : 1;
-          for (let charIdx = 1; charIdx <= fullText.length; charIdx += charStep) {
+          // Typing is shown in at most ~12 frames (~0.35 s at 1x), however long the text.
+          const charStep = Math.max(playbackSpeed >= 4 ? 2 : 1, Math.ceil(fullText.length / 12));
+          for (let charIdx = charStep; charIdx < fullText.length; charIdx += charStep) {
             if (playbackCancelRef.current) break;
             setActiveTypingText(fullText.slice(0, charIdx));
             await new Promise(r => setTimeout(r, Math.max(6, Math.round(30 / playbackSpeed))));
@@ -2120,9 +2121,9 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
           ]);
 
           // 3. Wait after input completion before moving forward
-          await new Promise(r => setTimeout(r, Math.max(40, Math.round(220 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(25, Math.round(100 / playbackSpeed))));
         } else {
-          await new Promise(r => setTimeout(r, Math.max(30, Math.round(120 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(20, Math.round(60 / playbackSpeed))));
         }
 
         // Update timeline status to final result
@@ -2186,7 +2187,7 @@ const RecordAndPlay: React.FC<RecordAndPlayProps> = ({ project, user, onUpdatePr
             message: `⏸️ Step-by-step mode: Paused after step ${processedCount}. Press Resume to continue.`
           }]);
         } else {
-          await new Promise(r => setTimeout(r, Math.max(15, Math.round(60 / playbackSpeed))));
+          await new Promise(r => setTimeout(r, Math.max(10, Math.round(20 / playbackSpeed))));
         }
       }
 

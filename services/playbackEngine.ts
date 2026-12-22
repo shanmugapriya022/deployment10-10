@@ -131,27 +131,108 @@ export async function ensureToggleState(toggle: ToggleControl, stepDesc: string)
   }
 }
 
-// Helper to ensure web app fully loads the URL and waits until the page is completely ready
-async function ensurePageFullyReady(page: Page, timeoutMs = 8000) {
+/**
+ * Waits until the page stops changing: no DOM change for `quietMs`, at most
+ * `maxMs`. Returns at once on a page that is already still, so it costs
+ * almost nothing between ordinary steps. A navigation ends it early.
+ */
+export async function waitForDomQuiet(page: Page, quietMs = 120, maxMs = 800): Promise<void> {
+  if (!page || page.isClosed()) return;
+  // Sent as text so build tools cannot rewrite the code that runs in the page.
+  await page.evaluate(`new Promise(function (resolve) {
+    var quietTimer = null, maxTimer = null, observer = null;
+    function finish() {
+      clearTimeout(quietTimer); clearTimeout(maxTimer);
+      if (observer) observer.disconnect();
+      resolve(true);
+    }
+    if (!document.documentElement) { finish(); return; }
+    observer = new MutationObserver(function () {
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(finish, ${Math.max(0, Math.round(quietMs))});
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+    quietTimer = setTimeout(finish, ${Math.max(0, Math.round(quietMs))});
+    maxTimer = setTimeout(finish, ${Math.max(0, Math.round(maxMs))});
+  })`).catch(() => {});
+}
+
+export type NavigationTracker = { state: { request: any | null; navigated: boolean }; stop: () => void };
+
+/** Notes whether an action starts loading a new page in the main frame. */
+export function trackMainFrameNavigation(page: Page): NavigationTracker {
+  const state = { request: null as any | null, navigated: false };
+  const onRequest = (request: any) => {
+    try { if (request.isNavigationRequest() && request.frame() === page.mainFrame()) state.request = request; } catch {}
+  };
+  const onNavigated = (frame: any) => { if (frame === page.mainFrame()) state.navigated = true; };
+  page.on('request', onRequest);
+  page.on('framenavigated', onNavigated);
+  let stopped = false;
+  return {
+    state,
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      page.off('request', onRequest);
+      page.off('framenavigated', onNavigated);
+    }
+  };
+}
+
+/**
+ * After a click/submit/key press: waits only as long as the page needs. Most
+ * clicks open nothing new, so this ends once the page is still (usually well
+ * under a second). When the action loads a new page, it waits for that page
+ * to arrive and become ready.
+ */
+export async function settleAfterInteraction(page: Page, tracker: NavigationTracker, urlBefore: string): Promise<void> {
+  try {
+    if (!page || page.isClosed()) return;
+    await waitForDomQuiet(page, 120, 800);
+    if (page.isClosed()) return;
+    const request = tracker.state.request;
+    if (request && !tracker.state.navigated) {
+      // A new page was requested but has not arrived yet.
+      await Promise.race([
+        page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame(), timeout: 15000 }),
+        page.waitForEvent('requestfailed', { predicate: failed => failed === request, timeout: 15000 }),
+        request.response().then((response: any) => (response && [204, 205].includes(response.status()) ? null : new Promise(() => {}))),
+      ]).catch(() => {});
+    }
+    if (request) {
+      await ensurePageFullyReady(page, 10000, { afterNavigation: true });
+    } else if (tracker.state.navigated || page.url() !== urlBefore) {
+      // In-page route change (single-page app): let the new view render.
+      await ensurePageFullyReady(page, 4000);
+      await waitForDomQuiet(page, 150, 1500);
+    }
+  } finally {
+    tracker.stop();
+  }
+}
+
+// Makes sure the page is loaded before a step. Between ordinary steps this
+// returns almost at once; the network-quiet wait and render settle run only
+// right after a new page was loaded. Each step still waits for its own element.
+async function ensurePageFullyReady(page: Page, timeoutMs = 8000, options: { afterNavigation?: boolean } = {}) {
   try {
     if (page.isClosed()) return;
     // 1. Wait for standard DOM and full window load states
     await page.waitForLoadState('domcontentloaded', { timeout: Math.min(timeoutMs, 6000) }).catch(() => {});
-    
+
     // 2. Fast check for readyState
     const isComplete = await page.evaluate(() => document.readyState === 'complete').catch(() => false);
     if (!isComplete) {
       await page.waitForLoadState('load', { timeout: Math.min(timeoutMs, 4000) }).catch(() => {});
     }
 
-    // 3. Short settle for network requests (1200ms limit to avoid hanging on websockets or telemetry)
-    await page.waitForLoadState('networkidle', { timeout: 1200 }).catch(() => {});
-
-    // 4. Confirm document body is mounted
-    await page.waitForFunction(() => document.body !== null, { timeout: 2000 }).catch(() => {});
-
-    // 5. Brief settling delay for SPA framework hydration (React, Vue, Shopify, Angular)
-    await page.waitForTimeout(150);
+    if (options.afterNavigation) {
+      // 3. Short settle for network requests (capped: pages that keep polling never go idle)
+      await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {});
+      // 4. Let the framework finish its first render (ends as soon as the page is still)
+      await waitForDomQuiet(page, 150, 1000);
+    }
   } catch (e) {
     // Non-blocking fallback
   }
@@ -244,7 +325,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
       const count = await loc.count().catch(() => 0);
       if (count >= 1) {
         await loc.first().scrollIntoViewIfNeeded({ timeout: 3000 });
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(100);
         const livePos = await computeLiveCoords(loc.first());
         return {
           success: true,
@@ -267,7 +348,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
       const atTargetY = Math.abs(window.scrollY - targetY) < 25;
       return atTargetY || atBottom;
     }, { targetY: sy, targetX: sx }, { timeout: 2500 }).catch(() => {});
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(100);
 
     const vp = page.viewportSize() || { width: 1280, height: 800 };
     const yPct = Math.min(90, Math.max(10, (sy / vp.height) * 100));
@@ -916,7 +997,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
         }, valToEnter).catch(() => {});
       }
     }
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(50);
 
     const actualVal = await resolvedLoc.inputValue({ timeout: 2000 }).catch(async () => {
       return await resolvedLoc.evaluate((el: any) => 'value' in el ? el.value : el.textContent || '');
@@ -1001,16 +1082,18 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
       }
     }
 
-    await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
-    await ensurePageFullyReady(page, 3000);
+    // Page loads after the click are waited for by the step loop; here only
+    // let the page react so the outcome check sees the change.
+    await waitForDomQuiet(page, 120, 800);
 
-    const hasObservableChange = await page.evaluate((prevUrl) => {
+    // If the page was replaced, the check cannot run: that itself is a change.
+    const hasObservableChange = page.url() !== urlBeforeClick || await page.evaluate((prevUrl) => {
       const urlChanged = window.location.href !== prevUrl;
       const domMutated = Boolean((window as any).__automatiqa_dom_mutated);
       const activeEl = document.activeElement;
       const focusChanged = activeEl && activeEl !== document.body && activeEl !== document.documentElement;
       return urlChanged || domMutated || Boolean(focusChanged);
-    }, urlBeforeClick).catch(() => false);
+    }, urlBeforeClick).catch(() => true);
 
     if (!hasObservableChange) {
       const clickWarning = `Click outcome check advisory: no observable DOM mutation/URL/focus change after click on "${stepDesc}".`;
@@ -1037,7 +1120,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
         }).catch(() => {});
       }
     }
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(50);
     const isChecked = await resolvedLoc.isChecked({ timeout: 2000 }).catch(() => true);
     if (!isChecked) {
       const checkWarning = `Check outcome advisory: element "${stepDesc}" was not checked.`;
@@ -1063,7 +1146,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
         }).catch(() => {});
       }
     }
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(50);
     const isChecked = await resolvedLoc.isChecked({ timeout: 2000 }).catch(() => false);
     if (isChecked) {
       const uncheckWarning = `Uncheck outcome advisory: element "${stepDesc}" remains checked.`;
@@ -1090,7 +1173,7 @@ async function findAndInteractElement(page: Page, step: any, action: string, val
         }, optionVal).catch(() => {});
       }
     }
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(50);
 
     if (optionVal) {
       const selectedVal = await resolvedLoc.inputValue({ timeout: 1500 }).catch(() => '');
@@ -1505,11 +1588,10 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
 
         console.log(`[Playback Engine] Navigating to URL: ${cleanNav} (waiting for complete page load)...`);
         const response = await targetPage.goto(cleanNav, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        // goto already waited for the DOM. Pages that keep polling (analytics,
-        // chat widgets) never go network-idle, so cap that wait; ensurePageFullyReady
-        // then waits for the load event, and every step waits for its own element.
-        await targetPage.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
-        await ensurePageFullyReady(targetPage, 15000);
+        // goto already waited for the DOM. ensurePageFullyReady waits for the
+        // load event and a capped network-quiet wait (pages that keep polling
+        // never go idle); every step then waits for its own element.
+        await ensurePageFullyReady(targetPage, 15000, { afterNavigation: true });
 
         if (response && !response.ok() && !(allowNotFound && response.status() === 404)) {
           const landedUrl = targetPage.url() || '';
@@ -1728,6 +1810,7 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
         let stepError = '';
         let stepInteractRes: any = null;
         let manualOtpStepFilled = false;
+        let navTracker: NavigationTracker | null = null;
 
         try {
           const action = step.action;
@@ -2210,6 +2293,10 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
           // Ensure target page is completely ready and fully loaded before performing step
           await ensurePageFullyReady(targetPage, 10000);
 
+          if (!manualOtpStepFilled && ['click', 'dblclick', 'submit', 'press'].includes(String(action))) {
+            navTracker = trackMainFrameNavigation(targetPage);
+          }
+
           if (manualOtpStepFilled) {
             stepPassed = true;
           } else if (action === 'navigate') {
@@ -2261,8 +2348,8 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
                     }
                   }
                 }
+                // The navigation above already waited for the page to be ready.
                 await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-                await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
               } catch (navErr: any) {
                 stepPassed = false;
                 stepError = navErr?.message || `Navigation to "${targetNav}" failed.`;
@@ -2292,8 +2379,7 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
                   if (typeof el.requestSubmit === 'function') el.requestSubmit();
                   else el.submit();
                 }, { timeout: 5000 });
-                await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-                await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+                // The page the form opens is waited for after the step (settleAfterInteraction).
               }
             } catch (submitErr: any) {
               stepPassed = false;
@@ -2445,16 +2531,17 @@ export function registerPlaybackRoutes(app: Express, options: PlaybackEngineOpti
             }
           }
 
-          // A recorded interaction may navigate. Add explicit waitForLoadState calls
-          if (stepPassed && ['click', 'dblclick', 'submit', 'press'].includes(action)) {
-            await targetPage.waitForURL(url => url.toString() !== urlBeforeAction, { timeout: 3000 }).catch(() => {});
-            await targetPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-            await targetPage.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
-            await ensurePageFullyReady(targetPage, 8000);
+          // A recorded interaction may open a new page: wait for it only when it
+          // does (before, every click waited up to ~8 s even when nothing loaded).
+          if (navTracker) {
+            if (stepPassed) await settleAfterInteraction(targetPage, navTracker, urlBeforeAction);
+            else navTracker.stop();
           }
         } catch (stepException: any) {
           stepPassed = false;
           stepError = stepException.message || 'Step execution error.';
+        } finally {
+          navTracker?.stop();
         }
 
         const resultingUrl = page.url() || currentUrl;

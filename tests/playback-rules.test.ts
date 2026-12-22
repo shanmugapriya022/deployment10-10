@@ -37,6 +37,22 @@ test('the "Request OTP" button is clicked, not treated as code entry', () => {
   assert.deepEqual([...findOtpSteps([step('click', 'Request OTP'), step('fill', 'Enter OTP', '1234')])], [1]);
 });
 
+test('a consent checkbox that mentions OTP does not stop playback for a code (ReadySetConnect)', () => {
+  const consent = 'I consent to receive one-time password (OTP) and account verification text messages. Message frequency is 1 message per request.';
+  assert.deepEqual([...findOtpSteps([step('click', 'I accept the Terms of Use and Privacy Policy'), step('click', consent), step('click', 'Sign Up')])], []);
+  assert.deepEqual([...findOtpSteps([{ action: 'click', elementName: 'OTP', inputType: 'checkbox', locator: { primary: { value: 'input#otpOptIn' } } }])], []);
+});
+
+test('words that only contain the letters "otp" are not code fields', () => {
+  assert.deepEqual([...findOtpSteps([step('click', 'footer a.link'), step('fill', 'Photo caption', 'Hello'), step('click', '#hotpink')])], []);
+});
+
+test('real code fields are still found', () => {
+  assert.deepEqual([...findOtpSteps([step('click', 'Enter OTP'), step('fill', 'Enter OTP', '482913')])], [0, 1]);
+  assert.deepEqual([...findOtpSteps([step('fill', 'Verification code', '123456')])], [0]);
+  assert.deepEqual([...findOtpSteps([step('fill', 'input#otp', '123456')])], [0]);
+});
+
 test('login pages of the same website are accepted for each other, other pages are not', () => {
   assert.equal(isSameSiteLogin('https://www.amazon.in/ax/claim?x=1', 'https://www.amazon.in/ap/signin?y=2'), true);
   assert.equal(isSameSiteLogin('https://evil.example/login', 'https://www.amazon.in/ap/signin'), false);
